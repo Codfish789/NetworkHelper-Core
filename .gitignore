@@ -1,0 +1,31 @@
+# Binaries and build artifacts
+/bin/
+/dist/
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.txt
+coverage.html
+
+# Runtime state and secrets (never commit CA private keys or live state)
+config.yaml
+rules.yaml
+state.json
+cloudflare-ip.txt
+ca/
+*.pem
+*.key
+*.lock
+*.pid
+*.sock
+*.log
+*.log.*
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
