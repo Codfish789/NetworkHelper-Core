@@ -1,0 +1,668 @@
+package catalog
+
+import (
+	"context"
+	"crypto/sha256"
+	_ "embed"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/Codfish789/NetworkHelper-Core/internal/storage/atomic"
+	"github.com/Codfish789/NetworkHelper-Core/internal/storage/lock"
+	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
+	"gopkg.in/yaml.v3"
+)
+
+//go:embed data/builtin.yaml
+var builtinCatalogYAML []byte
+
+// TombstoneMarker hides a deleted built-in rule inside the user overlay file.
+const TombstoneMarker = "__deleted__"
+
+// ErrRuleNotFound indicates the target rule ID does not exist.
+var ErrRuleNotFound = errors.New("rule not found")
+
+// OverlayRecord stores either a full custom rule, a partial built-in override, or a tombstone.
+type OverlayRecord struct {
+	ID              string    `yaml:"id" json:"id"`
+	Deleted         bool      `yaml:"deleted,omitempty" json:"deleted,omitempty"`
+	Name            *string   `yaml:"name,omitempty" json:"name,omitempty"`
+	Group           *string   `yaml:"group,omitempty" json:"group,omitempty"`
+	Enabled         *bool     `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	Domains         *[]string `yaml:"domains,omitempty" json:"domains,omitempty"`
+	ResolveDomains  *[]string `yaml:"resolveDomains,omitempty" json:"resolveDomains,omitempty"`
+	StaticIPs       *[]string `yaml:"staticIPs,omitempty" json:"staticIPs,omitempty"`
+	Port            *int      `yaml:"port,omitempty" json:"port,omitempty"`
+	ProbeURL        *string   `yaml:"probeUrl,omitempty" json:"probeUrl,omitempty"`
+	ForceCloudflare *bool     `yaml:"forceCloudflare,omitempty" json:"forceCloudflare,omitempty"`
+	Note            *string   `yaml:"note,omitempty" json:"note,omitempty"`
+}
+
+// Builtins parses and returns a fresh copy of the embedded declarative built-in rules.
+func Builtins() []v1.Rule {
+	var list []v1.Rule
+	if err := yaml.Unmarshal(builtinCatalogYAML, &list); err != nil {
+		panic(fmt.Sprintf("corrupt embedded builtin catalog: %v", err))
+	}
+	for i := range list {
+		list[i].Builtin = true
+		normalizeRule(&list[i])
+	}
+	return list
+}
+
+// Signature computes a deterministic SHA-256 fingerprint of all probe-affecting fields.
+// Renaming a rule or changing its group/note does not invalidate cached probe results.
+func Signature(r v1.Rule) string {
+	h := sha256.New()
+	writeSlice := func(tag string, xs []string) {
+		cp := append([]string(nil), xs...)
+		sort.Strings(cp)
+		_, _ = h.Write([]byte(tag))
+		for _, x := range cp {
+			_, _ = h.Write([]byte(x))
+			_, _ = h.Write([]byte{0})
+		}
+		_, _ = h.Write([]byte{'\n'})
+	}
+	writeSlice("d:", r.Domains)
+	writeSlice("r:", r.ResolveDomains)
+	writeSlice("s:", r.StaticIPs)
+	_, _ = h.Write([]byte("p:" + strconv.Itoa(EffectivePort(r)) + "\n"))
+	_, _ = h.Write([]byte("u:" + strings.TrimSpace(r.ProbeURL) + "\n"))
+	if r.ForceCloudflare {
+		_, _ = h.Write([]byte("cf:1\n"))
+	} else {
+		_, _ = h.Write([]byte("cf:0\n"))
+	}
+	return hex.EncodeToString(h.Sum(nil))[:24]
+}
+
+// EffectivePort returns the target TCP/TLS probe port (default 443).
+func EffectivePort(r v1.Rule) int {
+	if r.Port <= 0 {
+		return 443
+	}
+	return r.Port
+}
+
+// EffectiveResolveDomains returns ResolveDomains when specified, otherwise Domains.
+func EffectiveResolveDomains(r v1.Rule) []string {
+	if len(r.ResolveDomains) > 0 {
+		return r.ResolveDomains
+	}
+	return r.Domains
+}
+
+// ValidateDomain checks whether d is a safe exact DNS hostname (no wildcards, no whitespace, no control chars).
+func ValidateDomain(d string) error {
+	d = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(d)), ".")
+	if d == "" || len(d) > 253 {
+		return fmt.Errorf("invalid domain %q: empty or exceeds 253 characters", d)
+	}
+	if strings.Contains(d, "*") {
+		return fmt.Errorf("invalid domain %q: wildcards are not permitted in hosts rules", d)
+	}
+	if net.ParseIP(d) != nil {
+		return fmt.Errorf("invalid domain %q: IP literals are not valid domains", d)
+	}
+	labels := strings.Split(d, ".")
+	if len(labels) < 2 {
+		return fmt.Errorf("invalid domain %q: must contain at least one dot", d)
+	}
+	for _, lbl := range labels {
+		if len(lbl) == 0 || len(lbl) > 63 {
+			return fmt.Errorf("invalid domain %q: label length out of range", d)
+		}
+		if lbl[0] == '-' || lbl[len(lbl)-1] == '-' {
+			return fmt.Errorf("invalid domain %q: label cannot start or end with hyphen", d)
+		}
+		for i := 0; i < len(lbl); i++ {
+			ch := lbl[i]
+			valid := (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_'
+			if !valid {
+				return fmt.Errorf("invalid domain %q: illegal character %q", d, ch)
+			}
+		}
+	}
+	return nil
+}
+
+// ValidateRule enforces complete schema and safety checks on a rule.
+func ValidateRule(r v1.Rule) error {
+	id := strings.TrimSpace(r.ID)
+	if id == "" || len(id) > 96 {
+		return fmt.Errorf("rule id must be 1..96 characters")
+	}
+	if strings.ContainsAny(id, " \t\r\n#/\\:") {
+		return fmt.Errorf("rule id %q contains illegal characters", id)
+	}
+	if len(r.Domains) == 0 {
+		return fmt.Errorf("rule %q must define at least one domain", id)
+	}
+	for _, d := range r.Domains {
+		if err := ValidateDomain(d); err != nil {
+			return fmt.Errorf("rule %q: %w", id, err)
+		}
+	}
+	for _, d := range r.ResolveDomains {
+		if err := ValidateDomain(d); err != nil {
+			return fmt.Errorf("rule %q resolveDomain: %w", id, err)
+		}
+	}
+	for _, ip := range r.StaticIPs {
+		if net.ParseIP(strings.TrimSpace(ip)) == nil {
+			return fmt.Errorf("rule %q has invalid staticIP %q", id, ip)
+		}
+	}
+	if r.Port < 0 || r.Port > 65535 {
+		return fmt.Errorf("rule %q port %d out of range [0..65535]", id, r.Port)
+	}
+	return nil
+}
+
+func normalizeRule(r *v1.Rule) {
+	r.ID = strings.TrimSpace(r.ID)
+	r.Name = strings.TrimSpace(r.Name)
+	if r.Name == "" {
+		r.Name = r.ID
+	}
+	r.Group = strings.TrimSpace(r.Group)
+	if r.Group == "" {
+		r.Group = "Custom"
+	}
+	r.Domains = dedupeLower(r.Domains)
+	r.ResolveDomains = dedupeLower(r.ResolveDomains)
+	r.StaticIPs = dedupeTrim(r.StaticIPs)
+	r.ProbeURL = strings.TrimSpace(r.ProbeURL)
+	r.Note = strings.TrimSpace(r.Note)
+}
+
+func dedupeLower(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		s = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(s)), ".")
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
+}
+
+func dedupeTrim(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		s = strings.TrimSpace(s)
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
+}
+
+// SummarizeGroups computes stable group counts from a rule slice.
+func SummarizeGroups(rules []v1.Rule) []v1.RuleGroup {
+	order := make([]string, 0, 16)
+	byName := make(map[string]*v1.RuleGroup, 16)
+	for _, r := range rules {
+		g, ok := byName[r.Group]
+		if !ok {
+			g = &v1.RuleGroup{Name: r.Group}
+			byName[r.Group] = g
+			order = append(order, r.Group)
+		}
+		g.Total++
+		if r.Enabled {
+			g.Enabled++
+		}
+	}
+	out := make([]v1.RuleGroup, 0, len(order))
+	for _, name := range order {
+		out = append(out, *byName[name])
+	}
+	return out
+}
+
+// Store manages the transactional merged rule catalog (builtins + rules.yaml overlay).
+type Store struct {
+	mu      sync.RWMutex
+	path    string
+	version int64
+	overlay []OverlayRecord
+	merged  []v1.Rule
+}
+
+// OpenStore initializes the rule store bound to rulesPath.
+func OpenStore(rulesPath string) (*Store, error) {
+	overlay, err := loadOverlay(rulesPath)
+	if err != nil {
+		return nil, err
+	}
+	merged, err := mergeBuiltinsAndOverlay(Builtins(), overlay)
+	if err != nil {
+		return nil, err
+	}
+	return &Store{
+		path:    rulesPath,
+		version: 1,
+		overlay: overlay,
+		merged:  merged,
+	}, nil
+}
+
+// Path returns the rules.yaml path.
+func (s *Store) Path() string {
+	return s.path
+}
+
+// Snapshot returns a deep copy of effective merged rules, group summaries, and current version.
+func (s *Store) Snapshot() ([]v1.Rule, []v1.RuleGroup, int64) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	cp := cloneRules(s.merged)
+	return cp, SummarizeGroups(cp), s.version
+}
+
+// Upsert inserts or fully replaces a rule by ID inside a cross-process transaction.
+func (s *Store) Upsert(ctx context.Context, r v1.Rule) ([]v1.Rule, []v1.RuleGroup, int64, error) {
+	normalizeRule(&r)
+	if err := ValidateRule(r); err != nil {
+		return nil, nil, 0, err
+	}
+	return s.transact(ctx, func(ov []OverlayRecord) ([]OverlayRecord, error) {
+		rec := fullOverlayFromRule(r)
+		for i := range ov {
+			if ov[i].ID == r.ID {
+				ov[i] = rec
+				return ov, nil
+			}
+		}
+		return append(ov, rec), nil
+	})
+}
+
+// Patch partially updates an existing rule while supporting explicit clears of optional fields.
+func (s *Store) Patch(ctx context.Context, id string, p v1.RulePatch) ([]v1.Rule, []v1.RuleGroup, int64, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, nil, 0, fmt.Errorf("empty rule id")
+	}
+	return s.transact(ctx, func(ov []OverlayRecord) ([]OverlayRecord, error) {
+		curMerged, err := mergeBuiltinsAndOverlay(Builtins(), ov)
+		if err != nil {
+			return nil, err
+		}
+		var target *v1.Rule
+		for i := range curMerged {
+			if curMerged[i].ID == id {
+				r := curMerged[i]
+				target = &r
+				break
+			}
+		}
+		if target == nil {
+			return nil, fmt.Errorf("%w: %s", ErrRuleNotFound, id)
+		}
+		applyRulePatch(target, p)
+		normalizeRule(target)
+		if err := ValidateRule(*target); err != nil {
+			return nil, err
+		}
+		rec := fullOverlayFromRule(*target)
+		for i := range ov {
+			if ov[i].ID == id {
+				ov[i] = rec
+				return ov, nil
+			}
+		}
+		return append(ov, rec), nil
+	})
+}
+
+// Delete removes a custom rule or writes a tombstone for a built-in rule.
+func (s *Store) Delete(ctx context.Context, id string) ([]v1.Rule, []v1.RuleGroup, int64, error) {
+	id = strings.TrimSpace(id)
+	builtinIDs := builtinIDMap()
+	return s.transact(ctx, func(ov []OverlayRecord) ([]OverlayRecord, error) {
+		if builtinIDs[id] {
+			tomb := OverlayRecord{ID: id, Deleted: true}
+			for i := range ov {
+				if ov[i].ID == id {
+					ov[i] = tomb
+					return ov, nil
+				}
+			}
+			return append(ov, tomb), nil
+		}
+		out := make([]OverlayRecord, 0, len(ov))
+		found := false
+		for _, rec := range ov {
+			if rec.ID == id {
+				found = true
+				continue
+			}
+			out = append(out, rec)
+		}
+		if !found {
+			return nil, fmt.Errorf("%w: %s", ErrRuleNotFound, id)
+		}
+		return out, nil
+	})
+}
+
+// ToggleGroup enables or disables every effective rule belonging to group.
+func (s *Store) ToggleGroup(ctx context.Context, group string, enabled bool) (changed int, total int, version int64, err error) {
+	group = strings.TrimSpace(group)
+	if group == "" {
+		return 0, 0, 0, fmt.Errorf("group name is required")
+	}
+	_, _, ver, err := s.transact(ctx, func(ov []OverlayRecord) ([]OverlayRecord, error) {
+		curMerged, merr := mergeBuiltinsAndOverlay(Builtins(), ov)
+		if merr != nil {
+			return nil, merr
+		}
+		idx := make(map[string]int, len(ov))
+		for i := range ov {
+			idx[ov[i].ID] = i
+		}
+		for _, r := range curMerged {
+			if !strings.EqualFold(r.Group, group) {
+				continue
+			}
+			total++
+			if r.Enabled == enabled {
+				continue
+			}
+			changed++
+			r.Enabled = enabled
+			rec := fullOverlayFromRule(r)
+			if pos, ok := idx[r.ID]; ok {
+				ov[pos] = rec
+			} else {
+				idx[r.ID] = len(ov)
+				ov = append(ov, rec)
+			}
+		}
+		return ov, nil
+	})
+	return changed, total, ver, err
+}
+
+// ImportRules merges validated imported rules into the overlay transactionally.
+func (s *Store) ImportRules(ctx context.Context, imported []v1.Rule) (int, int, int64, error) {
+	if len(imported) == 0 {
+		return 0, 0, 0, fmt.Errorf("rule pack contains no rules")
+	}
+	for i := range imported {
+		normalizeRule(&imported[i])
+		if err := ValidateRule(imported[i]); err != nil {
+			return 0, 0, 0, err
+		}
+	}
+	merged, _, ver, err := s.transact(ctx, func(ov []OverlayRecord) ([]OverlayRecord, error) {
+		idx := make(map[string]int, len(ov))
+		for i := range ov {
+			idx[ov[i].ID] = i
+		}
+		for _, r := range imported {
+			rec := fullOverlayFromRule(r)
+			if pos, ok := idx[r.ID]; ok {
+				ov[pos] = rec
+			} else {
+				idx[r.ID] = len(ov)
+				ov = append(ov, rec)
+			}
+		}
+		return ov, nil
+	})
+	return len(imported), len(merged), ver, err
+}
+
+// ExportYAML serializes the active effective merged catalog as clean YAML.
+func (s *Store) ExportYAML() ([]byte, error) {
+	rules, _, _ := s.Snapshot()
+	body, err := yaml.Marshal(rules)
+	if err != nil {
+		return nil, err
+	}
+	header := "# NetworkHelper-Core exported rules catalog\n\n"
+	return append([]byte(header), body...), nil
+}
+
+func (s *Store) transact(ctx context.Context, fn func([]OverlayRecord) ([]OverlayRecord, error)) ([]v1.Rule, []v1.RuleGroup, int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	h, err := lock.Acquire(ctx, lock.LockPath(s.path), lock.DefaultOptions())
+	if err != nil {
+		return nil, nil, s.version, err
+	}
+	defer h.Release()
+
+	diskOverlay, err := loadOverlay(s.path)
+	if err != nil {
+		return nil, nil, s.version, err
+	}
+	nextOverlay, err := fn(diskOverlay)
+	if err != nil {
+		return nil, nil, s.version, err
+	}
+	nextMerged, err := mergeBuiltinsAndOverlay(Builtins(), nextOverlay)
+	if err != nil {
+		return nil, nil, s.version, err
+	}
+	if err := saveOverlay(s.path, nextOverlay); err != nil {
+		return nil, nil, s.version, err
+	}
+	s.overlay = nextOverlay
+	s.merged = nextMerged
+	s.version++
+	cp := cloneRules(s.merged)
+	return cp, SummarizeGroups(cp), s.version, nil
+}
+
+func loadOverlay(path string) ([]OverlayRecord, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read rules file %s: %w", path, err)
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return nil, nil
+	}
+	var records []OverlayRecord
+	if err := yaml.Unmarshal(raw, &records); err != nil {
+		return nil, fmt.Errorf("parse rules file %s: %w", path, err)
+	}
+	return records, nil
+}
+
+func saveOverlay(path string, records []OverlayRecord) error {
+	raw, err := yaml.Marshal(records)
+	if err != nil {
+		return fmt.Errorf("marshal rules overlay: %w", err)
+	}
+	header := "# NetworkHelper-Core user rules overlay (overrides built-in catalog by ID)\n\n"
+	return atomic.WriteFile(path, append([]byte(header), raw...), 0o600)
+}
+
+func mergeBuiltinsAndOverlay(builtins []v1.Rule, overlay []OverlayRecord) ([]v1.Rule, error) {
+	out := make([]v1.Rule, 0, len(builtins)+len(overlay))
+	idx := make(map[string]int, len(builtins)+len(overlay))
+	tombstoned := make(map[string]bool)
+
+	for _, b := range builtins {
+		idx[b.ID] = len(out)
+		out = append(out, b)
+	}
+
+	for _, rec := range overlay {
+		id := strings.TrimSpace(rec.ID)
+		if id == "" {
+			continue
+		}
+		if rec.Deleted || (rec.Note != nil && strings.TrimSpace(*rec.Note) == TombstoneMarker) {
+			tombstoned[id] = true
+			continue
+		}
+		delete(tombstoned, id)
+		if pos, ok := idx[id]; ok {
+			applyOverlay(&out[pos], rec)
+			normalizeRule(&out[pos])
+			if err := ValidateRule(out[pos]); err != nil {
+				return nil, err
+			}
+		} else {
+			r := v1.Rule{ID: id, Builtin: false}
+			applyOverlay(&r, rec)
+			normalizeRule(&r)
+			if err := ValidateRule(r); err != nil {
+				return nil, err
+			}
+			idx[id] = len(out)
+			out = append(out, r)
+		}
+	}
+
+	final := make([]v1.Rule, 0, len(out))
+	for _, r := range out {
+		if tombstoned[r.ID] {
+			continue
+		}
+		final = append(final, r)
+	}
+	return final, nil
+}
+
+func applyOverlay(r *v1.Rule, ov OverlayRecord) {
+	if ov.Name != nil {
+		r.Name = *ov.Name
+	}
+	if ov.Group != nil {
+		r.Group = *ov.Group
+	}
+	if ov.Enabled != nil {
+		r.Enabled = *ov.Enabled
+	}
+	if ov.Domains != nil {
+		r.Domains = append([]string(nil), (*ov.Domains)...)
+	}
+	if ov.ResolveDomains != nil {
+		r.ResolveDomains = append([]string(nil), (*ov.ResolveDomains)...)
+	}
+	if ov.StaticIPs != nil {
+		r.StaticIPs = append([]string(nil), (*ov.StaticIPs)...)
+	}
+	if ov.Port != nil {
+		r.Port = *ov.Port
+	}
+	if ov.ProbeURL != nil {
+		r.ProbeURL = *ov.ProbeURL
+	}
+	if ov.ForceCloudflare != nil {
+		r.ForceCloudflare = *ov.ForceCloudflare
+	}
+	if ov.Note != nil {
+		r.Note = *ov.Note
+	}
+}
+
+func applyRulePatch(r *v1.Rule, p v1.RulePatch) {
+	if p.Name != nil {
+		r.Name = *p.Name
+	}
+	if p.Group != nil {
+		r.Group = *p.Group
+	}
+	if p.Enabled != nil {
+		r.Enabled = *p.Enabled
+	}
+	if p.Domains != nil {
+		r.Domains = append([]string(nil), (*p.Domains)...)
+	}
+	if p.ResolveDomains != nil {
+		r.ResolveDomains = append([]string(nil), (*p.ResolveDomains)...)
+	}
+	if p.StaticIPs != nil {
+		r.StaticIPs = append([]string(nil), (*p.StaticIPs)...)
+	}
+	if p.Port != nil {
+		r.Port = *p.Port
+	}
+	if p.ProbeURL != nil {
+		r.ProbeURL = *p.ProbeURL
+	}
+	if p.ForceCloudflare != nil {
+		r.ForceCloudflare = *p.ForceCloudflare
+	}
+	if p.Note != nil {
+		r.Note = *p.Note
+	}
+}
+
+func fullOverlayFromRule(r v1.Rule) OverlayRecord {
+	name := r.Name
+	group := r.Group
+	enabled := r.Enabled
+	domains := append([]string(nil), r.Domains...)
+	resolveDoms := append([]string(nil), r.ResolveDomains...)
+	staticIPs := append([]string(nil), r.StaticIPs...)
+	port := r.Port
+	probeURL := r.ProbeURL
+	forceCF := r.ForceCloudflare
+	note := r.Note
+	return OverlayRecord{
+		ID:              r.ID,
+		Name:            &name,
+		Group:           &group,
+		Enabled:         &enabled,
+		Domains:         &domains,
+		ResolveDomains:  &resolveDoms,
+		StaticIPs:       &staticIPs,
+		Port:            &port,
+		ProbeURL:        &probeURL,
+		ForceCloudflare: &forceCF,
+		Note:            &note,
+	}
+}
+
+func builtinIDMap() map[string]bool {
+	list := Builtins()
+	m := make(map[string]bool, len(list))
+	for _, r := range list {
+		m[r.ID] = true
+	}
+	return m
+}
+
+func cloneRules(in []v1.Rule) []v1.Rule {
+	out := make([]v1.Rule, len(in))
+	for i, r := range in {
+		r.Domains = append([]string(nil), r.Domains...)
+		r.ResolveDomains = append([]string(nil), r.ResolveDomains...)
+		r.StaticIPs = append([]string(nil), r.StaticIPs...)
+		out[i] = r
+	}
+	return out
+}

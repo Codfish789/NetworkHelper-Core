@@ -1,0 +1,462 @@
+# NetworkHelper-Core Built-in Acceleration Catalog
+# Declarative starting ruleset. Exact domains only for enabled rules.
+
+- id: steam-store
+  name: Steam Store
+  group: Steam
+  enabled: true
+  domains:
+    - store.steampowered.com
+    - checkout.steampowered.com
+  probeUrl: https://store.steampowered.com/favicon.ico
+
+- id: steam-community
+  name: Steam Community
+  group: Steam
+  enabled: true
+  domains:
+    - steamcommunity.com
+    - www.steamcommunity.com
+  probeUrl: https://steamcommunity.com/favicon.ico
+
+- id: steam-api
+  name: Steam Auth & API
+  group: Steam
+  enabled: true
+  domains:
+    - api.steampowered.com
+    - login.steampowered.com
+    - help.steampowered.com
+
+- id: steam-akamai-static
+  name: Steam Static Assets (Akamai)
+  group: Steam CDN
+  enabled: true
+  domains:
+    - community.akamai.steamstatic.com
+    - avatars.akamai.steamstatic.com
+    - store.akamai.steamstatic.com
+    - cdn.akamai.steamstatic.com
+    - steamcdn-a.akamaihd.net
+
+- id: steam-cloudflare-static
+  name: Steam Static Assets (Cloudflare)
+  group: Steam CDN
+  enabled: true
+  domains:
+    - community.cloudflare.steamstatic.com
+    - avatars.cloudflare.steamstatic.com
+    - store.cloudflare.steamstatic.com
+
+- id: steam-images
+  name: Steam User Media & Images
+  group: Steam CDN
+  enabled: true
+  domains:
+    - images.steamusercontent.com
+    - steamuserimages-a.akamaihd.net
+    - media.steampowered.com
+
+- id: steam-community-video
+  name: Steam Community Video Thumbnails
+  group: Steam CDN
+  enabled: true
+  domains:
+    - img.youtube.com
+  note: Community video thumbnails are served from YouTube image hosts
+
+- id: github-core
+  name: GitHub Core
+  group: Development
+  enabled: true
+  domains:
+    - github.com
+    - www.github.com
+    - api.github.com
+    - raw.githubusercontent.com
+    - objects.githubusercontent.com
+    - codeload.github.com
+    - gist.github.com
+    - github.githubassets.com
+    - avatars.githubusercontent.com
+    - camo.githubusercontent.com
+
+- id: github-ecosystem
+  name: GitHub Dev & Uploads
+  group: Development
+  enabled: true
+  domains:
+    - github.dev
+    - education.github.com
+    - resources.github.com
+    - uploads.github.com
+    - githubusercontent.com
+    - githubapp.com
+    - github.io
+
+- id: github-releases
+  name: GitHub Releases & Containers
+  group: Development
+  enabled: false
+  domains:
+    - objects-origin.githubusercontent.com
+    - release-assets.githubusercontent.com
+    - pkg-containers.githubusercontent.com
+
+- id: docker-hub
+  name: Docker Hub
+  group: Development
+  enabled: true
+  domains:
+    - registry-1.docker.io
+    - auth.docker.io
+    - hub.docker.com
+    - production.cloudflare.docker.com
+
+- id: huggingface
+  name: Hugging Face
+  group: Development
+  enabled: true
+  domains:
+    - huggingface.co
+    - www.huggingface.co
+    - cdn-lfs.huggingface.co
+    - hf.co
+
+- id: greasyfork
+  name: GreasyFork
+  group: Development
+  enabled: true
+  domains:
+    - greasyfork.org
+    - sleazyfork.org
+
+- id: npm-registry
+  name: npm Registry
+  group: Development
+  enabled: false
+  domains:
+    - registry.npmjs.org
+    - www.npmjs.com
+
+- id: openai
+  name: OpenAI
+  group: Development
+  enabled: false
+  domains:
+    - openai.com
+    - www.openai.com
+    - chat.openai.com
+    - api.openai.com
+    - cdn.oaistatic.com
+    - auth0.openai.com
+
+- id: discord
+  name: Discord
+  group: Communication
+  enabled: true
+  domains:
+    - discord.com
+    - www.discord.com
+    - gateway.discord.gg
+    - cdn.discordapp.com
+    - media.discordapp.net
+    - images-ext-1.discordapp.net
+    - status.discord.com
+
+- id: twitch-core
+  name: Twitch Core
+  group: Live Streaming
+  enabled: true
+  domains:
+    - www.twitch.tv
+    - twitch.tv
+    - m.twitch.tv
+    - static.twitchcdn.net
+    - gql.twitch.tv
+    - id.twitch.tv
+    - passport.twitch.tv
+
+- id: twitch-assets
+  name: Twitch Assets & Chat
+  group: Live Streaming
+  enabled: true
+  domains:
+    - assets.twitch.tv
+    - clips-media-assets2.twitch.tv
+    - panels.twitch.tv
+    - irc-ws.chat.twitch.tv
+    - pubsub-edge.twitch.tv
+    - supervisor.ext-twitch.tv
+    - id-cdn.twitch.tv
+
+- id: nexus-mods
+  name: Nexus Mods
+  group: Mods
+  enabled: true
+  domains:
+    - www.nexusmods.com
+    - nexusmods.com
+    - cdn.nexusmods.com
+    - files.nexus-cdn.com
+    - fandom.com
+
+- id: modio
+  name: Mod.io
+  group: Mods
+  enabled: true
+  domains:
+    - mod.io
+    - binary.lge.modcdn.io
+
+- id: origin-cdn
+  name: Origin / EA Download CDN
+  group: Gaming Platforms
+  enabled: true
+  domains:
+    - origin-a.akamaihd.net
+
+- id: uplay-store
+  name: Ubisoft Store
+  group: Gaming Platforms
+  enabled: true
+  domains:
+    - store.ubisoft.com
+
+- id: roblox
+  name: Roblox
+  group: Gaming Platforms
+  enabled: true
+  domains:
+    - www.roblox.com
+    - roblox.com
+
+- id: epic-games
+  name: Epic Games
+  group: Gaming Platforms
+  enabled: false
+  domains:
+    - www.epicgames.com
+    - epicgames.com
+    - account-public-service-prod.ol.epicgames.com
+    - launcher-public-service-prod06.ol.epicgames.com
+    - catalog-public-service-prod06.ol.epicgames.com
+    - download.epicgames.com
+
+- id: ea-app
+  name: EA App / Origin Auth
+  group: Gaming Platforms
+  enabled: false
+  domains:
+    - www.origin.com
+    - origin.com
+    - accounts.ea.com
+    - signin.ea.com
+    - launcher.dm.origin.com
+
+- id: ubisoft-connect
+  name: Ubisoft Connect
+  group: Gaming Platforms
+  enabled: false
+  domains:
+    - www.ubisoft.com
+    - ubisoft.com
+    - uplay.pc.ubi.com
+    - ubisoftconnect.com
+
+- id: rockstar-games
+  name: Rockstar Games
+  group: Gaming Platforms
+  enabled: false
+  domains:
+    - www.rockstargames.com
+    - rockstargames.com
+    - socialclub.rockstargames.com
+
+- id: gog
+  name: GOG
+  group: Gaming Platforms
+  enabled: false
+  domains:
+    - www.gog.com
+    - gog.com
+    - cdn.gog.com
+    - auth.gog.com
+
+- id: battlenet
+  name: Battle.net
+  group: Gaming Platforms
+  enabled: false
+  domains:
+    - www.battle.net
+    - battle.net
+    - us.battle.net
+    - eu.battle.net
+
+- id: google-fonts
+  name: Google Fonts & Ajax CDN
+  group: Public CDN
+  enabled: true
+  domains:
+    - fonts.gstatic.com
+    - fonts.googleapis.com
+    - ajax.googleapis.com
+    - themes.googleusercontent.com
+
+- id: gravatar-bootstrap
+  name: Gravatar & Bootstrap CDN
+  group: Public CDN
+  enabled: true
+  domains:
+    - gravatar.com
+    - secure.gravatar.com
+    - maxcdn.bootstrapcdn.com
+
+- id: google-translate
+  name: Google Translate
+  group: Public CDN
+  enabled: true
+  domains:
+    - translate.google.com
+    - translate.google.cn
+    - translate.googleapis.com
+
+- id: spotify
+  name: Spotify
+  group: Media
+  enabled: true
+  domains:
+    - spotify.com
+    - open.spotify.com
+    - www.spotify.com
+
+- id: youtube
+  name: YouTube
+  group: Media
+  enabled: false
+  domains:
+    - www.youtube.com
+    - youtube.com
+    - i.ytimg.com
+    - s.ytimg.com
+    - yt3.ggpht.com
+    - i9.ytimg.com
+
+- id: captcha-suite
+  name: Captcha Services (reCAPTCHA / hCaptcha / Arkose)
+  group: Captcha
+  enabled: true
+  domains:
+    - www.recaptcha.net
+    - recaptcha.net
+    - hcaptcha.com
+    - newassets.hcaptcha.com
+    - api.hcaptcha.com
+    - arkoselabs.com
+    - client-api.arkoselabs.com
+
+- id: onedrive
+  name: OneDrive
+  group: Cloud Storage
+  enabled: true
+  domains:
+    - onedrive.live.com
+    - storage.live.com
+
+- id: mega
+  name: MEGA
+  group: Cloud Storage
+  enabled: true
+  domains:
+    - mega.nz
+    - mega.io
+    - mega.co.nz
+
+- id: dropbox
+  name: Dropbox
+  group: Cloud Storage
+  enabled: true
+  domains:
+    - dropbox.com
+    - www.dropbox.com
+    - aem.dropbox.com
+
+- id: nintendo
+  name: Nintendo
+  group: Consoles
+  enabled: false
+  domains:
+    - www.nintendo.com
+    - nintendo.com
+    - accounts.nintendo.com
+    - cdn.nintendo.com
+
+- id: playstation
+  name: PlayStation
+  group: Consoles
+  enabled: false
+  domains:
+    - www.playstation.com
+    - playstation.com
+    - store.playstation.com
+    - auth.api.sonyentertainmentnetwork.com
+
+- id: xbox
+  name: Xbox
+  group: Consoles
+  enabled: false
+  domains:
+    - www.xbox.com
+    - xbox.com
+    - xboxlive.com
+    - www.xboxlive.com
+
+- id: pixiv
+  name: Pixiv
+  group: Social & Creative
+  enabled: false
+  domains:
+    - www.pixiv.net
+    - pixiv.net
+    - s.pximg.net
+    - i.pximg.net
+
+- id: twitter-x
+  name: Twitter / X
+  group: Social & Creative
+  enabled: false
+  domains:
+    - x.com
+    - www.x.com
+    - twitter.com
+    - www.twitter.com
+    - abs.twimg.com
+    - pbs.twimg.com
+    - video.twimg.com
+
+- id: reddit
+  name: Reddit
+  group: Social & Creative
+  enabled: false
+  domains:
+    - www.reddit.com
+    - reddit.com
+    - styles.redditmedia.com
+    - preview.redd.it
+    - i.redd.it
+
+- id: web-essentials
+  name: Creative & Hosting (Pinterest / ArtStation / Imgur / Vercel)
+  group: Other
+  enabled: true
+  domains:
+    - pinterest.com
+    - www.pinterest.com
+    - artstation.com
+    - www.artstation.com
+    - imgur.com
+    - i.imgur.com
+    - vercel.app
+    - vercel.com
+    - appcenter.ms
+    - in.appcenter.ms
