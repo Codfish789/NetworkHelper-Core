@@ -9,11 +9,14 @@ import (
 )
 
 const (
-	TypeA       uint16 = 1
-	TypeAAAA    uint16 = 28
-	ClassIN     uint16 = 1
-	headerLen          = 12
-	maxPtrJumps        = 16
+	TypeA             uint16 = 1
+	TypeAAAA          uint16 = 28
+	ClassIN           uint16 = 1
+	headerLen                = 12
+	maxPtrJumps              = 16
+	maxDecodedNameLen        = 255
+	maxNameLabels            = 128
+	maxQDCount               = 16
 )
 
 var (
@@ -32,11 +35,14 @@ type Answer struct {
 
 // Response is the parsed result of a DNS wire response packet.
 type Response struct {
-	TxID         uint16
-	RCode        uint8
-	Truncated    bool
-	QuestionName string
-	Answers      []Answer
+	TxID          uint16
+	RCode         uint8
+	Truncated     bool
+	QuestionCount int
+	QuestionName  string
+	QuestionType  uint16
+	QuestionClass uint16
+	Answers       []Answer
 }
 
 // BuildQuery constructs a minimal RFC 1035 standard recursion-desired DNS query packet.
@@ -77,26 +83,43 @@ func ParseResponse(pkt []byte, expectedTxID uint16) (Response, error) {
 	if flags&0x8000 == 0 {
 		return Response{}, ErrNotResponse
 	}
-	resp := Response{
-		TxID:      txID,
-		RCode:     uint8(flags & 0x000F),
-		Truncated: flags&0x0200 != 0,
-	}
-
 	qdCount := int(binary.BigEndian.Uint16(pkt[4:6]))
 	anCount := int(binary.BigEndian.Uint16(pkt[6:8]))
+	if qdCount > maxQDCount {
+		return Response{}, fmt.Errorf("%w: question count %d exceeds limit %d", ErrMalformedPacket, qdCount, maxQDCount)
+	}
+
+	resp := Response{
+		TxID:          txID,
+		RCode:         uint8(flags & 0x000F),
+		Truncated:     flags&0x0200 != 0,
+		QuestionCount: qdCount,
+	}
 
 	offset := headerLen
 	for i := 0; i < qdCount; i++ {
-		qname, next, err := decodeName(pkt, offset)
-		if err != nil {
-			return Response{}, err
-		}
+		var next int
+		var err error
 		if i == 0 {
+			var qname string
+			qname, next, err = decodeName(pkt, offset)
+			if err != nil {
+				return Response{}, err
+			}
+			if next+4 > len(pkt) {
+				return Response{}, fmt.Errorf("%w: truncated question section", ErrMalformedPacket)
+			}
 			resp.QuestionName = qname
-		}
-		if next+4 > len(pkt) {
-			return Response{}, fmt.Errorf("%w: truncated question section", ErrMalformedPacket)
+			resp.QuestionType = binary.BigEndian.Uint16(pkt[next : next+2])
+			resp.QuestionClass = binary.BigEndian.Uint16(pkt[next+2 : next+4])
+		} else {
+			next, err = skipName(pkt, offset)
+			if err != nil {
+				return Response{}, err
+			}
+			if next+4 > len(pkt) {
+				return Response{}, fmt.Errorf("%w: truncated question section", ErrMalformedPacket)
+			}
 		}
 		offset = next + 4
 	}
@@ -152,12 +175,17 @@ func decodeName(pkt []byte, offset int) (string, int, error) {
 	cur := offset
 	nextAfter := -1
 	jumps := 0
+	totalWireBytes := 0
 	for {
 		if cur >= len(pkt) {
 			return "", 0, fmt.Errorf("%w: name exceeds packet bounds", ErrMalformedPacket)
 		}
 		length := pkt[cur]
 		if length == 0 {
+			totalWireBytes++
+			if totalWireBytes > maxDecodedNameLen {
+				return "", 0, fmt.Errorf("%w: decoded name exceeds %d octets", ErrMalformedPacket, maxDecodedNameLen)
+			}
 			if nextAfter < 0 {
 				nextAfter = cur + 1
 			}
@@ -170,6 +198,9 @@ func decodeName(pkt []byte, offset int) (string, int, error) {
 			ptr := int(binary.BigEndian.Uint16(pkt[cur:cur+2]) & 0x3FFF)
 			if ptr >= len(pkt) {
 				return "", 0, fmt.Errorf("%w: pointer out of bounds", ErrMalformedPacket)
+			}
+			if ptr >= cur {
+				return "", 0, ErrCompressionLoop
 			}
 			if nextAfter < 0 {
 				nextAfter = cur + 2
@@ -188,19 +219,27 @@ func decodeName(pkt []byte, offset int) (string, int, error) {
 		if end > len(pkt) {
 			return "", 0, fmt.Errorf("%w: label exceeds packet bounds", ErrMalformedPacket)
 		}
+		totalWireBytes += 1 + int(length)
+		if totalWireBytes > maxDecodedNameLen || len(labels) >= maxNameLabels {
+			return "", 0, fmt.Errorf("%w: decoded name exceeds RFC 1035 limits", ErrMalformedPacket)
+		}
 		labels = append(labels, string(pkt[cur+1:end]))
 		cur = end
 	}
 }
 
 func skipName(pkt []byte, offset int) (int, error) {
-	jumps := 0
+	totalWireBytes := 0
+	labelCount := 0
 	for {
 		if offset >= len(pkt) {
 			return 0, fmt.Errorf("%w: name exceeds packet bounds", ErrMalformedPacket)
 		}
 		length := pkt[offset]
 		if length == 0 {
+			if totalWireBytes+1 > maxDecodedNameLen {
+				return 0, fmt.Errorf("%w: name exceeds %d octets", ErrMalformedPacket, maxDecodedNameLen)
+			}
 			return offset + 1, nil
 		}
 		if length&0xC0 == 0xC0 {
@@ -211,8 +250,10 @@ func skipName(pkt []byte, offset int) (int, error) {
 			if ptr >= len(pkt) {
 				return 0, fmt.Errorf("%w: pointer out of bounds", ErrMalformedPacket)
 			}
-			// Verify pointer chain does not cycle.
-			if err := verifyPointerTarget(pkt, ptr, jumps+1); err != nil {
+			if ptr >= offset {
+				return 0, ErrCompressionLoop
+			}
+			if err := verifyPointerTarget(pkt, ptr, 1, totalWireBytes, labelCount); err != nil {
 				return 0, err
 			}
 			return offset + 2, nil
@@ -220,11 +261,16 @@ func skipName(pkt []byte, offset int) (int, error) {
 		if length&0xC0 != 0 {
 			return 0, fmt.Errorf("%w: reserved label flags 0x%02x", ErrMalformedPacket, length)
 		}
+		totalWireBytes += 1 + int(length)
+		labelCount++
+		if totalWireBytes > maxDecodedNameLen || labelCount > maxNameLabels {
+			return 0, fmt.Errorf("%w: name exceeds RFC 1035 limits", ErrMalformedPacket)
+		}
 		offset += 1 + int(length)
 	}
 }
 
-func verifyPointerTarget(pkt []byte, offset int, jumps int) error {
+func verifyPointerTarget(pkt []byte, offset int, jumps, totalWireBytes, labelCount int) error {
 	for {
 		if jumps > maxPtrJumps {
 			return ErrCompressionLoop
@@ -234,18 +280,33 @@ func verifyPointerTarget(pkt []byte, offset int, jumps int) error {
 		}
 		length := pkt[offset]
 		if length == 0 {
+			if totalWireBytes+1 > maxDecodedNameLen {
+				return fmt.Errorf("%w: name exceeds %d octets", ErrMalformedPacket, maxDecodedNameLen)
+			}
 			return nil
 		}
 		if length&0xC0 == 0xC0 {
 			if offset+1 >= len(pkt) {
 				return fmt.Errorf("%w: truncated nested pointer", ErrMalformedPacket)
 			}
-			offset = int(binary.BigEndian.Uint16(pkt[offset:offset+2]) & 0x3FFF)
+			nextPtr := int(binary.BigEndian.Uint16(pkt[offset:offset+2]) & 0x3FFF)
+			if nextPtr >= len(pkt) {
+				return fmt.Errorf("%w: pointer target out of bounds", ErrMalformedPacket)
+			}
+			if nextPtr >= offset {
+				return ErrCompressionLoop
+			}
+			offset = nextPtr
 			jumps++
 			continue
 		}
 		if length&0xC0 != 0 {
 			return fmt.Errorf("%w: reserved label flags", ErrMalformedPacket)
+		}
+		totalWireBytes += 1 + int(length)
+		labelCount++
+		if totalWireBytes > maxDecodedNameLen || labelCount > maxNameLabels {
+			return fmt.Errorf("%w: name exceeds RFC 1035 limits", ErrMalformedPacket)
 		}
 		offset += 1 + int(length)
 	}

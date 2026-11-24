@@ -55,5 +55,18 @@
   "doctor.ipupdate.disabled": "設定により無効",
   "doctor.ipupdate.warn": "稼働=%[1]v（%[3]d 秒あたり %[2]d 回試行、間隔 %[4]d 秒、最新エラー=%[5]s）",
   "doctor.ipupdate.warn_hint": "Cloudflare プールやカスタム IP フィード URL への到達性を確認してください。",
-  "doctor.ipupdate.ok": "稼働=%[1]v（%[3]d 秒あたり %[2]d 回試行、間隔 %[4]d 秒、累計 %[5]d 回）"
+  "doctor.ipupdate.ok": "稼働=%[1]v（%[3]d 秒あたり %[2]d 回試行、間隔 %[4]d 秒、累計 %[5]d 回）",
+  "doctor.proxy_tls.name": "プロキシ上流 TLS 検証",
+  "doctor.proxy_tls.detail": "proxy.insecureUpstream=true により上流 TLS 証明書検証が無効です",
+  "doctor.proxy_tls.hint": "信頼済みローカル検証時を除き、proxy.insecureUpstream=false に設定してください。",
+  "doctor.control_bind.name": "制御 API 公開範囲",
+  "doctor.control_bind.detail": "control.allowExternal=true によりループバック以外での待受が許可されています（%s）",
+  "doctor.control_bind.hint": "強力な Bearer シークレットを設定し、可能な限りループバックまたは SSH トンネルを使用してください。",
+  "doctor.proxy.stopped_passive": "設定済み（%s；読み取り専用診断のためポート検査を省略）",
+  "doctor.ca_expiry.name": "ローカルルート CA 有効期限",
+  "doctor.ca_expiry.detail": "ルート CA 証明書の有効期限が近づいています（%s）",
+  "doctor.ca_expiry.hint": "/api/v1/ca/rotate でローカルルート CA をローテーションし、OS 信頼を再登録してください。",
+  "doctor.audit_log.name": "監査ログ永続化",
+  "doctor.audit_log.warn": "監査ログの書き込み失敗が %d 件記録されました（最新: %s）",
+  "doctor.audit_log.warn_hint": "Core データディレクトリの権限と空き容量を確認してください。"
 }

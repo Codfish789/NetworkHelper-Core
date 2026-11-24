@@ -29,7 +29,7 @@ func ValidateSubscription(sub v1.Subscription) error {
 	if strings.ContainsAny(id, " \t\r\n#/\\:") {
 		return fmt.Errorf("subscription id %q contains illegal characters", id)
 	}
-	if _, err := netguard.ValidateOutboundURL(sub.URL, true); err != nil {
+	if _, err := netguard.ValidateOutboundURL(sub.URL, false); err != nil {
 		return fmt.Errorf("subscription %q invalid url: %w", id, err)
 	}
 	if sub.UpdateIntervalSec < 0 {

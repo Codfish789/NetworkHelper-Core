@@ -15,13 +15,13 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
-	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/Codfish789/NetworkHelper-Core/internal/netguard"
 	"github.com/Codfish789/NetworkHelper-Core/internal/storage/atomic"
 	"github.com/Codfish789/NetworkHelper-Core/internal/storage/lock"
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
@@ -329,14 +329,92 @@ func (c *LeafCertCache) Size() int {
 	return c.order.Len()
 }
 
+// RotateCA removes existing OS/NSS trust for any current CA, archives/replaces the CA keypair
+// with a fresh 10-year ECDSA P-256 Root CA under the CA file lock, and optionally re-installs trust.
+func RotateCA(ctx context.Context, caDir string, cfg v1.ProxyConfig, reinstallTrust bool) (v1.CAStatus, error) {
+	if err := os.MkdirAll(caDir, 0o700); err != nil {
+		return InspectCA(ctx, caDir, cfg), fmt.Errorf("create CA dir: %w", err)
+	}
+	if existing, err := LoadCA(caDir); err == nil {
+		_ = platformRemoveSystemTrust(ctx, existing)
+		_ = platformRemoveNSSTrust(ctx, existing, cfg)
+	}
+	lockCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	lh, err := lock.Acquire(lockCtx, filepath.Join(caDir, "ca.nh.lock"), lock.DefaultOptions())
+	if err != nil {
+		return InspectCA(ctx, caDir, cfg), fmt.Errorf("acquire CA lock: %w", err)
+	}
+	defer lh.Release()
+
+	certPath, keyPath := CAPaths(caDir)
+	_ = os.Remove(certPath)
+	_ = os.Remove(keyPath)
+
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return InspectCA(ctx, caDir, cfg), fmt.Errorf("generate CA key: %w", err)
+	}
+	serial, err := randomSerial()
+	if err != nil {
+		return InspectCA(ctx, caDir, cfg), err
+	}
+	spki, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
+	if err != nil {
+		return InspectCA(ctx, caDir, cfg), fmt.Errorf("marshal CA public key: %w", err)
+	}
+	skiHash := sha256.Sum256(spki)
+	now := time.Now().UTC()
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject: pkix.Name{
+			CommonName:   "NetworkHelper Local Root CA",
+			Organization: []string{"NetworkHelper"},
+		},
+		SubjectKeyId:          skiHash[:20],
+		NotBefore:             now.Add(-1 * time.Hour),
+		NotAfter:              now.AddDate(10, 0, 0),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		MaxPathLen:            0,
+		MaxPathLenZero:        true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		return InspectCA(ctx, caDir, cfg), fmt.Errorf("sign CA certificate: %w", err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyDER, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		return InspectCA(ctx, caDir, cfg), fmt.Errorf("marshal CA key: %w", err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+	if err := atomic.WritePrivateFile(keyPath, keyPEM); err != nil {
+		return InspectCA(ctx, caDir, cfg), fmt.Errorf("write CA key: %w", err)
+	}
+	if err := atomic.WriteFile(certPath, certPEM, 0o644); err != nil {
+		_ = os.Remove(keyPath)
+		return InspectCA(ctx, caDir, cfg), fmt.Errorf("write CA cert: %w", err)
+	}
+	if reinstallTrust {
+		pair, lerr := LoadCA(caDir)
+		if lerr != nil {
+			return InspectCA(ctx, caDir, cfg), lerr
+		}
+		if err := platformInstallSystemTrust(ctx, pair); err != nil {
+			return InspectCA(ctx, caDir, cfg), err
+		}
+		_ = platformInstallNSSTrust(ctx, pair, cfg)
+	}
+	return InspectCA(ctx, caDir, cfg), nil
+}
+
 // CertificateFor returns a cached or freshly signed leaf certificate for host (with singleflight deduplication).
 func (c *LeafCertCache) CertificateFor(host string) (*tls.Certificate, error) {
 	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
-	if host == "" {
-		return nil, fmt.Errorf("empty SNI host")
-	}
-	if net.ParseIP(strings.Trim(host, "[]")) != nil {
-		return nil, fmt.Errorf("refusing to sign leaf certificate for raw IP literal %q", host)
+	if !netguard.IsValidDNSName(host) {
+		return nil, fmt.Errorf("refusing to sign leaf certificate for invalid hostname %q", host)
 	}
 
 	c.mu.Lock()

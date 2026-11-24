@@ -183,22 +183,25 @@ func (l *namedPipeListener) Accept() (net.Conn, error) {
 		if err != nil && !errors.Is(err, windows.ERROR_PIPE_CONNECTED) {
 			if !errors.Is(err, windows.ERROR_IO_PENDING) {
 				_ = windows.CloseHandle(ev)
-				_ = windows.CloseHandle(h)
 				if isTransientPipeAcceptErr(err) {
+					// Pre-create replacement instance BEFORE closing h so kernel never drops to 0 instances.
+					l.precreateNextHandle()
+					_ = windows.CloseHandle(h)
 					continue
 				}
+				_ = windows.CloseHandle(h)
 				return nil, err
 			}
 			handles := []windows.Handle{ev, closeEv}
 			waitRes, werr := windows.WaitForMultipleObjects(handles, false, windows.INFINITE)
 			if werr != nil {
-				cancelAndWaitOverlapped(h, &ov)
+				_, _ = cancelAndWaitOverlapped(h, &ov)
 				_ = windows.CloseHandle(ev)
 				_ = windows.CloseHandle(h)
 				return nil, werr
 			}
 			if waitRes == windows.WAIT_OBJECT_0+1 {
-				cancelAndWaitOverlapped(h, &ov)
+				_, _ = cancelAndWaitOverlapped(h, &ov)
 				_ = windows.CloseHandle(ev)
 				_ = windows.CloseHandle(h)
 				return nil, net.ErrClosed
@@ -206,10 +209,12 @@ func (l *namedPipeListener) Accept() (net.Conn, error) {
 			var transferred uint32
 			if gerr := windows.GetOverlappedResult(h, &ov, &transferred, true); gerr != nil {
 				_ = windows.CloseHandle(ev)
-				_ = windows.CloseHandle(h)
 				if isTransientPipeAcceptErr(gerr) {
+					l.precreateNextHandle()
+					_ = windows.CloseHandle(h)
 					continue
 				}
+				_ = windows.CloseHandle(h)
 				return nil, gerr
 			}
 		}
@@ -246,11 +251,20 @@ func (l *namedPipeListener) Addr() net.Addr {
 	return pipeAddr(l.name)
 }
 
-func cancelAndWaitOverlapped(h windows.Handle, ov *windows.Overlapped) {
+// cancelAndWaitOverlapped cancels an overlapped I/O request and blocks until the kernel finishes.
+// If the I/O actually completed before cancellation took effect, it returns the completed bytes
+// so callers never silently drop data and desynchronize HTTP/1.1 framing.
+func cancelAndWaitOverlapped(h windows.Handle, ov *windows.Overlapped) (int, error) {
 	_ = windows.CancelIoEx(h, ov)
 	var transferred uint32
-	// Block until kernel guarantees it will no longer write into stack-allocated ov or buffer.
-	_ = windows.GetOverlappedResult(h, ov, &transferred, true)
+	gerr := windows.GetOverlappedResult(h, ov, &transferred, true)
+	if gerr == nil {
+		return int(transferred), nil
+	}
+	if errors.Is(gerr, windows.ERROR_BROKEN_PIPE) || errors.Is(gerr, windows.ERROR_HANDLE_EOF) {
+		return int(transferred), io.EOF
+	}
+	return int(transferred), gerr
 }
 
 func clampTimeoutMs(d time.Duration) uint32 {
@@ -327,14 +341,23 @@ func (c *namedPipeConn) waitIO(h, closeEv, dlEv windows.Handle, ov *windows.Over
 		if dl := deadline.Load(); dl > 0 {
 			rem := time.Until(time.Unix(0, dl))
 			if rem <= 0 {
-				cancelAndWaitOverlapped(h, ov)
+				n, cerr := cancelAndWaitOverlapped(h, ov)
+				if cerr == nil && n > 0 {
+					return n, nil
+				}
+				if errors.Is(cerr, io.EOF) {
+					return n, io.EOF
+				}
 				return 0, osTimeoutError{}
 			}
 			timeoutMs = clampTimeoutMs(rem)
 		}
 		res, err := windows.WaitForMultipleObjects(handles, false, timeoutMs)
 		if err != nil {
-			cancelAndWaitOverlapped(h, ov)
+			n, cerr := cancelAndWaitOverlapped(h, ov)
+			if cerr == nil && n > 0 {
+				return n, nil
+			}
 			return 0, err
 		}
 		switch res {
@@ -348,15 +371,24 @@ func (c *namedPipeConn) waitIO(h, closeEv, dlEv windows.Handle, ov *windows.Over
 			}
 			return int(n), nil
 		case windows.WAIT_OBJECT_0 + 1:
-			cancelAndWaitOverlapped(h, ov)
+			n, cerr := cancelAndWaitOverlapped(h, ov)
+			if cerr == nil && n > 0 {
+				return n, nil
+			}
 			return 0, net.ErrClosed
 		case windows.WAIT_OBJECT_0 + 2:
 			continue
 		case uint32(windows.WAIT_TIMEOUT):
-			cancelAndWaitOverlapped(h, ov)
+			n, cerr := cancelAndWaitOverlapped(h, ov)
+			if cerr == nil && n > 0 {
+				return n, nil
+			}
+			if errors.Is(cerr, io.EOF) {
+				return n, io.EOF
+			}
 			return 0, osTimeoutError{}
 		default:
-			cancelAndWaitOverlapped(h, ov)
+			_, _ = cancelAndWaitOverlapped(h, ov)
 			return 0, fmt.Errorf("unexpected pipe wait result: %d", res)
 		}
 	}
@@ -384,13 +416,14 @@ func (c *namedPipeConn) Read(b []byte) (int, error) {
 
 	var ov windows.Overlapped
 	ov.HEvent = ev
-	var done uint32
-	err = windows.ReadFile(h, b, &done, &ov)
+	err = windows.ReadFile(h, b, nil, &ov)
 	if err == nil {
+		var done uint32
+		_ = windows.GetOverlappedResult(h, &ov, &done, false)
 		return int(done), nil
 	}
 	if errors.Is(err, windows.ERROR_BROKEN_PIPE) || errors.Is(err, windows.ERROR_HANDLE_EOF) {
-		return int(done), io.EOF
+		return 0, io.EOF
 	}
 	if !errors.Is(err, windows.ERROR_IO_PENDING) {
 		return 0, err
@@ -420,9 +453,10 @@ func (c *namedPipeConn) Write(b []byte) (int, error) {
 
 	var ov windows.Overlapped
 	ov.HEvent = ev
-	var done uint32
-	err = windows.WriteFile(h, b, &done, &ov)
+	err = windows.WriteFile(h, b, nil, &ov)
 	if err == nil {
+		var done uint32
+		_ = windows.GetOverlappedResult(h, &ov, &done, false)
 		return int(done), nil
 	}
 	if !errors.Is(err, windows.ERROR_IO_PENDING) {
@@ -467,12 +501,19 @@ func (c *namedPipeConn) SetDeadline(t time.Time) error {
 	return c.SetWriteDeadline(t)
 }
 
-func (c *namedPipeConn) SetReadDeadline(t time.Time) error {
+func encodeDeadlineNano(t time.Time) int64 {
 	if t.IsZero() {
-		c.readDeadline.Store(0)
-	} else {
-		c.readDeadline.Store(t.UnixNano())
+		return 0
 	}
+	ns := t.UnixNano()
+	if ns <= 0 {
+		return 1 // Non-zero past sentinel so pre-epoch deadlines expire immediately instead of becoming infinite.
+	}
+	return ns
+}
+
+func (c *namedPipeConn) SetReadDeadline(t time.Time) error {
+	c.readDeadline.Store(encodeDeadlineNano(t))
 	c.mu.Lock()
 	if !c.closed {
 		_ = windows.SetEvent(c.readDeadlineEv)
@@ -482,11 +523,7 @@ func (c *namedPipeConn) SetReadDeadline(t time.Time) error {
 }
 
 func (c *namedPipeConn) SetWriteDeadline(t time.Time) error {
-	if t.IsZero() {
-		c.writeDeadline.Store(0)
-	} else {
-		c.writeDeadline.Store(t.UnixNano())
-	}
+	c.writeDeadline.Store(encodeDeadlineNano(t))
 	c.mu.Lock()
 	if !c.closed {
 		_ = windows.SetEvent(c.writeDeadlineEv)

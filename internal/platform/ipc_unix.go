@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+	"time"
 )
 
 type unixPeerListener struct {
@@ -56,7 +57,7 @@ func ListenIPC(socketPath string) (net.Listener, error) {
 		if int(st.Uid) != uid && st.Uid != 0 {
 			return nil, fmt.Errorf("ipc dir %s owned by uid %d (expected %d or root)", dir, st.Uid, uid)
 		}
-		if dinfo.Mode().Perm()&0o022 != 0 {
+		if dinfo.Mode().Perm()&0o077 != 0 {
 			if err := os.Chmod(dir, 0o700); err != nil {
 				return nil, fmt.Errorf("tighten ipc dir %s permissions: %w", dir, err)
 			}
@@ -67,6 +68,11 @@ func ListenIPC(socketPath string) (net.Listener, error) {
 		if info.Mode()&os.ModeSymlink != 0 || info.Mode()&os.ModeSocket == 0 {
 			return nil, fmt.Errorf("refusing to overwrite non-socket file %s", absPath)
 		}
+		// Probe whether another live daemon is already listening on this socket before unlinking.
+		if conn, derr := net.DialTimeout("unix", absPath, 150*time.Millisecond); derr == nil {
+			_ = conn.Close()
+			return nil, fmt.Errorf("ipc socket %s is already in use by another live process", absPath)
+		}
 		if err := os.Remove(absPath); err != nil {
 			return nil, fmt.Errorf("remove stale ipc socket %s: %w", absPath, err)
 		}
@@ -76,6 +82,7 @@ func ListenIPC(socketPath string) (net.Listener, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listen unix %s: %w", absPath, err)
 	}
+	ln.SetUnlinkOnClose(true)
 	if err := os.Chmod(absPath, 0o600); err != nil {
 		_ = ln.Close()
 		_ = os.Remove(absPath)
@@ -104,9 +111,8 @@ func (l *unixPeerListener) Accept() (net.Conn, error) {
 }
 
 func (l *unixPeerListener) Close() error {
-	err := l.inner.Close()
-	_ = os.Remove(l.socketPath)
-	return err
+	// net.UnixListener unlinks the socket automatically via SetUnlinkOnClose(true).
+	return l.inner.Close()
 }
 
 func (l *unixPeerListener) Addr() net.Addr {

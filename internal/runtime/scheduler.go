@@ -15,6 +15,7 @@ const maxSchedulerEvents = 50
 type Scheduler struct {
 	daemon *Daemon
 
+	opMu             sync.Mutex
 	mu               sync.Mutex
 	running          bool
 	cancel           context.CancelFunc
@@ -38,6 +39,9 @@ func NewScheduler(d *Daemon) *Scheduler {
 
 // Start begins dual-cycle background scheduling using cfg (with optional overrides).
 func (s *Scheduler) Start(req v1.SchedulerStartRequest) (v1.SchedulerStatus, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
 	cfg, _ := s.daemon.cfgStore.Snapshot()
 	refreshSec := cfg.Scheduler.RefreshIntervalSec
 	healthSec := cfg.Scheduler.HealthCheckSec
@@ -89,6 +93,9 @@ func (s *Scheduler) Start(req v1.SchedulerStartRequest) (v1.SchedulerStatus, err
 
 // Stop halts the background scheduler cleanly.
 func (s *Scheduler) Stop() v1.SchedulerStatus {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
 	s.mu.Lock()
 	if !s.running {
 		st := s.statusLocked()

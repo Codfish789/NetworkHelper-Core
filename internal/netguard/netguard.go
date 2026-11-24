@@ -142,6 +142,47 @@ func (p Policy) isPermittedDialAddr(addr netip.Addr) bool {
 	return p.loopbackAllowed() && addr.IsLoopback()
 }
 
+// IsLoopbackHost reports whether host is "localhost" or a loopback IP literal (127.0.0.0/8, ::1).
+func IsLoopbackHost(host string) bool {
+	h := strings.Trim(strings.TrimSpace(host), "[]")
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(h)
+	return err == nil && ip.Unmap().IsLoopback()
+}
+
+// IsValidDNSName reports whether host is a valid concrete RFC 1035 DNS hostname
+// (no wildcards, no raw IP literals, no control chars or whitespace, <=253 chars, valid labels).
+func IsValidDNSName(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if h == "" || len(h) > 253 || !strings.Contains(h, ".") {
+		return false
+	}
+	if strings.ContainsAny(h, " \t\r\n\x00*/\\:@") {
+		return false
+	}
+	if _, err := netip.ParseAddr(strings.Trim(h, "[]")); err == nil {
+		return false
+	}
+	labels := strings.Split(h, ".")
+	for _, lbl := range labels {
+		if len(lbl) == 0 || len(lbl) > 63 {
+			return false
+		}
+		if lbl[0] == '-' || lbl[len(lbl)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(lbl); i++ {
+			c := lbl[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // ValidateOutboundURL validates an external HTTP(S) URL under DefaultPolicy.
 func ValidateOutboundURL(rawURL string, allowHTTP bool) (*url.URL, error) {
 	return DefaultPolicy.ValidateOutboundURL(rawURL, allowHTTP)
@@ -160,16 +201,17 @@ func (p Policy) ValidateOutboundURL(rawURL string, allowHTTP bool) (*url.URL, er
 	if err != nil {
 		return nil, fmt.Errorf("invalid URL: %w", err)
 	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "https" && !(allowHTTP && scheme == "http") {
-		return nil, fmt.Errorf("%w: scheme %q is not permitted", ErrBlockedAddress, u.Scheme)
-	}
 	if u.User != nil {
 		return nil, fmt.Errorf("%w: embedded URL credentials are not permitted", ErrBlockedAddress)
 	}
 	host := strings.TrimSpace(u.Hostname())
 	if host == "" {
 		return nil, fmt.Errorf("%w: URL missing hostname", ErrBlockedAddress)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	loopbackHTTP := scheme == "http" && p.loopbackAllowed() && IsLoopbackHost(host)
+	if scheme != "https" && !(allowHTTP && scheme == "http") && !loopbackHTTP {
+		return nil, fmt.Errorf("%w: scheme %q is not permitted (HTTPS required)", ErrBlockedAddress, u.Scheme)
 	}
 	if addr, err := netip.ParseAddr(strings.Trim(host, "[]")); err == nil {
 		if !p.isPermittedDialAddr(addr) {
@@ -279,6 +321,10 @@ func (p Policy) NewSafeHTTPClient(timeout time.Duration, maxRedirects int, allow
 			}
 			if len(via) > maxRedirects {
 				return fmt.Errorf("stopped after %d redirects", maxRedirects)
+			}
+			// Never permit HTTPS-to-HTTP protocol downgrade redirects.
+			if len(via) > 0 && strings.EqualFold(via[len(via)-1].URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+				return fmt.Errorf("%w: refusing HTTPS-to-HTTP redirect downgrade", ErrBlockedAddress)
 			}
 			if _, err := p.ValidateOutboundURL(req.URL.String(), allowHTTP); err != nil {
 				return err

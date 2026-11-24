@@ -110,9 +110,12 @@ func (c *Client) doRaw(ctx context.Context, method, path, accept string, limit i
 		return nil, err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		return nil, fmt.Errorf("read response: %w", err)
+	}
+	if int64(len(raw)) > limit {
+		return nil, fmt.Errorf("response body exceeds maximum allowed size (%d bytes)", limit)
 	}
 	if resp.StatusCode >= 400 {
 		var env ErrorEnvelope
@@ -123,6 +126,13 @@ func (c *Client) doRaw(ctx context.Context, method, path, accept string, limit i
 		return nil, &APIError{
 			Code:    ErrCodeInternalError,
 			Message: strings.TrimSpace(string(raw)),
+			Status:  resp.StatusCode,
+		}
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, &APIError{
+			Code:    ErrCodeInternalError,
+			Message: fmt.Sprintf("unexpected HTTP status %d", resp.StatusCode),
 			Status:  resp.StatusCode,
 		}
 	}
@@ -158,9 +168,13 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, d
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	const maxJSONResponseBytes int64 = 16 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxJSONResponseBytes+1))
 	if err != nil {
 		return fmt.Errorf("read response: %w", err)
+	}
+	if int64(len(raw)) > maxJSONResponseBytes {
+		return fmt.Errorf("response body exceeds maximum allowed size (%d bytes)", maxJSONResponseBytes)
 	}
 	if resp.StatusCode >= 400 {
 		var env ErrorEnvelope
@@ -171,6 +185,13 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, d
 		return &APIError{
 			Code:    ErrCodeInternalError,
 			Message: strings.TrimSpace(string(raw)),
+			Status:  resp.StatusCode,
+		}
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return &APIError{
+			Code:    ErrCodeInternalError,
+			Message: fmt.Sprintf("unexpected HTTP status %d", resp.StatusCode),
 			Status:  resp.StatusCode,
 		}
 	}
@@ -382,6 +403,12 @@ func (c *Client) CARemove(ctx context.Context) (CAStatus, error) {
 	return out, err
 }
 
+func (c *Client) CARotate(ctx context.Context, reinstallTrust bool) (CAStatus, error) {
+	var out CAStatus
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/ca/rotate", CARotateRequest{ReinstallTrust: reinstallTrust}, &out)
+	return out, err
+}
+
 func (c *Client) RedirectStatus(ctx context.Context) (RedirectStatus, error) {
 	var out RedirectStatus
 	err := c.doJSON(ctx, http.MethodGet, "/api/v1/redirect/status", nil, &out)
@@ -501,14 +528,30 @@ func (c *Client) IPAutoUpdateRunNow(ctx context.Context) (IPAutoUpdateStatus, er
 }
 
 func (c *Client) Doctor(ctx context.Context) (DoctorReport, error) {
+	return c.DoctorWithLang(ctx, "")
+}
+
+func (c *Client) DoctorWithLang(ctx context.Context, lang string) (DoctorReport, error) {
+	path := "/api/v1/doctor"
+	if lang = strings.TrimSpace(lang); lang != "" {
+		path += "?lang=" + url.QueryEscape(lang)
+	}
 	var out DoctorReport
-	err := c.doJSON(ctx, http.MethodGet, "/api/v1/doctor", nil, &out)
+	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
 	return out, err
 }
 
 func (c *Client) Locales(ctx context.Context) (LocalesResponse, error) {
+	return c.LocalesWithLang(ctx, "")
+}
+
+func (c *Client) LocalesWithLang(ctx context.Context, lang string) (LocalesResponse, error) {
+	path := "/api/v1/locales"
+	if lang = strings.TrimSpace(lang); lang != "" {
+		path += "?lang=" + url.QueryEscape(lang)
+	}
 	var out LocalesResponse
-	err := c.doJSON(ctx, http.MethodGet, "/api/v1/locales", nil, &out)
+	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
 	return out, err
 }
 
@@ -615,5 +658,16 @@ func (c *Client) StreamEvents(ctx context.Context, cursor int64, handler func(Ev
 			dataBuf.WriteString(val)
 		}
 	}
-	return scanner.Err()
+	if err := scanner.Err(); err != nil {
+		return err
+	}
+	if dataBuf.Len() > 0 {
+		var ev EventEnvelope
+		if uerr := json.Unmarshal([]byte(dataBuf.String()), &ev); uerr == nil {
+			if herr := handler(ev); herr != nil {
+				return herr
+			}
+		}
+	}
+	return nil
 }

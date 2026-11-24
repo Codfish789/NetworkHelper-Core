@@ -94,7 +94,7 @@ func (s *Server) registerRoutes() {
 	})
 	m.HandleFunc("POST /api/v1/hosts/restore", func(w http.ResponseWriter, r *http.Request) {
 		var req v1.RestoreRequest
-		if err := decodeJSON(r, &req, 64*1024); err != nil {
+		if err := decodeJSON(w, r, &req, 64*1024); err != nil {
 			writeAPIError(w, err)
 			return
 		}
@@ -113,7 +113,7 @@ func (s *Server) registerRoutes() {
 	})
 	m.HandleFunc("POST /api/v1/rules", func(w http.ResponseWriter, r *http.Request) {
 		var rule v1.Rule
-		if err := decodeJSON(r, &rule, 512*1024); err != nil {
+		if err := decodeJSON(w, r, &rule, 512*1024); err != nil {
 			writeAPIError(w, err)
 			return
 		}
@@ -131,7 +131,7 @@ func (s *Server) registerRoutes() {
 	})
 	m.HandleFunc("PATCH /api/v1/rules/{id}", func(w http.ResponseWriter, r *http.Request) {
 		var patch v1.RulePatch
-		if err := decodeJSON(r, &patch, 512*1024); err != nil {
+		if err := decodeJSON(w, r, &patch, 512*1024); err != nil {
 			writeAPIError(w, err)
 			return
 		}
@@ -172,7 +172,7 @@ func (s *Server) registerRoutes() {
 	})
 	m.HandleFunc("POST /api/v1/rules/group-toggle", func(w http.ResponseWriter, r *http.Request) {
 		var req v1.GroupToggleRequest
-		if err := decodeJSON(r, &req, 64*1024); err != nil {
+		if err := decodeJSON(w, r, &req, 64*1024); err != nil {
 			writeAPIError(w, err)
 			return
 		}
@@ -190,7 +190,7 @@ func (s *Server) registerRoutes() {
 	})
 	m.HandleFunc("POST /api/v1/rules/import", func(w http.ResponseWriter, r *http.Request) {
 		var req v1.RuleImportRequest
-		if err := decodeJSON(r, &req, catalog.MaxPackBytes+16*1024); err != nil {
+		if err := decodeJSON(w, r, &req, catalog.MaxPackBytes+16*1024); err != nil {
 			writeAPIError(w, err)
 			return
 		}
@@ -232,12 +232,11 @@ func (s *Server) registerRoutes() {
 
 	// Config
 	m.HandleFunc("GET /api/v1/config", func(w http.ResponseWriter, r *http.Request) {
-		cfg, ver := s.daemon.ConfigStore().Snapshot()
-		writeJSON(w, http.StatusOK, v1.ConfigResponse{Version: ver, Config: cfg})
+		writeJSON(w, http.StatusOK, s.daemon.ConfigResponse())
 	})
 	m.HandleFunc("PATCH /api/v1/config", func(w http.ResponseWriter, r *http.Request) {
 		var req v1.ConfigPatchRequest
-		if err := decodeJSON(r, &req, 1<<20); err != nil {
+		if err := decodeJSON(w, r, &req, 1<<20); err != nil {
 			writeAPIError(w, err)
 			return
 		}
@@ -255,24 +254,32 @@ func (s *Server) registerRoutes() {
 	})
 	m.HandleFunc("POST /api/v1/proxy/start", func(w http.ResponseWriter, r *http.Request) {
 		if err := s.daemon.StartProxy(); err != nil {
+			s.daemon.RecordAudit("proxy.start", "api", "error", err.Error(), nil)
 			writeAPIError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, s.daemon.ProxyStatus())
+		st := s.daemon.ProxyStatus()
+		s.daemon.RecordAudit("proxy.start", "api", "ok", st.Listen, nil)
+		writeJSON(w, http.StatusOK, st)
 	})
 	m.HandleFunc("POST /api/v1/proxy/stop", func(w http.ResponseWriter, r *http.Request) {
 		if err := s.daemon.StopProxy(r.Context()); err != nil {
+			s.daemon.RecordAudit("proxy.stop", "api", "error", err.Error(), nil)
 			writeAPIError(w, err)
 			return
 		}
+		s.daemon.RecordAudit("proxy.stop", "api", "ok", "stopped", nil)
 		writeJSON(w, http.StatusOK, s.daemon.ProxyStatus())
 	})
 	m.HandleFunc("POST /api/v1/proxy/restart", func(w http.ResponseWriter, r *http.Request) {
 		if err := s.daemon.RestartProxy(); err != nil {
+			s.daemon.RecordAudit("proxy.restart", "api", "error", err.Error(), nil)
 			writeAPIError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, s.daemon.ProxyStatus())
+		st := s.daemon.ProxyStatus()
+		s.daemon.RecordAudit("proxy.restart", "api", "ok", st.Listen, nil)
+		writeJSON(w, http.StatusOK, st)
 	})
 
 	// CA & Trust
@@ -297,6 +304,19 @@ func (s *Server) registerRoutes() {
 	})
 	m.HandleFunc("POST /api/v1/ca/remove", func(w http.ResponseWriter, r *http.Request) {
 		st, err := s.daemon.CARemove(r.Context())
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
+	})
+	m.HandleFunc("POST /api/v1/ca/rotate", func(w http.ResponseWriter, r *http.Request) {
+		var req v1.CARotateRequest
+		if err := decodeJSON(w, r, &req, 64*1024); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		st, err := s.daemon.CARotate(r.Context(), req.ReinstallTrust)
 		if err != nil {
 			writeAPIError(w, err)
 			return
@@ -331,19 +351,23 @@ func (s *Server) registerRoutes() {
 	})
 	m.HandleFunc("POST /api/v1/scheduler/start", func(w http.ResponseWriter, r *http.Request) {
 		var req v1.SchedulerStartRequest
-		if err := decodeJSON(r, &req, 64*1024); err != nil {
+		if err := decodeJSON(w, r, &req, 64*1024); err != nil {
 			writeAPIError(w, err)
 			return
 		}
 		st, err := s.daemon.Scheduler().Start(req)
 		if err != nil {
+			s.daemon.RecordAudit("scheduler.start", "api", "error", err.Error(), nil)
 			writeAPIError(w, err)
 			return
 		}
+		s.daemon.RecordAudit("scheduler.start", "api", "ok", fmt.Sprintf("refresh=%ds health=%ds", st.RefreshIntervalSec, st.HealthCheckSec), nil)
 		writeJSON(w, http.StatusOK, st)
 	})
 	m.HandleFunc("POST /api/v1/scheduler/stop", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, s.daemon.Scheduler().Stop())
+		st := s.daemon.Scheduler().Stop()
+		s.daemon.RecordAudit("scheduler.stop", "api", "ok", "stopped", nil)
+		writeJSON(w, http.StatusOK, st)
 	})
 
 	// Cloudflare
@@ -351,7 +375,15 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, http.StatusOK, s.daemon.CloudflareStatus())
 	})
 	m.HandleFunc("POST /api/v1/cloudflare/refresh", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, s.daemon.CloudflareRefresh(r.Context()))
+		st := s.daemon.CloudflareRefresh(r.Context())
+		outcome := "ok"
+		detail := fmt.Sprintf("poolSize=%d origin=%s", st.PoolSize, st.Origin)
+		if st.LastError != "" {
+			outcome = "error"
+			detail = st.LastError
+		}
+		s.daemon.RecordAudit("cloudflare.refresh", "api", outcome, detail, nil)
+		writeJSON(w, http.StatusOK, st)
 	})
 
 	// Cloud Subscriptions
@@ -360,7 +392,7 @@ func (s *Server) registerRoutes() {
 	})
 	m.HandleFunc("POST /api/v1/subscriptions", func(w http.ResponseWriter, r *http.Request) {
 		var sub v1.Subscription
-		if err := decodeJSON(r, &sub, 256*1024); err != nil {
+		if err := decodeJSON(w, r, &sub, 256*1024); err != nil {
 			writeAPIError(w, err)
 			return
 		}
@@ -373,7 +405,7 @@ func (s *Server) registerRoutes() {
 	})
 	m.HandleFunc("PATCH /api/v1/subscriptions/{id}", func(w http.ResponseWriter, r *http.Request) {
 		var patch v1.SubscriptionPatch
-		if err := decodeJSON(r, &patch, 256*1024); err != nil {
+		if err := decodeJSON(w, r, &patch, 256*1024); err != nil {
 			writeAPIError(w, err)
 			return
 		}
@@ -403,7 +435,7 @@ func (s *Server) registerRoutes() {
 	})
 	m.HandleFunc("POST /api/v1/subscriptions/{id}/sync", func(w http.ResponseWriter, r *http.Request) {
 		var req v1.SubscriptionSyncRequest
-		if err := decodeJSON(r, &req, 64*1024); err != nil {
+		if err := decodeJSON(w, r, &req, 64*1024); err != nil {
 			writeAPIError(w, err)
 			return
 		}
@@ -416,7 +448,7 @@ func (s *Server) registerRoutes() {
 	})
 	m.HandleFunc("POST /api/v1/subscriptions/sync-all", func(w http.ResponseWriter, r *http.Request) {
 		var req v1.SubscriptionSyncRequest
-		if err := decodeJSON(r, &req, 64*1024); err != nil {
+		if err := decodeJSON(w, r, &req, 64*1024); err != nil {
 			writeAPIError(w, err)
 			return
 		}
@@ -433,13 +465,25 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, http.StatusOK, s.daemon.IPUpdater().Status())
 	})
 	m.HandleFunc("POST /api/v1/ip-update/start", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, s.daemon.IPUpdater().Start())
+		st := s.daemon.IPUpdater().Start()
+		s.daemon.RecordAudit("ip_update.start", "api", "ok", fmt.Sprintf("running=%v", st.Running), nil)
+		writeJSON(w, http.StatusOK, st)
 	})
 	m.HandleFunc("POST /api/v1/ip-update/stop", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, s.daemon.IPUpdater().Stop())
+		st := s.daemon.IPUpdater().Stop()
+		s.daemon.RecordAudit("ip_update.stop", "api", "ok", "stopped", nil)
+		writeJSON(w, http.StatusOK, st)
 	})
 	m.HandleFunc("POST /api/v1/ip-update/run", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, s.daemon.IPUpdater().RunNow(r.Context()))
+		st := s.daemon.IPUpdater().RunNow(r.Context())
+		outcome := "ok"
+		detail := fmt.Sprintf("poolSize=%d total=%d", st.LastPoolSize, st.TotalAttempts)
+		if st.LastError != "" {
+			outcome = "error"
+			detail = st.LastError
+		}
+		s.daemon.RecordAudit("ip_update.run", "api", outcome, detail, nil)
+		writeJSON(w, http.StatusOK, st)
 	})
 
 	// Locales, Doctor, Logs, Audit, Support Bundle, Metrics, Shutdown
@@ -451,12 +495,24 @@ func (s *Server) registerRoutes() {
 	})
 	m.HandleFunc("GET /api/v1/logs", func(w http.ResponseWriter, r *http.Request) {
 		level := r.URL.Query().Get("level")
-		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-		since, _ := strconv.ParseInt(r.URL.Query().Get("sinceSeq"), 10, 64)
+		limit, err := parseNonNegIntQuery(r.URL.Query().Get("limit"), "limit")
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		since, err := parseNonNegInt64Query(r.URL.Query().Get("sinceSeq"), "sinceSeq")
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
 		writeJSON(w, http.StatusOK, s.daemon.Logs().Query(level, limit, since))
 	})
 	m.HandleFunc("GET /api/v1/audit", func(w http.ResponseWriter, r *http.Request) {
-		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		limit, err := parseNonNegIntQuery(r.URL.Query().Get("limit"), "limit")
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
 		writeJSON(w, http.StatusOK, s.daemon.AuditEntries(limit))
 	})
 	m.HandleFunc("GET /api/v1/support-bundle", func(w http.ResponseWriter, r *http.Request) {
@@ -469,9 +525,34 @@ func (s *Server) registerRoutes() {
 		_, _ = w.Write([]byte(s.daemon.RenderMetrics(r.Context())))
 	})
 	m.HandleFunc("POST /api/v1/shutdown", func(w http.ResponseWriter, r *http.Request) {
+		s.daemon.RecordAudit("daemon.shutdown", "api", "ok", "graceful shutdown requested", nil)
 		writeJSON(w, http.StatusAccepted, map[string]string{"status": "shutting_down"})
 		s.daemon.TriggerShutdown()
 	})
+}
+
+func parseNonNegIntQuery(raw, name string) (int, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, nil
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v < 0 {
+		return 0, v1.NewAPIError(v1.ErrCodeValidationFailed, fmt.Sprintf("invalid %s query parameter: must be a non-negative integer", name), false, nil)
+	}
+	return v, nil
+}
+
+func parseNonNegInt64Query(raw, name string) (int64, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, nil
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v < 0 {
+		return 0, v1.NewAPIError(v1.ErrCodeValidationFailed, fmt.Sprintf("invalid %s query parameter: must be a non-negative integer", name), false, nil)
+	}
+	return v, nil
 }
 
 func canonicalProbeFingerprint(kind string, req v1.ProbeJobRequest) string {
@@ -483,7 +564,7 @@ func canonicalProbeFingerprint(kind string, req v1.ProbeJobRequest) string {
 
 func (s *Server) handleStartProbe(w http.ResponseWriter, r *http.Request) {
 	var req v1.ProbeJobRequest
-	if err := decodeJSON(r, &req, 256*1024); err != nil {
+	if err := decodeJSON(w, r, &req, 256*1024); err != nil {
 		writeAPIError(w, err)
 		return
 	}
@@ -500,7 +581,7 @@ func (s *Server) handleStartProbe(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleStartPreview(w http.ResponseWriter, r *http.Request) {
 	var req v1.ProbeJobRequest
-	if err := decodeJSON(r, &req, 256*1024); err != nil {
+	if err := decodeJSON(w, r, &req, 256*1024); err != nil {
 		writeAPIError(w, err)
 		return
 	}
@@ -517,7 +598,7 @@ func (s *Server) handleStartPreview(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDirectApply(w http.ResponseWriter, r *http.Request) {
 	var req v1.ProbeJobRequest
-	if err := decodeJSON(r, &req, 256*1024); err != nil {
+	if err := decodeJSON(w, r, &req, 256*1024); err != nil {
 		writeAPIError(w, err)
 		return
 	}
@@ -537,7 +618,7 @@ func (s *Server) handleStartHealth(w http.ResponseWriter, r *http.Request) {
 		RequestID string `json:"requestId"`
 		Source    string `json:"source"`
 	}
-	if err := decodeJSON(r, &req, 64*1024); err != nil {
+	if err := decodeJSON(w, r, &req, 64*1024); err != nil {
 		writeAPIError(w, err)
 		return
 	}
@@ -553,7 +634,7 @@ func (s *Server) handleStartHealth(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleStartResolvers(w http.ResponseWriter, r *http.Request) {
 	var req v1.ResolverBenchRequest
-	if err := decodeJSON(r, &req, 64*1024); err != nil {
+	if err := decodeJSON(w, r, &req, 64*1024); err != nil {
 		writeAPIError(w, err)
 		return
 	}
@@ -579,10 +660,17 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var afterSeq int64
-	if raw := r.URL.Query().Get("cursor"); raw != "" {
-		afterSeq, _ = strconv.ParseInt(raw, 10, 64)
-	} else if raw := r.Header.Get("Last-Event-ID"); raw != "" {
-		afterSeq, _ = strconv.ParseInt(raw, 10, 64)
+	if raw := strings.TrimSpace(r.URL.Query().Get("cursor")); raw != "" {
+		parsed, err := parseNonNegInt64Query(raw, "cursor")
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		afterSeq = parsed
+	} else if raw := strings.TrimSpace(r.Header.Get("Last-Event-ID")); raw != "" {
+		if parsed, err := strconv.ParseInt(raw, 10, 64); err == nil && parsed >= 0 {
+			afterSeq = parsed
+		}
 	}
 
 	backlog, gap, ch, unsub, err := s.daemon.Bus().Subscribe(afterSeq)

@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"strings"
+
+	"github.com/Codfish789/NetworkHelper-Core/internal/netguard"
 )
 
 const (
@@ -100,13 +102,59 @@ func readLineLimited(br *bufio.Reader, limit int) ([]byte, error) {
 	}
 }
 
-// LooksLikeHTTP returns true if the peeked initial bytes match a standard HTTP/1.x method prefix.
-// Forward-proxy CONNECT is intentionally excluded.
+// LooksLikeHTTP returns true if the peeked initial bytes look like an HTTP/1.x request line
+// (including extension methods and CONNECT so they are routed through bounded HTTP inspection
+// and policy enforcement rather than bypassed via raw TLS bridging).
 func LooksLikeHTTP(peek []byte) bool {
+	if len(peek) == 0 {
+		return false
+	}
+	// Standard methods + WebDAV/extension methods + CONNECT (which HTTP handler explicitly blocks with 405).
 	s := string(peek)
-	for _, m := range []string{"GET ", "POST ", "PUT ", "DELETE ", "HEAD ", "OPTIONS ", "PATCH ", "TRACE "} {
+	for _, m := range []string{"GET ", "POST ", "PUT ", "DELETE ", "HEAD ", "OPTIONS ", "PATCH ", "TRACE ", "CONNECT "} {
 		if strings.HasPrefix(s, m) {
 			return true
+		}
+	}
+	// Match any uppercase ASCII HTTP token followed by a space (e.g., PROPFIND, MKCOL, MOVE, COPY, LOCK).
+	sp := strings.IndexByte(s, ' ')
+	if sp >= 3 && sp <= 16 {
+		allUpper := true
+		for i := 0; i < sp; i++ {
+			c := s[i]
+			if c < 'A' || c > 'Z' {
+				allUpper = false
+				break
+			}
+		}
+		if allUpper {
+			return true
+		}
+	}
+	return false
+}
+
+// isLeadingCRLFOrHTTP2Preface detects malformed leading whitespace/CRLF or HTTP/2 cleartext preface
+// on an ALPN-negotiated HTTP/1.1 connection so it cannot smuggle past HTTP inspection into raw bridging.
+func isLeadingCRLFOrHTTP2Preface(peek []byte) bool {
+	if len(peek) == 0 {
+		return false
+	}
+	if peek[0] == '\r' || peek[0] == '\n' {
+		return true
+	}
+	return strings.HasPrefix(string(peek), "PRI ")
+}
+
+func hasConnectionToken(h http.Header, token string) bool {
+	if h == nil {
+		return false
+	}
+	for _, val := range h.Values("Connection") {
+		for _, part := range strings.Split(val, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), token) {
+				return true
+			}
 		}
 	}
 	return false
@@ -224,7 +272,11 @@ func parseSNIFromClientHello(data []byte) string {
 					break
 				}
 				if nameType == 0x00 { // host_name
-					return strings.ToLower(strings.TrimSuffix(string(ext[p:p+nameLen]), "."))
+					cand := strings.ToLower(strings.TrimSuffix(string(ext[p:p+nameLen]), "."))
+					if !netguard.IsValidDNSName(cand) {
+						return ""
+					}
+					return cand
 				}
 				p += nameLen
 			}

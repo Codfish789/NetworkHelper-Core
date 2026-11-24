@@ -118,8 +118,15 @@ func (s *Server) serveWithSecurity(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 2. Origin / Referer protection for browser callers (strict same-host or explicit allowlist; no wildcard ports).
+	// 2. Fetch-Metadata & Origin protection for browser callers (strict same-host or explicit allowlist; no wildcard ports).
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	fetchSite := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))
+	if strings.EqualFold(fetchSite, "cross-site") {
+		if origin == "" || !s.isAllowedOrigin(origin, r.Host) {
+			writeAPIError(w, v1.NewAPIError(v1.ErrCodeForbidden, "cross-site browser request rejected", false, nil))
+			return
+		}
+	}
 	if origin != "" {
 		if !s.isAllowedOrigin(origin, r.Host) {
 			writeAPIError(w, v1.NewAPIError(v1.ErrCodeForbidden, "cross-origin request rejected", false, nil))
@@ -223,6 +230,14 @@ func (s *Server) isAllowedOrigin(origin, reqHost string) bool {
 	if s.allowedOrigins[origin] {
 		return true
 	}
+	if s.daemon != nil {
+		cfg, _ := s.daemon.ConfigStore().Snapshot()
+		for _, ao := range cfg.Control.AllowedOrigins {
+			if ao == origin {
+				return true
+			}
+		}
+	}
 	u, err := url.Parse(origin)
 	if err != nil {
 		return false
@@ -233,7 +248,11 @@ func (s *Server) isAllowedOrigin(origin, reqHost string) bool {
 	if u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 		return false
 	}
-	// Only permit exact same host:port origin as this control listener (no wildcard arbitrary localhost ports).
+	// When allowExternal=true, require explicit allowedOrigins rather than auto-trusting r.Host.
+	if s.allowExternal {
+		return false
+	}
+	// On loopback listeners, permit exact same host:port origin as this control listener (no wildcard arbitrary localhost ports).
 	if reqHost != "" && strings.EqualFold(u.Host, reqHost) {
 		return true
 	}
@@ -259,9 +278,14 @@ func writeAPIError(w http.ResponseWriter, err error) {
 	writeJSON(w, apiErr.HTTPStatus(), v1.ErrorEnvelope{Error: *apiErr})
 }
 
-func decodeJSON(r *http.Request, dst any, maxBytes int64) error {
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any, maxBytes int64) error {
 	if maxBytes <= 0 {
 		maxBytes = 2 << 20
+	}
+	if w != nil {
+		rc := http.NewResponseController(w)
+		_ = rc.SetReadDeadline(time.Now().Add(15 * time.Second))
+		defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
 	if err != nil {

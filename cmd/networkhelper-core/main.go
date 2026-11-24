@@ -84,10 +84,49 @@ func runServe(args []string) int {
 		return 2
 	}
 
+	modeVal := strings.ToLower(strings.TrimSpace(*mode))
+	if modeVal != "user" && modeVal != "service" {
+		fmt.Fprintf(os.Stderr, "invalid --mode %q (expected user or service)\n", *mode)
+		return 2
+	}
+
+	var fileSecret string
+	if sf := strings.TrimSpace(*secretFile); sf != "" {
+		if err := atomic.CheckPrivateFile(sf); err != nil {
+			fmt.Fprintf(os.Stderr, "unsafe --secret-file %s: %v\n", sf, err)
+			return 1
+		}
+		rawSec, rerr := os.ReadFile(sf)
+		if rerr != nil {
+			fmt.Fprintf(os.Stderr, "read --secret-file %s: %v\n", sf, rerr)
+			return 1
+		}
+		fileSecret = strings.TrimSpace(string(rawSec))
+		if fileSecret == "" {
+			fmt.Fprintf(os.Stderr, "--secret-file %s is empty\n", sf)
+			return 2
+		}
+	}
+
 	absDir, err := filepath.Abs(*dataDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "resolve data-dir: %v\n", err)
 		return 1
+	}
+
+	// Pre-validate config and control listen settings before acquiring locks or starting background subsystems.
+	preCfg, preErr := config.LoadFile(filepath.Join(absDir, "config.yaml"))
+	if preErr != nil {
+		fmt.Fprintf(os.Stderr, "invalid config.yaml: %v\n", preErr)
+		return 1
+	}
+	preListen := strings.TrimSpace(*ctrlListen)
+	if preListen == "" {
+		preListen = preCfg.Control.Listen
+	}
+	if err := config.ValidateControlListen(preListen, preCfg.Control.AllowExternal, preCfg.Proxy.Listen, preCfg.Proxy.HTTPListen); err != nil {
+		fmt.Fprintf(os.Stderr, "invalid control listener configuration: %v\n", err)
+		return 2
 	}
 
 	guard, err := platform.AcquireInstanceLock(absDir)
@@ -105,7 +144,7 @@ func runServe(args []string) int {
 		DataDir:    absDir,
 		HostsPath:  *hostsPath,
 		IPCAddress: ipcAddr,
-		Mode:       *mode,
+		Mode:       modeVal,
 		LogMirror:  os.Stderr,
 		OnShutdown: stop,
 	})
@@ -133,26 +172,7 @@ func runServe(args []string) int {
 		return 2
 	}
 
-	var secret string
-	if sf := strings.TrimSpace(*secretFile); sf != "" {
-		if err := atomic.CheckPrivateFile(sf); err != nil {
-			fmt.Fprintf(os.Stderr, "unsafe --secret-file %s: %v\n", sf, err)
-			_ = d.Close(context.Background())
-			return 1
-		}
-		rawSec, rerr := os.ReadFile(sf)
-		if rerr != nil {
-			fmt.Fprintf(os.Stderr, "read --secret-file %s: %v\n", sf, rerr)
-			_ = d.Close(context.Background())
-			return 1
-		}
-		secret = strings.TrimSpace(string(rawSec))
-		if secret == "" {
-			fmt.Fprintf(os.Stderr, "--secret-file %s is empty\n", sf)
-			_ = d.Close(context.Background())
-			return 2
-		}
-	}
+	secret := fileSecret
 	if secret == "" {
 		secret = strings.TrimSpace(os.Getenv("NETWORKHELPER_SECRET"))
 	}
@@ -172,14 +192,18 @@ func runServe(args []string) int {
 		_ = d.Close(context.Background())
 		return 2
 	}
+	var ephemeralSecretPath string
 	if secret == "" && !*noSecret {
 		secret = config.GenerateSecret()
-		if werr := atomic.WritePrivateFile(filepath.Join(absDir, "control.secret"), []byte(secret+"\n")); werr != nil {
+		ephemeralSecretPath = filepath.Join(absDir, "control.secret")
+		if werr := atomic.WritePrivateFile(ephemeralSecretPath, []byte(secret+"\n")); werr != nil {
 			fmt.Fprintf(os.Stderr, "write control.secret: %v\n", werr)
 			_ = d.Close(context.Background())
 			return 1
 		}
+		defer os.Remove(ephemeralSecretPath)
 	}
+	d.SetSecretConfigured(secret != "")
 
 	var tcpLn net.Listener
 	if listenAddr != "" && listenAddr != "off" {
@@ -214,7 +238,7 @@ func runServe(args []string) int {
 		"instanceId":      d.Bus().InstanceID(),
 		"protocolVersion": buildinfo.ProtocolVersion,
 		"pid":             os.Getpid(),
-		"mode":            *mode,
+		"mode":            modeVal,
 		"startedAt":       time.Now().UTC(),
 	}
 	if tcpLn != nil {
@@ -227,7 +251,9 @@ func runServe(args []string) int {
 		endpointInfo["secret"] = secret
 	}
 	if rawEP, merr := json.MarshalIndent(endpointInfo, "", "  "); merr == nil {
-		_ = atomic.WritePrivateFile(filepath.Join(absDir, "core-endpoint.json"), rawEP)
+		if werr := atomic.WritePrivateFile(filepath.Join(absDir, "core-endpoint.json"), rawEP); werr != nil {
+			fmt.Fprintf(os.Stderr, "warning: write core-endpoint.json: %v\n", werr)
+		}
 	}
 	defer os.Remove(filepath.Join(absDir, "core-endpoint.json"))
 
@@ -239,9 +265,10 @@ func runServe(args []string) int {
 	}
 
 	ctrlSrv := control.NewServer(control.Options{
-		Daemon:        d,
-		Secret:        secret,
-		AllowExternal: cfg.Control.AllowExternal,
+		Daemon:         d,
+		Secret:         secret,
+		AllowExternal:  cfg.Control.AllowExternal,
+		AllowedOrigins: cfg.Control.AllowedOrigins,
 	})
 
 	serveErr := control.ServeListeners(ctx, tcpLn, ipcLn, ctrlSrv)

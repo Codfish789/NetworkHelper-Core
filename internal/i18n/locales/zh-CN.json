@@ -55,5 +55,18 @@
   "doctor.ipupdate.disabled": "已在配置中禁用",
   "doctor.ipupdate.warn": "运行=%[1]v（每 %[3]d 秒内 %[2]d 次尝试，间隔 %[4]d 秒，最近错误=%[5]s）",
   "doctor.ipupdate.warn_hint": "请检查 Cloudflare IP 池源及自定义 IP 源 URL 的网络连通性。",
-  "doctor.ipupdate.ok": "运行=%[1]v（每 %[3]d 秒内 %[2]d 次尝试，间隔 %[4]d 秒，累计 %[5]d 次）"
+  "doctor.ipupdate.ok": "运行=%[1]v（每 %[3]d 秒内 %[2]d 次尝试，间隔 %[4]d 秒，累计 %[5]d 次）",
+  "doctor.proxy_tls.name": "代理上游 TLS 校验",
+  "doctor.proxy_tls.detail": "proxy.insecureUpstream=true 已禁用上游 TLS 证书校验",
+  "doctor.proxy_tls.hint": "除非正在排查受信任的本地测试端点，否则请将 proxy.insecureUpstream 设为 false。",
+  "doctor.control_bind.name": "控制面暴露面",
+  "doctor.control_bind.detail": "control.allowExternal=true 允许非回环控制面绑定（%s）",
+  "doctor.control_bind.hint": "请确保配置了高强度 Bearer 密钥，并优先使用回环地址或 SSH 隧道。",
+  "doctor.proxy.stopped_passive": "已配置（%s；只读诊断未执行端口探测）",
+  "doctor.ca_expiry.name": "本地根证书 CA 有效期",
+  "doctor.ca_expiry.detail": "根证书 CA 即将到期（%s）",
+  "doctor.ca_expiry.hint": "请通过 /api/v1/ca/rotate 轮换本地根证书并重新安装系统信任。",
+  "doctor.audit_log.name": "审计日志持久化",
+  "doctor.audit_log.warn": "检测到 %d 次审计日志写入失败（最近错误：%s）",
+  "doctor.audit_log.warn_hint": "请检查 Core 数据目录的文件权限和剩余磁盘空间。"
 }

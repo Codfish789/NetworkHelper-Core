@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -62,7 +64,9 @@ type Daemon struct {
 	subMgr      *SubscriptionManager
 	ipUpdater   *IPUpdater
 
+	proxyOpMu          sync.Mutex
 	snapMu             sync.RWMutex
+	secretConfigured   bool
 	dnsCascade         *resolver.Cascade
 	limiter            *netprobe.Limiter
 	lastResults        []v1.RuleProbeResult
@@ -165,17 +169,52 @@ func (d *Daemon) Close(ctx context.Context) error {
 	d.subMgr.Stop()
 	d.scheduler.Stop()
 	d.jobs.WaitAll(5 * time.Second)
+	d.proxyOpMu.Lock()
 	if d.proxySrv.Status().Running {
 		cfg, _ := d.cfgStore.Snapshot()
+		needRestore := cfg.Hosts.Mode == "loopback" || d.hasLoopbackHostsEntries(cfg)
 		_ = d.proxySrv.Stop()
-		if cfg.Hosts.Mode == "loopback" {
+		d.proxyOpMu.Unlock()
+		if needRestore {
 			// Prevent stranding hosts at 127.0.0.1 when proxy exits, even if caller ctx is already canceled.
 			restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 			defer cancel()
 			_, _ = d.RestoreHosts(restoreCtx, false)
 		}
+	} else {
+		d.proxyOpMu.Unlock()
 	}
 	return nil
+}
+
+// SetSecretConfigured records whether an effective control-plane bearer secret is active.
+func (d *Daemon) SetSecretConfigured(configured bool) {
+	d.snapMu.Lock()
+	d.secretConfigured = configured
+	d.snapMu.Unlock()
+}
+
+func (d *Daemon) isSecretConfigured() bool {
+	d.snapMu.RLock()
+	defer d.snapMu.RUnlock()
+	return d.secretConfigured
+}
+
+// ConfigResponse returns the current versioned configuration with runtime control-secret status populated.
+func (d *Daemon) ConfigResponse() v1.ConfigResponse {
+	cfg, ver := d.cfgStore.Snapshot()
+	cfg.Control.SecretConfigured = d.isSecretConfigured() || strings.TrimSpace(cfg.Control.Secret) != ""
+	return v1.ConfigResponse{Version: ver, Config: cfg}
+}
+
+func (d *Daemon) hasLoopbackHostsEntries(cfg v1.Config) bool {
+	hSt := d.hostsMgr.Inspect(cfg.Hosts)
+	for _, e := range hSt.Entries {
+		if ip := net.ParseIP(strings.TrimSpace(e.IP)); ip != nil && ip.IsLoopback() {
+			return true
+		}
+	}
+	return false
 }
 
 // SetIPCAddress updates the effective IPC listener address reported by Info() and Snapshot().
@@ -374,6 +413,7 @@ func (d *Daemon) Locales(explicitLang, acceptLang string) v1.LocalesResponse {
 // Snapshot builds the complete atomic operational projection.
 func (d *Daemon) Snapshot(ctx context.Context) v1.Snapshot {
 	cfg, cfgVer := d.cfgStore.Snapshot()
+	cfg.Control.SecretConfigured = d.isSecretConfigured() || strings.TrimSpace(cfg.Control.Secret) != ""
 	rules, groups, rulesVer := d.ruleStore.Snapshot()
 	subs, _ := d.subStore.Snapshot()
 	activeJob, lastJob := d.jobs.CurrentState()
@@ -419,8 +459,8 @@ func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v
 		}
 		if req.HostsMode != nil {
 			mode := strings.ToLower(strings.TrimSpace(*req.HostsMode))
-			if mode != "direct" && mode != "loopback" {
-				return fmt.Errorf("invalid hostsMode %q (expected direct or loopback)", *req.HostsMode)
+			if mode != "ip" && mode != "direct" && mode != "loopback" {
+				return fmt.Errorf("invalid hostsMode %q (expected ip, direct, or loopback)", *req.HostsMode)
 			}
 			c.Hosts.Mode = mode
 			c.Modes.SNIGuard = (mode == "loopback")
@@ -464,6 +504,9 @@ func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v
 		if req.ProxyAllowed != nil {
 			c.Proxy.AllowedDomains = append([]string(nil), (*req.ProxyAllowed)...)
 		}
+		if req.ControlAllowedOrigins != nil {
+			c.Control.AllowedOrigins = append([]string(nil), (*req.ControlAllowedOrigins)...)
+		}
 		if req.CFOptimize != nil {
 			c.Probe.CloudflareOptimize = *req.CFOptimize
 		}
@@ -499,6 +542,7 @@ func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v
 	if ipAutoUpdateConfigChanged(before.IPAutoUpdate, updated.IPAutoUpdate) {
 		d.ipUpdater.Reconfigure(updated.IPAutoUpdate)
 	}
+	updated.Control.SecretConfigured = d.isSecretConfigured() || strings.TrimSpace(updated.Control.Secret) != ""
 	resp := v1.ConfigResponse{Version: ver, Config: updated}
 	d.auditLog.Record("config.patch", "api", "ok", fmt.Sprintf("version=%d mode=%s", ver, config.EffectiveMode(updated.Modes)), nil)
 	d.bus.Publish("config.updated", "", resp)
@@ -507,6 +551,12 @@ func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v
 
 // StartProxy launches the local reverse proxy with the effective domain allowlist.
 func (d *Daemon) StartProxy() error {
+	d.proxyOpMu.Lock()
+	defer d.proxyOpMu.Unlock()
+	return d.startProxyLocked()
+}
+
+func (d *Daemon) startProxyLocked() error {
 	cfg, _ := d.cfgStore.Snapshot()
 	if d.proxySrv.Status().Running {
 		if d.proxySrv.Status().RestartRequired {
@@ -531,16 +581,21 @@ func (d *Daemon) StartProxy() error {
 
 // StopProxy halts the local reverse proxy and safely restores loopback hosts if active.
 func (d *Daemon) StopProxy(ctx context.Context) error {
+	d.proxyOpMu.Lock()
 	cfg, _ := d.cfgStore.Snapshot()
+	needRestore := cfg.Hosts.Mode == "loopback" || d.hasLoopbackHostsEntries(cfg)
 	if err := d.proxySrv.Stop(); err != nil {
+		d.proxyOpMu.Unlock()
 		return err
 	}
-	if cfg.Hosts.Mode == "loopback" {
+	st := d.proxySrv.Status()
+	d.proxyOpMu.Unlock()
+
+	if needRestore {
 		restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer cancel()
 		_, _ = d.RestoreHosts(restoreCtx, false)
 	}
-	st := d.proxySrv.Status()
 	d.logs.Info("proxy", "Local proxy stopped", nil)
 	d.bus.Publish("proxy.stopped", "", st)
 	return nil
@@ -548,8 +603,10 @@ func (d *Daemon) StopProxy(ctx context.Context) error {
 
 // RestartProxy stops and immediately starts the local reverse proxy with current config.
 func (d *Daemon) RestartProxy() error {
+	d.proxyOpMu.Lock()
+	defer d.proxyOpMu.Unlock()
 	_ = d.proxySrv.Stop()
-	return d.StartProxy()
+	return d.startProxyLocked()
 }
 
 func (d *Daemon) ProxyStatus() v1.ProxyStatus { return d.proxySrv.Status() }
@@ -610,6 +667,22 @@ func (d *Daemon) CARemove(ctx context.Context) (v1.CAStatus, error) {
 	return st, nil
 }
 
+func (d *Daemon) CARotate(ctx context.Context, reinstallTrust bool) (v1.CAStatus, error) {
+	cfg, _ := d.cfgStore.Snapshot()
+	caDir, proxyCfg := d.effectiveCAProxyConfig(cfg)
+	st, err := proxy.RotateCA(ctx, caDir, proxyCfg, reinstallTrust)
+	if err != nil {
+		d.auditLog.Record("ca.rotate", "api", "error", err.Error(), nil)
+		return st, v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), false, nil)
+	}
+	if d.proxySrv.Status().Running {
+		d.proxySrv.MarkRestartRequired()
+	}
+	d.auditLog.Record("ca.rotate", "api", "ok", fmt.Sprintf("fp=%s reinstall=%v", st.FingerprintSHA256, reinstallTrust), nil)
+	d.bus.Publish("ca.updated", "", st)
+	return st, nil
+}
+
 func (d *Daemon) RedirectStatus(ctx context.Context) v1.RedirectStatus {
 	cfg, _ := d.cfgStore.Snapshot()
 	return redirect.Status(ctx, cfg)
@@ -662,25 +735,70 @@ func (d *Daemon) ListHostsBackups() []v1.HostsBackupInfo {
 	return d.hostsMgr.ListBackups(cfg.Hosts.Tag)
 }
 
+func scrubURLSecrets(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return raw
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" {
+		return raw
+	}
+	changed := false
+	if u.User != nil {
+		u.User = nil
+		changed = true
+	}
+	if u.RawQuery != "" {
+		u.RawQuery = "redacted"
+		changed = true
+	}
+	if u.Fragment != "" {
+		u.Fragment = ""
+		changed = true
+	}
+	if !changed {
+		return raw
+	}
+	return u.String()
+}
+
 // SupportBundle produces a secret-redacted diagnostic bundle for enterprise troubleshooting.
 func (d *Daemon) SupportBundle(ctx context.Context) map[string]any {
 	snap := d.Snapshot(ctx)
 	snap.Config.Control.Secret = ""
+	snap.Config.Speed.ProbeURL = scrubURLSecrets(snap.Config.Speed.ProbeURL)
+	snap.Config.Probe.CloudflareSource = scrubURLSecrets(snap.Config.Probe.CloudflareSource)
+	for i, u := range snap.Config.IPAutoUpdate.CustomFeedURLs {
+		snap.Config.IPAutoUpdate.CustomFeedURLs[i] = scrubURLSecrets(u)
+	}
+	for i, r := range snap.Config.Resolvers {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Address)), "http") {
+			snap.Config.Resolvers[i].Address = scrubURLSecrets(r.Address)
+		}
+	}
+	for i, u := range snap.IPAutoUpdate.CustomFeedURLs {
+		snap.IPAutoUpdate.CustomFeedURLs[i] = scrubURLSecrets(u)
+	}
+	for i := range snap.Subscriptions {
+		snap.Subscriptions[i].URL = scrubURLSecrets(snap.Subscriptions[i].URL)
+	}
 	return map[string]any{
-		"generatedAt":  time.Now().UTC(),
-		"info":         snap.Info,
-		"modes":        snap.Modes,
-		"config":       snap.Config,
-		"hosts":        snap.Hosts,
-		"proxy":        snap.Proxy,
-		"ca":           snap.CA,
-		"redirect":     snap.Redirect,
-		"scheduler":    snap.Scheduler,
-		"ipAutoUpdate": snap.IPAutoUpdate,
-		"cloudflare":   snap.Cloudflare,
-		"doctor":       d.RunDoctor(ctx),
-		"recentLogs":   d.logs.Query("", 100, 0),
-		"recentAudit":  d.auditLog.Recent(100),
+		"generatedAt":   time.Now().UTC(),
+		"info":          snap.Info,
+		"modes":         snap.Modes,
+		"config":        snap.Config,
+		"hosts":         snap.Hosts,
+		"proxy":         snap.Proxy,
+		"ca":            snap.CA,
+		"redirect":      snap.Redirect,
+		"scheduler":     snap.Scheduler,
+		"ipAutoUpdate":  snap.IPAutoUpdate,
+		"subscriptions": snap.Subscriptions,
+		"cloudflare":    snap.Cloudflare,
+		"doctor":        d.RunDoctor(ctx),
+		"recentLogs":    d.logs.Query("", 100, 0),
+		"recentAudit":   d.auditLog.Recent(100),
 	}
 }
 
@@ -730,6 +848,9 @@ func (d *Daemon) RenderMetrics(ctx context.Context) string {
 			"# HELP networkhelper_proxy_https_requests_total Total MITM HTTPS requests proxied.\n"+
 			"# TYPE networkhelper_proxy_https_requests_total counter\n"+
 			"networkhelper_proxy_https_requests_total %d\n"+
+			"# HELP networkhelper_proxy_http_requests_total Total plain HTTP requests proxied.\n"+
+			"# TYPE networkhelper_proxy_http_requests_total counter\n"+
+			"networkhelper_proxy_http_requests_total %d\n"+
 			"# HELP networkhelper_proxy_tunneled_connections_total Total non-allowlisted raw TLS tunnels.\n"+
 			"# TYPE networkhelper_proxy_tunneled_connections_total counter\n"+
 			"networkhelper_proxy_tunneled_connections_total %d\n"+
@@ -741,7 +862,10 @@ func (d *Daemon) RenderMetrics(ctx context.Context) string {
 			"networkhelper_scheduler_runs_total %d\n"+
 			"# HELP networkhelper_ip_update_attempts_total Total scheduled IP-list update attempts.\n"+
 			"# TYPE networkhelper_ip_update_attempts_total counter\n"+
-			"networkhelper_ip_update_attempts_total %d\n",
+			"networkhelper_ip_update_attempts_total %d\n"+
+			"# HELP networkhelper_audit_write_errors_total Total disk persistence failures in audit log.\n"+
+			"# TYPE networkhelper_audit_write_errors_total counter\n"+
+			"networkhelper_audit_write_errors_total %d\n",
 		time.Since(d.startedAt).Seconds(),
 		len(rules),
 		enabledRules,
@@ -750,10 +874,12 @@ func (d *Daemon) RenderMetrics(ctx context.Context) string {
 		proxyUp,
 		pSt.ActiveConns,
 		pSt.HTTPSRequests,
+		pSt.HTTPRequests,
 		pSt.TunneledConns,
 		cfSt.PoolSize,
 		scSt.RunCount,
 		ipSt.TotalAttempts,
+		d.auditLog.WriteErrors(),
 	)
 }
 
@@ -838,18 +964,10 @@ func isVersionConflict(err error) bool {
 }
 
 func proxyConfigChanged(a, b v1.ProxyConfig) bool {
-	if a.Listen != b.Listen || a.HTTPListen != b.HTTPListen || a.CADir != b.CADir ||
-		a.SNIMode != b.SNIMode || a.AllowAll != b.AllowAll || a.InsecureUpstream != b.InsecureUpstream ||
-		a.IdleTimeoutSec != b.IdleTimeoutSec || a.MaxConnections != b.MaxConnections ||
-		len(a.AllowedDomains) != len(b.AllowedDomains) {
-		return true
-	}
-	for i := range a.AllowedDomains {
-		if a.AllowedDomains[i] != b.AllowedDomains[i] {
-			return true
-		}
-	}
-	return false
+	// AllowAll and AllowedDomains are hot-reloaded live via SyncProxyAllowlist and do not require restart.
+	return a.Listen != b.Listen || a.HTTPListen != b.HTTPListen || a.CADir != b.CADir ||
+		a.SNIMode != b.SNIMode || a.InsecureUpstream != b.InsecureUpstream ||
+		a.IdleTimeoutSec != b.IdleTimeoutSec || a.MaxConnections != b.MaxConnections
 }
 
 func ipAutoUpdateConfigChanged(a, b v1.IPAutoUpdateConfig) bool {

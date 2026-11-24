@@ -373,7 +373,7 @@ func (p *CloudflarePool) storeMem(ips []string, origin string, updatedAt time.Ti
 }
 
 func fetchBoundedText(ctx context.Context, rawURL string, limit int64) (string, error) {
-	if _, err := netguard.ValidateOutboundURL(rawURL, true); err != nil {
+	if _, err := netguard.ValidateOutboundURL(rawURL, false); err != nil {
 		return "", err
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, cfFetchTimeout)
@@ -383,7 +383,7 @@ func fetchBoundedText(ctx context.Context, rawURL string, limit int64) (string, 
 		return "", err
 	}
 	req.Header.Set("User-Agent", "NetworkHelper-Core/"+buildinfo.Version)
-	cli := netguard.NewSafeHTTPClient(cfFetchTimeout, 4, true)
+	cli := netguard.NewSafeHTTPClient(cfFetchTimeout, 4, false)
 	defer cli.CloseIdleConnections()
 	resp, err := cli.Do(req)
 	if err != nil {

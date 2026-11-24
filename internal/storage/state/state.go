@@ -96,5 +96,5 @@ func (s *Store) Save(ctx context.Context, doc Document) error {
 		return fmt.Errorf("encode state: %w", err)
 	}
 	raw = append(raw, '\n')
-	return atomic.WriteFile(s.path, raw, 0o600)
+	return atomic.WritePrivateFile(s.path, raw)
 }

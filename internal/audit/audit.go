@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -48,6 +49,15 @@ func (l *Logger) WriteErrors() int64 {
 		return 0
 	}
 	return l.writeErrors.Load()
+}
+
+// LastWriteError returns the latest disk persistence error message, if any.
+func (l *Logger) LastWriteError() string {
+	if l == nil {
+		return ""
+	}
+	s, _ := l.lastWriteErr.Load().(string)
+	return s
 }
 
 // Record appends a structured audit entry to memory and disk.
@@ -115,7 +125,7 @@ func (l *Logger) loadExisting() {
 	}
 	defer f.Close()
 
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(io.LimitReader(f, maxFileBytes))
 	sc.Buffer(make([]byte, 0, 16*1024), 512*1024)
 	for sc.Scan() {
 		var ev v1.AuditEntry

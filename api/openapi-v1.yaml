@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: NetworkHelper-Core Control API
-  version: "1.1.0"
+  version: "1.2.0"
   description: >
     Canonical machine-readable Control API v1 contract for NetworkHelper-Core.
     All clients (NetworkHelper-Desktop, NetworkHelper-TUI, CLI, and embedded WebUI)
@@ -122,7 +122,7 @@ components:
         language: { type: string }
         hostsOptimize: { type: boolean }
         sniGuard: { type: boolean }
-        hostsMode: { type: string, enum: [direct, loopback] }
+        hostsMode: { type: string, enum: [ip, direct, loopback] }
         loopbackIP: { type: string }
         refreshIntervalSec: { type: integer }
         healthCheckSec: { type: integer }
@@ -134,6 +134,7 @@ components:
         proxySniMode: { type: string, enum: [auto, real, random, empty] }
         proxyAllowAll: { type: boolean }
         proxyAllowedDomains: { type: array, items: { type: string } }
+        controlAllowedOrigins: { type: array, items: { type: string } }
         cloudflareOptimize: { type: boolean }
         cloudflareCustomIPs: { type: array, items: { type: string } }
         speedEnabled: { type: boolean }
@@ -443,6 +444,19 @@ paths:
   /api/v1/ca/remove:
     post:
       summary: Remove local Root CA from OS trust store
+      responses:
+        "200": { description: CAStatus }
+  /api/v1/ca/rotate:
+    post:
+      summary: Rotate local Root CA keypair and optionally reinstall OS trust
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reinstallTrust: { type: boolean }
       responses:
         "200": { description: CAStatus }
   /api/v1/redirect/status:

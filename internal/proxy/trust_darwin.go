@@ -17,12 +17,16 @@ const macSecurityBin = "/usr/bin/security"
 const macSystemKeychain = "/Library/Keychains/System.keychain"
 
 func platformInspectSystemTrust(ctx context.Context, pair *CAPair) (trusted bool, untrusted bool, detail string) {
-	out, err := platform.RunCommand(ctx, macSecurityBin, "verify-cert", "-c", pair.CertPath)
+	out, err := platform.RunCommand(ctx, macSecurityBin, "verify-cert", "-p", "ssl", "-c", pair.CertPath)
 	if err == nil {
 		return true, false, "Trusted by macOS System Keychain"
 	}
-	if strings.Contains(strings.ToLower(out), "distrust") || strings.Contains(strings.ToLower(out), "not trusted") {
-		return false, true, fmt.Sprintf("Explicitly untrusted in macOS Keychain (%s)", strings.TrimSpace(out))
+	// Distinguish explicit Admin/System distrust (kSecTrustSettingsResultDeny) from an uninstalled CA.
+	if dumpOut, derr := platform.RunCommand(ctx, macSecurityBin, "dump-trust-settings", "-d"); derr == nil {
+		lowDump := strings.ToLower(dumpOut)
+		if strings.Contains(lowDump, "networkhelper local root ca") && strings.Contains(lowDump, "ksectrustsettingsresultdeny") {
+			return false, true, "Explicitly distrusted in macOS Admin Trust Settings"
+		}
 	}
 	return false, false, fmt.Sprintf("Not trusted in macOS Keychain (%s)", strings.TrimSpace(out))
 }
@@ -36,15 +40,18 @@ func platformInstallSystemTrust(ctx context.Context, pair *CAPair) error {
 }
 
 func platformRemoveSystemTrust(ctx context.Context, pair *CAPair) error {
-	out, err := platform.RunCommand(ctx, macSecurityBin, "remove-trusted-cert", "-d", pair.CertPath)
-	if err != nil {
-		return fmt.Errorf("macOS keychain trust removal failed: %w (%s)", err, strings.TrimSpace(out))
-	}
-	// Delete the certificate object from System.keychain by SHA-1 hash so no orphaned cert remains.
+	rmOut, rmErr := platform.RunCommand(ctx, macSecurityBin, "remove-trusted-cert", "-d", pair.CertPath)
+	// Always attempt SHA-1 deletion from System.keychain so orphaned certificates are removed even if trust settings were already absent.
+	var delErr error
+	var delOut string
 	if pair != nil && pair.Cert != nil && len(pair.Cert.Raw) > 0 {
 		sum := sha1.Sum(pair.Cert.Raw)
 		sha1Hex := strings.ToUpper(hex.EncodeToString(sum[:]))
-		_, _ = platform.RunCommand(ctx, macSecurityBin, "delete-certificate", "-Z", sha1Hex, macSystemKeychain)
+		delOut, delErr = platform.RunCommand(ctx, macSecurityBin, "delete-certificate", "-Z", sha1Hex, macSystemKeychain)
+	}
+	if rmErr != nil && delErr != nil {
+		return fmt.Errorf("macOS keychain trust removal failed: %v (%s); delete-certificate: %v (%s)",
+			rmErr, strings.TrimSpace(rmOut), delErr, strings.TrimSpace(delOut))
 	}
 	return nil
 }

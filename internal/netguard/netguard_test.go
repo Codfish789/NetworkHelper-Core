@@ -109,3 +109,43 @@ func TestSafeHTTPClientBlocksLoopbackByDefault(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 }
+
+func TestIsValidDNSNameAndIsLoopbackHost(t *testing.T) {
+	for _, ok := range []string{"example.com", "sub.domain-1.example.org", "a.b"} {
+		if !IsValidDNSName(ok) {
+			t.Fatalf("expected %q to be valid DNS name", ok)
+		}
+	}
+	for _, bad := range []string{"", "localhost", "*.example.com", "1.1.1.1", "-a.example.com", "a-.example.com", "a..example.com", "a_b.example.com"} {
+		if IsValidDNSName(bad) {
+			t.Fatalf("expected %q to be invalid DNS name", bad)
+		}
+	}
+	if !IsLoopbackHost("127.0.0.1") || !IsLoopbackHost("::1") || !IsLoopbackHost("localhost") || IsLoopbackHost("1.1.1.1") {
+		t.Fatal("unexpected IsLoopbackHost classification")
+	}
+}
+
+func TestSafeHTTPClientBlocksHTTPSDowngradeRedirect(t *testing.T) {
+	restore := SetAllowLoopbackForTesting(true)
+	defer restore()
+
+	httpTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("plaintext"))
+	}))
+	defer httpTarget.Close()
+
+	httpsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, httpTarget.URL, http.StatusFound)
+	}))
+	defer httpsSrv.Close()
+
+	cli := NewSafeHTTPClient(3*time.Second, 3, true)
+	tr := cli.Transport.(*http.Transport)
+	tr.TLSClientConfig = httpsSrv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, httpsSrv.URL, nil)
+	if _, err := cli.Do(req); err == nil {
+		t.Fatal("expected HTTPS -> HTTP downgrade redirect to be blocked unconditionally")
+	}
+}

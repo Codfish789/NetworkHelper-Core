@@ -1,8 +1,9 @@
 package proxy
 
 import (
-	"net"
 	"strings"
+
+	"github.com/Codfish789/NetworkHelper-Core/internal/netguard"
 )
 
 // Allowlist implements fail-closed MITM domain matching.
@@ -26,10 +27,10 @@ func NewAllowlist(allowAll bool, entries []string) *Allowlist {
 		}
 		if strings.HasPrefix(d, "*.") {
 			suffix := d[1:] // ".example.com"
-			if len(suffix) > 1 {
+			if netguard.IsValidDNSName(d[2:]) {
 				al.wildcards = append(al.wildcards, suffix)
 			}
-		} else {
+		} else if netguard.IsValidDNSName(d) {
 			al.exact[d] = true
 		}
 	}
@@ -44,17 +45,15 @@ func (a *Allowlist) Count() int {
 	return len(a.exact) + len(a.wildcards)
 }
 
-// Allowed returns true if host may be TLS-terminated by the MITM proxy.
+// Allowed returns true if host is a valid concrete DNS hostname permitted to be TLS-terminated by the MITM proxy.
 func (a *Allowlist) Allowed(host string) bool {
 	if a == nil {
 		return false
 	}
 	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
-	if host == "" {
-		return false
-	}
-	// Never MITM or sign leaf certificates for raw IP literals.
-	if net.ParseIP(strings.Trim(host, "[]")) != nil {
+	// Strictly require a valid RFC 1035 concrete hostname: rejects empty strings, wildcards,
+	// raw IP literals, whitespace, control characters, and malformed labels even when allowAll=true.
+	if !netguard.IsValidDNSName(host) {
 		return false
 	}
 	if a.allowAll {

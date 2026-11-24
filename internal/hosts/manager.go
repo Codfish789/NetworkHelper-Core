@@ -55,6 +55,13 @@ func (m *Manager) Path() string { return m.hostsPath }
 
 // CanWrite verifies non-destructively whether the current process has permission to write hosts.
 func (m *Manager) CanWrite() error {
+	info, err := os.Lstat(m.hostsPath)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return fmt.Errorf("unsafe hosts file target %s", m.hostsPath)
+	}
 	f, err := os.OpenFile(m.hostsPath, os.O_RDWR, 0)
 	if err != nil {
 		return err
@@ -174,8 +181,8 @@ func (m *Manager) ListBackups(tag string) []v1.HostsBackupInfo {
 	out := make([]v1.HostsBackupInfo, 0, len(paths))
 	for i := len(paths) - 1; i >= 0; i-- {
 		p := paths[i]
-		info, err := os.Stat(p)
-		if err != nil {
+		info, err := os.Lstat(p)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() > 8<<20 {
 			continue
 		}
 		entryCount := 0

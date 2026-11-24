@@ -241,3 +241,157 @@ func TestDialUpstreamTCPCancelDoesNotDeadlock(t *testing.T) {
 		t.Fatal("dialUpstreamTCP deadlocked on canceled context")
 	}
 }
+
+func TestAllowlistAndCertCacheRejectMalformedSNI(t *testing.T) {
+	al := NewAllowlist(true, nil)
+	for _, bad := range []string{"", "*", "*.example.com", "a..b.com", "foo/bar.com", "localhost", "-bad.example.com", "bad-.example.com"} {
+		if al.Allowed(bad) {
+			t.Fatalf("allowlist must reject malformed SNI %q even with allowAll=true", bad)
+		}
+	}
+	caDir := filepath.Join(t.TempDir(), "ca")
+	pair, err := InitCA(caDir)
+	if err != nil {
+		t.Fatalf("InitCA: %v", err)
+	}
+	cache := NewLeafCertCache(pair, 16)
+	for _, bad := range []string{"*.example.com", "127.0.0.1", "localhost", "a..b.com"} {
+		if _, err := cache.CertificateFor(bad); err == nil {
+			t.Fatalf("LeafCertCache must refuse malformed/wildcard host %q", bad)
+		}
+	}
+}
+
+func TestProxyRapidStopStartRestart(t *testing.T) {
+	caDir := filepath.Join(t.TempDir(), "ca")
+	srv := NewServer(ServerOptions{
+		UpstreamResolver: staticUpstream{ips: []string{"127.0.0.1"}},
+	})
+	cfg := v1.ProxyConfig{
+		Enabled:        true,
+		Listen:         "127.0.0.1:0",
+		HTTPListen:     "off",
+		SNIMode:        "random",
+		IdleTimeoutSec: 15,
+		MaxConnections: 8,
+	}
+	for i := 0; i < 5; i++ {
+		if err := srv.Start(cfg, caDir, []string{"example.com"}); err != nil {
+			t.Fatalf("iteration %d Start failed: %v", i, err)
+		}
+		if err := srv.Stop(); err != nil {
+			t.Fatalf("iteration %d Stop failed: %v", i, err)
+		}
+	}
+}
+
+func TestLeadingCRLFAndHTTP2PrefaceRejected(t *testing.T) {
+	if !isLeadingCRLFOrHTTP2Preface([]byte("\r\nGET / HTTP/1.1")) {
+		t.Fatal("expected leading CRLF to be flagged")
+	}
+	if !isLeadingCRLFOrHTTP2Preface([]byte("PRI * HTTP/2.0\r\n")) {
+		t.Fatal("expected HTTP/2 PRI preface to be flagged")
+	}
+	if isLeadingCRLFOrHTTP2Preface([]byte("GET / HTTP/1.1\r\n")) {
+		t.Fatal("valid HTTP/1.1 GET must not be flagged")
+	}
+	if !hasConnectionToken(http.Header{"Connection": []string{"keep-alive, Close, upgrade"}}, "close") {
+		t.Fatal("expected hasConnectionToken to match multi-token Connection header")
+	}
+}
+
+func TestIdleConnPreservesShorterDeadline(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	ic := newIdleConn(c1, 10*time.Second)
+	short := time.Now().Add(80 * time.Millisecond)
+	if err := ic.SetReadDeadline(short); err != nil {
+		t.Fatalf("SetReadDeadline: %v", err)
+	}
+	start := time.Now()
+	buf := make([]byte, 8)
+	_, err := ic.Read(buf)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected read timeout error")
+	}
+	if elapsed > time.Second {
+		t.Fatalf("idleConn overwrote short deadline with long idle timeout (elapsed=%v)", elapsed)
+	}
+}
+
+func TestProxyUpgradeRejectsNon101Response(t *testing.T) {
+	upLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen upstream: %v", err)
+	}
+	defer upLn.Close()
+
+	go func() {
+		conn, err := upLn.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = http.ReadRequest(bufio.NewReader(conn))
+		_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nnope")
+	}()
+
+	caDir := filepath.Join(t.TempDir(), "ca")
+	upPort := upLn.Addr().(*net.TCPAddr).Port
+	srv := NewServer(ServerOptions{
+		UpstreamResolver: staticUpstream{ips: []string{"127.0.0.1"}},
+		UpstreamHTTPPort: upPort,
+	})
+	cfg := v1.ProxyConfig{
+		Enabled:        true,
+		Listen:         "127.0.0.1:0",
+		HTTPListen:     "127.0.0.1:0",
+		SNIMode:        "real",
+		IdleTimeoutSec: 5,
+		MaxConnections: 8,
+	}
+	if err := srv.Start(cfg, caDir, []string{"ws.example.test"}); err != nil {
+		t.Fatalf("start proxy: %v", err)
+	}
+	defer srv.Stop()
+
+	conn, err := net.DialTimeout("tcp", srv.Status().HTTPListen, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial http proxy: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = io.WriteString(conn, "GET /chat HTTP/1.1\r\nHost: ws.example.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+
+	req, _ := http.NewRequest(http.MethodGet, "http://ws.example.test/chat", nil)
+	resp, err := http.ReadResponse(bufio.NewReader(conn), req)
+	if err != nil {
+		t.Fatalf("read proxied response: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "nope" {
+		t.Fatalf("expected forwarded 200 OK 'nope', got %d %q", resp.StatusCode, string(body))
+	}
+}
+
+func TestRotateCAGeneratesNewFingerprint(t *testing.T) {
+	caDir := filepath.Join(t.TempDir(), "ca")
+	p1, err := InitCA(caDir)
+	if err != nil {
+		t.Fatalf("InitCA: %v", err)
+	}
+	st, err := RotateCA(context.Background(), caDir, v1.ProxyConfig{}, false)
+	if err != nil {
+		t.Fatalf("RotateCA: %v", err)
+	}
+	if !st.Exists || !st.Valid || !st.PermissionsSafe || st.FingerprintSHA256 == "" {
+		t.Fatalf("unexpected rotated CA status: %+v", st)
+	}
+	if st.FingerprintSHA256 == p1.Fingerprint {
+		t.Fatal("expected rotated CA to have a new SHA-256 fingerprint")
+	}
+}

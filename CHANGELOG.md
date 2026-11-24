@@ -2,6 +2,26 @@
 
 All notable changes to `NetworkHelper-Core` follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [1.2.0] - 2026-11-25
+
+### Security
+- Hardened local reverse proxy against HTTP request smuggling (`proxyUpgrade` now validates upstream HTTP responses and bridges only on `101 Switching Protocols` with `Upgrade: websocket` + `Connection: upgrade`; leading CRLF and HTTP/2 `PRI` prefaces rejected on HTTPS connections; multi-token `Connection: close` parsing; `idleConn` preserves shorter explicit deadlines + 15s header read budget).
+- Hardened SNI/allowlist/leaf-certificate generation with strict RFC 1035 concrete hostname validation (`netguard.IsValidDNSName`), rejecting wildcards, single-label names, and malformed hostnames even when `allowAll=true`.
+- Enforced HTTPS-only transport on remote subscriptions, rule-pack URLs, Cloudflare IP pool feeds, custom IP feeds, and `speed.probeUrl`, and unconditionally blocked `https:// -> http://` redirect downgrades in `netguard`.
+- Hardened RFC 1035 DNS wire parser (255-octet decoded name cap, 128-label cap, `maxQDCount=16`, backward-only pointers) and response question verification (`QDCOUNT==1`, matching QNAME/QTYPE/ClassIN).
+- Hardened Control Plane security: added `Sec-Fetch-Site: cross-site` enforcement, disabled `Host`-reflected CORS auto-allow when `allowExternal=true`, added configurable `control.allowedOrigins`, enforced 15s JSON body read deadlines, strictly validated integer query parameters (`limit`, `sinceSeq`, `cursor`), scrubbed URL userinfo/query tokens from `support-bundle`, and audited all proxy/scheduler/IP-update/Cloudflare/CA/shutdown mutations.
+- Hardened platform IPC and trust stores: Windows Named Pipe overlapped I/O now preserves completed byte counts on cancel/timeout, pre-creates replacement instances before closing transient accept errors, and guards pre-epoch deadlines; Unix IPC verifies `0700` directory mode and live sockets before unlinking; Windows/Linux/macOS CA trust checks verify real system/NSS trust and propagate store errors cleanly; `hosts` backups and `CanWrite` reject symlinks and bound backup reads; `RunHealthCheck` rejects non-public IPs.
+
+### Added
+- Added `POST /api/v1/ca/rotate` endpoint, OpenAPI contract definition, and Go SDK `CARotate`, `DoctorWithLang`, and `LocalesWithLang` methods.
+- Added full 4-locale i18n coverage (`en-US`, `zh-CN`, `zh-TW`, `ja-JP`) for all `doctor` checks including `proxy-tls`, `control-bind`, `ca-expiry`, passive proxy status, and `audit-log` write-error diagnostics.
+- Added `networkhelper_proxy_http_requests_total` and `networkhelper_audit_write_errors_total` OpenMetrics counters and `control.secretConfigured` runtime status reporting.
+
+### Fixed
+- Encapsulated reverse-proxy per-run state in `proxyGeneration` and serialized daemon proxy lifecycle operations to eliminate `WaitGroup` reuse panics and semaphore leaks across rapid restarts.
+- Fixed subset `ruleIds` preview/apply to preserve active hosts entries and `optimizedUpstreams` for unselected rules; cleared `optimizedUpstreams` on hosts restore; ensured `StopProxy`/`Close` restore active loopback hosts entries even after a mode change.
+- Fixed concurrent `SubscriptionManager.Delete` vs `SyncOne` races, `IPUpdater` attempt overlap, `config.Hosts.Mode` `"ip"`/`"direct"` patch parity, and `atomic_windows.go` read-only attribute restoration on failed rename.
+
 ## [1.1.0] - 2026-11-24
 
 ### Security

@@ -118,7 +118,7 @@ func ParseCloudPack(raw []byte) (CloudPack, error) {
 		if len(cleanFeeds) >= 16 {
 			break
 		}
-		if _, ferr := netguard.ValidateOutboundURL(rawFeed, true); ferr != nil {
+		if _, ferr := netguard.ValidateOutboundURL(rawFeed, false); ferr != nil {
 			return CloudPack{}, fmt.Errorf("invalid pack ipFeed URL %q: %w", rawFeed, ferr)
 		}
 		cleanFeeds = append(cleanFeeds, rawFeed)
@@ -188,7 +188,7 @@ func decodeKeyOrSig(s string, expectedLen int) ([]byte, error) {
 // FetchCloudPackURLVerified downloads, cryptographically verifies (when opts configured),
 // and parses an SSRF-protected HTTP(S) cloud subscription pack.
 func FetchCloudPackURLVerified(ctx context.Context, rawURL, ifNoneMatch string, opts PackVerifyOptions) (pack CloudPack, etag, hashHex string, sigChecked bool, notModified bool, err error) {
-	if _, verr := netguard.ValidateOutboundURL(rawURL, true); verr != nil {
+	if _, verr := netguard.ValidateOutboundURL(rawURL, false); verr != nil {
 		return CloudPack{}, "", "", false, false, fmt.Errorf("invalid cloud subscription URL: %w", verr)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSpace(rawURL), nil)
@@ -199,7 +199,7 @@ func FetchCloudPackURLVerified(ctx context.Context, rawURL, ifNoneMatch string, 
 	if strings.TrimSpace(ifNoneMatch) != "" {
 		req.Header.Set("If-None-Match", strings.TrimSpace(ifNoneMatch))
 	}
-	client := netguard.NewSafeHTTPClient(packFetchTimeout, 4, true)
+	client := netguard.NewSafeHTTPClient(packFetchTimeout, 4, false)
 	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)
 	if err != nil {

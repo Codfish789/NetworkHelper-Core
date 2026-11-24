@@ -5,6 +5,7 @@ package proxy
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/pem"
 	"fmt"
@@ -42,10 +43,18 @@ func platformInspectSystemTrust(_ context.Context, pair *CAPair) (trusted bool, 
 		}
 		return false, false, fmt.Sprintf("Failed to inspect %s: %v", anchor, err)
 	}
-	if strings.TrimSpace(string(raw)) == strings.TrimSpace(string(pair.CertPEM)) {
-		return true, false, fmt.Sprintf("Installed in %s", anchor)
+	if strings.TrimSpace(string(raw)) != strings.TrimSpace(string(pair.CertPEM)) {
+		return false, false, fmt.Sprintf("Anchor %s holds a different certificate", anchor)
 	}
-	return false, false, fmt.Sprintf("Anchor %s holds a different certificate", anchor)
+	// Verify the anchor is actually compiled into the active OS certificate bundle.
+	if pair.Cert != nil {
+		if pool, perr := x509.SystemCertPool(); perr == nil && pool != nil {
+			if _, verr := pair.Cert.Verify(x509.VerifyOptions{Roots: pool}); verr != nil {
+				return false, false, fmt.Sprintf("Anchor %s exists on disk but is not active in system trust bundle (run update-ca-certificates/update-ca-trust)", anchor)
+			}
+		}
+	}
+	return true, false, fmt.Sprintf("Installed and verified in system trust bundle (%s)", anchor)
 }
 
 func platformInstallSystemTrust(ctx context.Context, pair *CAPair) error {
@@ -89,16 +98,34 @@ func platformRemoveSystemTrust(ctx context.Context, _ *CAPair) error {
 	return nil
 }
 
+func isSafeExistingDir(dir string) bool {
+	if !filepath.IsAbs(dir) || strings.Contains(dir, "..") {
+		return false
+	}
+	info, err := os.Lstat(dir)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return false
+	}
+	return true
+}
+
 func resolveNSSDir(cfg v1.ProxyConfig) string {
-	if strings.TrimSpace(cfg.NSSDataHome) != "" {
-		return filepath.Join(cfg.NSSDataHome, "pki", "nssdb")
+	if base := strings.TrimSpace(cfg.NSSDataHome); base != "" {
+		if !isSafeExistingDir(base) {
+			return ""
+		}
+		cand := filepath.Join(base, "pki", "nssdb")
+		if isSafeExistingDir(cand) {
+			return cand
+		}
+		return ""
 	}
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
 		return ""
 	}
 	homeNSS := filepath.Join(home, ".pki", "nssdb")
-	if info, err := os.Stat(homeNSS); err == nil && info.IsDir() {
+	if isSafeExistingDir(homeNSS) {
 		return homeNSS
 	}
 	xdg := os.Getenv("XDG_DATA_HOME")
@@ -106,10 +133,29 @@ func resolveNSSDir(cfg v1.ProxyConfig) string {
 		xdg = filepath.Join(home, ".local", "share")
 	}
 	cand := filepath.Join(xdg, "pki", "nssdb")
-	if info, err := os.Stat(cand); err == nil && info.IsDir() {
+	if isSafeExistingDir(cand) {
 		return cand
 	}
 	return ""
+}
+
+func nssHasSSLTrustAttr(listOutput, nick string) bool {
+	for _, line := range strings.Split(listOutput, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, nick) {
+			continue
+		}
+		fields := strings.Fields(trimmed[len(nick):])
+		if len(fields) == 0 {
+			continue
+		}
+		trust := fields[len(fields)-1]
+		sslPart := strings.Split(trust, ",")[0]
+		if strings.ContainsAny(sslPart, "CT") && !strings.Contains(sslPart, "p") {
+			return true
+		}
+	}
+	return false
 }
 
 func platformInspectNSSTrust(ctx context.Context, pair *CAPair, cfg v1.ProxyConfig) (bool, string) {
@@ -125,14 +171,19 @@ func platformInspectNSSTrust(ctx context.Context, pair *CAPair, cfg v1.ProxyConf
 	if err != nil {
 		return false, fmt.Sprintf("not installed in NSS db %s", nssDir)
 	}
-	if block, _ := pem.Decode([]byte(out)); block != nil {
-		sum := sha256.Sum256(block.Bytes)
-		if strings.EqualFold(hex.EncodeToString(sum[:]), pair.Fingerprint) {
-			return true, fmt.Sprintf("verified in NSS db %s", nssDir)
-		}
+	block, _ := pem.Decode([]byte(out))
+	if block == nil {
+		return false, fmt.Sprintf("not verified in NSS db %s", nssDir)
+	}
+	sum := sha256.Sum256(block.Bytes)
+	if !strings.EqualFold(hex.EncodeToString(sum[:]), pair.Fingerprint) {
 		return false, fmt.Sprintf("NSS db %s contains a different certificate under %s", nssDir, nssNickname)
 	}
-	return false, fmt.Sprintf("not verified in NSS db %s", nssDir)
+	listOut, lerr := platform.RunCommand(ctx, certutilBin, "-d", "sql:"+nssDir, "-L")
+	if lerr != nil || !nssHasSSLTrustAttr(listOut, nssNickname) {
+		return false, fmt.Sprintf("certificate in NSS db %s lacks SSL CA trust attribute (C,,)", nssDir)
+	}
+	return true, fmt.Sprintf("verified in NSS db %s", nssDir)
 }
 
 func platformInstallNSSTrust(ctx context.Context, pair *CAPair, cfg v1.ProxyConfig) error {

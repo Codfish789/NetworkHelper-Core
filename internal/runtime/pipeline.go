@@ -435,6 +435,7 @@ func (d *Daemon) BuildApplyPreview(ctx context.Context, req v1.ProbeJobRequest, 
 		return v1.ApplyPlan{}, v1.NewAPIError(v1.ErrCodeValidationFailed, "enable at least one mode: Hosts Optimize or SNI Guard", false, nil)
 	}
 
+	selectedRules := filterRules(allRules, req.RuleIDs)
 	var entries []v1.HostsEntry
 	var results []v1.RuleProbeResult
 
@@ -444,7 +445,7 @@ func (d *Daemon) BuildApplyPreview(ctx context.Context, req v1.ProbeJobRequest, 
 		if err := d.ensureProxyReadyForLoopback(); err != nil {
 			return v1.ApplyPlan{}, err
 		}
-		entries = loopbackEntriesForRules(filterRules(allRules, req.RuleIDs), cfg.Hosts.LoopbackIP)
+		entries = loopbackEntriesForRules(selectedRules, cfg.Hosts.LoopbackIP)
 
 	case "combined":
 		// BOTH acceleration AND anti-SNI blocking:
@@ -459,7 +460,7 @@ func (d *Daemon) BuildApplyPreview(ctx context.Context, req v1.ProbeJobRequest, 
 		if err != nil {
 			return v1.ApplyPlan{}, err
 		}
-		entries = loopbackEntriesForRules(filterRules(allRules, req.RuleIDs), cfg.Hosts.LoopbackIP)
+		entries = loopbackEntriesForRules(selectedRules, cfg.Hosts.LoopbackIP)
 
 	default: // "hosts_optimize"
 		// Hosts Optimize ONLY — writes fastest verified IPs directly to hosts.
@@ -469,6 +470,11 @@ func (d *Daemon) BuildApplyPreview(ctx context.Context, req v1.ProbeJobRequest, 
 			return v1.ApplyPlan{}, err
 		}
 		entries = entriesFromResults(results)
+	}
+
+	// Preserve existing managed entries belonging to unselected rules during subset ruleIds apply.
+	if len(req.RuleIDs) > 0 && len(hostsStatus.Entries) > 0 {
+		entries = mergeSubsetEntries(hostsStatus.Entries, selectedRules, entries)
 	}
 
 	diff, summary := hosts.ComputeDiff(hostsStatus.Entries, entries)
@@ -515,7 +521,7 @@ func (d *Daemon) commitPreviewPlanLocked(ctx context.Context, planID, actor stri
 	onHostsCommitted := func() {
 		d.planner.MarkConsumed(planID)
 		if cfg.Modes.HostsOptimize && cfg.Modes.SNIGuard {
-			d.setOptimizedUpstreams(optimizedUpstreamsFromResults(plan.Results))
+			d.mergeOptimizedUpstreams(plan.Entries, optimizedUpstreamsFromResults(plan.Results))
 		} else if !cfg.Modes.HostsOptimize && cfg.Modes.SNIGuard {
 			// SNI Guard only: explicitly clear optimized acceleration routing.
 			d.setOptimizedUpstreams(nil)
@@ -648,6 +654,7 @@ func (d *Daemon) restoreHostsInternal(ctx context.Context, fromBackup bool, back
 			return v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), false, nil)
 		}
 		outcome.HostsCommitted = true
+		d.setOptimizedUpstreams(nil)
 		d.planner.InvalidateAll()
 
 		outcome.Flush = hosts.FlushDNS(ctx, cfg.Hosts)
@@ -714,6 +721,19 @@ func (d *Daemon) RunHealthCheck(ctx context.Context, rep JobReporter) (v1.Health
 				IP:           ent.IP,
 				Port:         port,
 				LoopbackOnly: isLoopback,
+			}
+
+			if !isLoopback {
+				if _, pubOK := netguard.ParseRoutablePublicIP(ent.IP); !pubOK {
+					item.Healthy = false
+					item.Error = "non-public or unroutable IP rejected"
+					report.Items[idx] = item
+					c := int(done.Add(1))
+					if rep != nil {
+						rep.Progress("health", c, len(entries), fmt.Sprintf("Skipped %s (%s)", ent.Domain, ent.IP))
+					}
+					return
+				}
 			}
 
 			tcpRes := netprobe.MeasureTCP(ctx, lim, ent.IP, port, 1, 1, timeout)
@@ -862,5 +882,46 @@ func entriesFromResults(results []v1.RuleProbeResult) []v1.HostsEntry {
 			}
 		}
 	}
+	return out
+}
+
+func (d *Daemon) mergeOptimizedUpstreams(activeEntries []v1.HostsEntry, fresh map[string][]string) {
+	activeDomains := make(map[string]bool, len(activeEntries))
+	for _, e := range activeEntries {
+		activeDomains[strings.ToLower(strings.TrimSpace(e.Domain))] = true
+	}
+	d.snapMu.Lock()
+	merged := make(map[string][]string, len(activeDomains))
+	for dom, ips := range d.optimizedUpstreams {
+		if activeDomains[dom] {
+			merged[dom] = append([]string(nil), ips...)
+		}
+	}
+	for dom, ips := range fresh {
+		if len(ips) > 0 {
+			merged[strings.ToLower(strings.TrimSpace(dom))] = append([]string(nil), ips...)
+		}
+	}
+	d.optimizedUpstreams = merged
+	d.snapMu.Unlock()
+}
+
+func mergeSubsetEntries(existing []v1.HostsEntry, selected []v1.Rule, fresh []v1.HostsEntry) []v1.HostsEntry {
+	selRules := make(map[string]bool, len(selected))
+	selDomains := make(map[string]bool)
+	for _, r := range selected {
+		selRules[r.ID] = true
+		for _, dom := range r.Domains {
+			selDomains[strings.ToLower(strings.TrimSpace(dom))] = true
+		}
+	}
+	out := make([]v1.HostsEntry, 0, len(existing)+len(fresh))
+	for _, e := range existing {
+		if selRules[e.RuleID] || selDomains[strings.ToLower(strings.TrimSpace(e.Domain))] {
+			continue
+		}
+		out = append(out, e)
+	}
+	out = append(out, fresh...)
 	return out
 }

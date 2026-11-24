@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
@@ -18,6 +19,7 @@ type IPUpdater struct {
 	daemon *Daemon
 
 	opMu             sync.Mutex
+	attemptRunning   atomic.Bool
 	mu               sync.Mutex
 	running          bool
 	cancel           context.CancelFunc
@@ -239,6 +241,11 @@ func (u *IPUpdater) loop(ctx context.Context, myDone chan struct{}, spacing time
 }
 
 func (u *IPUpdater) executeAttempt(ctx context.Context, reason string, spacing time.Duration) {
+	if !u.attemptRunning.CompareAndSwap(false, true) {
+		return
+	}
+	defer u.attemptRunning.Store(false)
+
 	cfg, _ := u.daemon.cfgStore.Snapshot()
 	ipCfg := cfg.IPAutoUpdate
 	interval := time.Duration(ipCfg.IntervalSec) * time.Second

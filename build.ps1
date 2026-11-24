@@ -1,7 +1,7 @@
 param(
     [ValidateSet("build", "test", "race", "vet", "fmt", "check", "dist", "clean")]
     [string]$Target = "build",
-    [string]$Version = "1.1.0"
+    [string]$Version = "1.2.0"
 )
 
 $ErrorActionPreference = "Stop"
@@ -33,6 +33,7 @@ switch ($Target) {
         go test -count=1 ./...
     }
     "dist" {
+        if (Test-Path "dist") { Remove-Item -Recurse -Force "dist" }
         New-Item -ItemType Directory -Force -Path "dist" | Out-Null
         $matrix = @(
             @{ OS = "linux";   ARCH = "amd64"; EXT = "" },
@@ -42,15 +43,24 @@ switch ($Target) {
             @{ OS = "darwin";  ARCH = "amd64"; EXT = "" },
             @{ OS = "darwin";  ARCH = "arm64"; EXT = "" }
         )
-        foreach ($m in $matrix) {
-            $env:CGO_ENABLED = "0"
-            $env:GOOS = $m.OS
-            $env:GOARCH = $m.ARCH
-            $out = "dist/networkhelper-core-$($m.OS)-$($m.ARCH)$($m.EXT)"
-            Write-Host "Building $out..."
-            go build -trimpath -ldflags $LdFlags -o $out ./cmd/networkhelper-core
+        $origCGO = $env:CGO_ENABLED
+        $origOS = $env:GOOS
+        $origArch = $env:GOARCH
+        try {
+            foreach ($m in $matrix) {
+                $env:CGO_ENABLED = "0"
+                $env:GOOS = $m.OS
+                $env:GOARCH = $m.ARCH
+                $out = "dist/networkhelper-core-$($m.OS)-$($m.ARCH)$($m.EXT)"
+                Write-Host "Building $out..."
+                go build -trimpath -ldflags $LdFlags -o $out ./cmd/networkhelper-core
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+        } finally {
+            if ($null -eq $origCGO) { Remove-Item Env:CGO_ENABLED -ErrorAction SilentlyContinue } else { $env:CGO_ENABLED = $origCGO }
+            if ($null -eq $origOS) { Remove-Item Env:GOOS -ErrorAction SilentlyContinue } else { $env:GOOS = $origOS }
+            if ($null -eq $origArch) { Remove-Item Env:GOARCH -ErrorAction SilentlyContinue } else { $env:GOARCH = $origArch }
         }
-        Remove-Item Env:GOOS, Env:GOARCH -ErrorAction SilentlyContinue
     }
     "clean" {
         Remove-Item -Force -ErrorAction SilentlyContinue "bin/networkhelper-core.exe", "bin/networkhelper-core"

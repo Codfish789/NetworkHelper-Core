@@ -215,6 +215,94 @@ func TestControlPlaneEndToEnd(t *testing.T) {
 	if hResp.Header.Get("Access-Control-Allow-Origin") != "" {
 		t.Fatalf("http://tauri.localhost must NOT receive CORS allow header")
 	}
+
+	// 13. Sec-Fetch-Site: cross-site rejected on GET and POST
+	sfsReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/snapshot", nil)
+	sfsReq.Header.Set("Authorization", "Bearer "+secret)
+	sfsReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	sfsResp, err := http.DefaultClient.Do(sfsReq)
+	if err != nil {
+		t.Fatalf("Sec-Fetch-Site test err: %v", err)
+	}
+	_ = sfsResp.Body.Close()
+	if sfsResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for Sec-Fetch-Site: cross-site, got %d", sfsResp.StatusCode)
+	}
+
+	// 14. Invalid negative/non-numeric query params return 400 VALIDATION_FAILED
+	for _, badPath := range []string{"/api/v1/logs?limit=-1", "/api/v1/logs?sinceSeq=bad", "/api/v1/audit?limit=-5", "/api/v1/events?cursor=nope"} {
+		qReq, _ := http.NewRequest(http.MethodGet, ts.URL+badPath, nil)
+		qReq.Header.Set("Authorization", "Bearer "+secret)
+		qResp, err := http.DefaultClient.Do(qReq)
+		if err != nil {
+			t.Fatalf("GET %s err: %v", badPath, err)
+		}
+		_ = qResp.Body.Close()
+		if qResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %s, got %d", badPath, qResp.StatusCode)
+		}
+	}
+
+	// 15. CA rotate endpoint & SecretConfigured reflection
+	d.SetSecretConfigured(true)
+	cfgAfter, err := client.GetConfig(ctx)
+	if err != nil || !cfgAfter.Config.Control.SecretConfigured {
+		t.Fatalf("expected secretConfigured=true, got %+v err=%v", cfgAfter, err)
+	}
+	caInit, err := client.CAInit(ctx)
+	if err != nil || !caInit.Valid {
+		t.Fatalf("CAInit failed: %+v err=%v", caInit, err)
+	}
+	caRot, err := client.CARotate(ctx, false)
+	if err != nil || !caRot.Valid || caRot.FingerprintSHA256 == caInit.FingerprintSHA256 {
+		t.Fatalf("CARotate failed to produce distinct valid CA: init=%s rot=%+v err=%v", caInit.FingerprintSHA256, caRot, err)
+	}
+}
+
+func TestExternalBindDoesNotAutoAllowHostOrigin(t *testing.T) {
+	dir := t.TempDir()
+	hostsFile := filepath.Join(dir, "hosts")
+	_ = os.WriteFile(hostsFile, []byte("127.0.0.1 localhost\n"), 0o644)
+	d, err := runtime.NewDaemon(runtime.DaemonOptions{DataDir: dir, HostsPath: hostsFile, Mode: "user"})
+	if err != nil {
+		t.Fatalf("NewDaemon: %v", err)
+	}
+	defer d.Close(context.Background())
+
+	ctrl := NewServer(Options{
+		Daemon:         d,
+		Secret:         "ext-secret-123",
+		AllowExternal:  true,
+		AllowedOrigins: []string{"https://trusted.admin.example"},
+	})
+	ts := httptest.NewServer(ctrl.Handler())
+	defer ts.Close()
+
+	// Origin matching r.Host must NOT be auto-allowed when allowExternal=true.
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/info", nil)
+	req.Header.Set("Authorization", "Bearer ext-secret-123")
+	req.Header.Set("Origin", ts.URL)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("external origin test err: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 when allowExternal=true without explicit allowedOrigins match, got %d", resp.StatusCode)
+	}
+
+	// Explicitly allowlisted origin succeeds.
+	req2, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/info", nil)
+	req2.Header.Set("Authorization", "Bearer ext-secret-123")
+	req2.Header.Set("Origin", "https://trusted.admin.example")
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatalf("explicit allowed origin test err: %v", err)
+	}
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for explicitly allowed origin, got %d", resp2.StatusCode)
+	}
 }
 
 func TestOpenAPIContractIncludesCoreRoutes(t *testing.T) {
@@ -231,6 +319,7 @@ func TestOpenAPIContractIncludesCoreRoutes(t *testing.T) {
 		"/api/v1/events:",
 		"/api/v1/proxy/status:",
 		"/api/v1/ca/status:",
+		"/api/v1/ca/rotate:",
 		"/api/v1/redirect/status:",
 		"/api/v1/scheduler/status:",
 		"/api/v1/subscriptions/{id}/preview:",

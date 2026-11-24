@@ -10,8 +10,8 @@ Content-Type: `application/json; charset=utf-8` (Events: `text/event-stream`)
 1. **Loopback HTTP** (`--control-listen 127.0.0.1:35566`)
    - Refuses non-loopback bind addresses (`0.0.0.0`, LAN IPs) by default.
    - Enforces loopback `Host` header (DNS-rebinding mitigation).
-   - Enforces `Authorization: Bearer <secret>` (constant-time compare) on all routes except `/api/v1/healthz`.
-   - Enforces `X-NH-Control: 1` on mutating requests (`POST`, `PUT`, `PATCH`, `DELETE`) when `Origin` is present, and verifies `Origin`/`Referer` loopback origin.
+   - Enforces `Authorization: Bearer <secret>` (constant-time compare) on all routes except `/api/v1/healthz` (plus single-use 30s `?ticket=` on `/api/v1/events`).
+   - Enforces `Sec-Fetch-Site` cross-site rejection, strict `Origin` matching (explicit `control.allowedOrigins` required when `control.allowExternal=true`), and `X-NH-Control: 1` on mutating browser requests.
 2. **Unix Domain Socket** (`--control-ipc /run/networkhelper/core.sock` on Linux/macOS)
    - Socket directory created `0700`, socket `0600`.
    - Verifies peer credentials (`SO_PEERCRED` / `LOCAL_PEERCRED`) matching allowed UIDs (owner or root).
@@ -56,7 +56,8 @@ All `4xx` / `5xx` responses return:
 | `GET` | `/api/v1/healthz` | Minimal liveness check (`{"status":"ok"}`) |
 | `GET` | `/api/v1/info` | Core version, build metadata, protocol version, instance ID, capabilities, resolved paths |
 | `GET` | `/api/v1/snapshot` | Full atomic operational snapshot (active operating modes `hostsOptimize`/`sniGuard`/`effectiveMode`, versions, config, rules, groups, subscriptions, hosts, proxy, CA, redirect, scheduler, ipAutoUpdate, cloudflare, active job, last results, event cursor) |
-| `GET` | `/api/v1/events` | SSE event stream (`?cursor=N` or `Last-Event-ID`). Emits `resync_required` if cursor fell behind ring buffer |
+| `POST` | `/api/v1/events/ticket` | Issue a single-use 30-second SSE authentication ticket (`ticket`, `expiresAt`) |
+| `GET` | `/api/v1/events` | SSE event stream (`?cursor=N` or `Last-Event-ID`, Bearer header or single-use `?ticket=`). Emits `resync_required` if cursor fell behind ring buffer |
 | `GET` | `/api/v1/jobs` | List recent async jobs |
 | `GET` | `/api/v1/jobs/{id}` | Get specific job snapshot and terminal report |
 | `POST` | `/api/v1/jobs/probe` | Start probe job (`requestId`, `ruleIds`, `fresh`, `withSpeed`) |
@@ -67,7 +68,9 @@ All `4xx` / `5xx` responses return:
 | `GET` | `/api/v1/apply/previews/{planId}` | Inspect stored preview plan |
 | `POST` | `/api/v1/apply/previews/{planId}/commit` | Atomically commit preview plan inside OS hosts lock; verifies versions & hosts digest |
 | `POST` | `/api/v1/hosts/apply` | Direct probe + apply job (CLI/automation/scheduler) |
+| `GET` | `/api/v1/hosts/backups` | List retained timestamped hosts backups for point-in-time rollback |
 | `POST` | `/api/v1/hosts/restore` | Restore hosts (`fromBackup`), flush DNS, update state |
+| `POST` | `/api/v1/hosts/restore/{backupId}` | Restore a specific retained timestamped hosts backup by ID |
 | `GET` | `/api/v1/rules` | List merged effective rules & groups |
 | `POST` | `/api/v1/rules` | Upsert full custom/override rule |
 | `PATCH` | `/api/v1/rules/{id}` | Partially patch a rule (explicit nulls/empties supported) |
@@ -85,6 +88,7 @@ All `4xx` / `5xx` responses return:
 | `POST` | `/api/v1/ca/init` | Explicitly generate local root CA keypair if absent |
 | `POST` | `/api/v1/ca/install` | Initialize (if absent) and install CA into OS + Chromium NSS trust stores |
 | `POST` | `/api/v1/ca/remove` | Remove CA from OS + Chromium NSS trust stores |
+| `POST` | `/api/v1/ca/rotate` | Generate a fresh Root CA keypair and optionally reinstall OS + NSS trust (`{"reinstallTrust": true}`) |
 | `GET` | `/api/v1/redirect/status` | Inspect loopback 443 redirection state |
 | `POST` | `/api/v1/redirect/install` | Install idempotent loopback redirection (Linux iptables) |
 | `POST` | `/api/v1/redirect/remove` | Remove loopback redirection |
@@ -97,7 +101,8 @@ All `4xx` / `5xx` responses return:
 | `POST` | `/api/v1/subscriptions` | Create or update a cloud subscription acceleration source |
 | `PATCH` | `/api/v1/subscriptions/{id}` | Partially update a subscription (URL, interval, autoApply, groupPrefix, enabled) |
 | `DELETE` | `/api/v1/subscriptions/{id}` | Delete a subscription (`?removeRules=false` to keep its imported rules) |
-| `POST` | `/api/v1/subscriptions/{id}/sync` | Pull cloud configuration from a subscription URL (ETag + SHA-256) and optionally apply locally |
+| `POST` | `/api/v1/subscriptions/{id}/preview` | Dry-run fetch and SHA-256/Ed25519 verification of a cloud subscription |
+| `POST` | `/api/v1/subscriptions/{id}/sync` | Pull cloud configuration from a subscription URL (HTTPS-only, ETag + SHA-256 + optional Ed25519) and optionally apply locally |
 | `POST` | `/api/v1/subscriptions/sync-all` | Pull all enabled subscriptions |
 | `GET` | `/api/v1/ip-update/status` | Inspect scheduled IP-list auto-update status, interval, attempts per interval, spacing, and recent events |
 | `POST` | `/api/v1/ip-update/start` | Start scheduled IP-list auto-update background loop |
@@ -106,6 +111,9 @@ All `4xx` / `5xx` responses return:
 | `GET` | `/api/v1/locales` | Return configured/active BCP-47 locale and supported locales (`en-US`, `zh-CN`, `zh-TW`, `ja-JP`) |
 | `GET` | `/api/v1/doctor` | Execute read-only system diagnostics (honors `?lang=` and `Accept-Language`) |
 | `GET` | `/api/v1/logs` | Query structured log ring buffer (`?level=&limit=&sinceSeq=`) |
+| `GET` | `/api/v1/audit` | Query structured privileged operational audit log (`?limit=`) |
+| `GET` | `/api/v1/support-bundle` | Export secret-redacted, URL-scrubbed diagnostic support bundle |
+| `GET` | `/api/v1/metrics` | Export Prometheus / OpenMetrics text exposition telemetry |
 | `POST` | `/api/v1/shutdown` | Initiate graceful daemon shutdown |
 
 ## 4. SSE Event Envelope

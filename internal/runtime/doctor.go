@@ -2,7 +2,6 @@ package runtime
 
 import (
 	"context"
-	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -99,30 +98,34 @@ func (d *Daemon) RunDoctorLocalized(ctx context.Context, explicitLang, acceptLan
 	cfg, _ := d.cfgStore.Snapshot()
 	subs, _ := d.subStore.Snapshot()
 	return buildDoctorReport(ctx, doctorInput{
-		cfg:          cfg,
-		dataDir:      d.dataDir,
-		mode:         d.mode,
-		hostsMgr:     d.hostsMgr,
-		proxyStatus:  d.proxySrv.Status(),
-		subs:         subs,
-		ipStatus:     d.ipUpdater.Status(),
-		explicitLang: explicitLang,
-		acceptLang:   acceptLang,
-		passive:      false,
+		cfg:            cfg,
+		dataDir:        d.dataDir,
+		mode:           d.mode,
+		hostsMgr:       d.hostsMgr,
+		proxyStatus:    d.proxySrv.Status(),
+		subs:           subs,
+		ipStatus:       d.ipUpdater.Status(),
+		auditWriteErrs: d.auditLog.WriteErrors(),
+		auditLastErr:   d.auditLog.LastWriteError(),
+		explicitLang:   explicitLang,
+		acceptLang:     acceptLang,
+		passive:        false,
 	})
 }
 
 type doctorInput struct {
-	cfg          v1.Config
-	dataDir      string
-	mode         string
-	hostsMgr     *hosts.Manager
-	proxyStatus  v1.ProxyStatus
-	subs         []v1.Subscription
-	ipStatus     v1.IPAutoUpdateStatus
-	explicitLang string
-	acceptLang   string
-	passive      bool
+	cfg            v1.Config
+	dataDir        string
+	mode           string
+	hostsMgr       *hosts.Manager
+	proxyStatus    v1.ProxyStatus
+	subs           []v1.Subscription
+	ipStatus       v1.IPAutoUpdateStatus
+	auditWriteErrs int64
+	auditLastErr   string
+	explicitLang   string
+	acceptLang     string
+	passive        bool
 }
 
 func shortFingerprint(fp string) string {
@@ -182,14 +185,14 @@ func buildDoctorReport(ctx context.Context, in doctorInput) v1.DoctorReport {
 			"")
 	}
 	if cfg.Proxy.InsecureUpstream {
-		add("proxy-tls", "Proxy Upstream TLS", "warn",
-			"proxy.insecureUpstream=true disables upstream TLS certificate verification",
-			"Set proxy.insecureUpstream=false unless troubleshooting a trusted local test endpoint.")
+		add("proxy-tls", tr("doctor.proxy_tls.name"), "warn",
+			tr("doctor.proxy_tls.detail"),
+			tr("doctor.proxy_tls.hint"))
 	}
 	if cfg.Control.AllowExternal {
-		add("control-bind", "Control Plane Exposure", "warn",
-			fmt.Sprintf("control.allowExternal=true allows non-loopback control bindings (%s)", cfg.Control.Listen),
-			"Ensure a strong Bearer secret is configured and prefer loopback or SSH tunneling.")
+		add("control-bind", tr("doctor.control_bind.name"), "warn",
+			tr("doctor.control_bind.detail", cfg.Control.Listen),
+			tr("doctor.control_bind.hint"))
 	}
 
 	// 2. Hosts Writability & Marker Integrity
@@ -228,7 +231,7 @@ func buildDoctorReport(ctx context.Context, in doctorInput) v1.DoctorReport {
 		}
 	} else if in.passive {
 		// Strictly passive check: never bind sockets during read-only CLI doctor.
-		add("proxy-state", tr("doctor.proxy.name"), "ok", tr("doctor.proxy.stopped_free", cfg.Proxy.Listen), "")
+		add("proxy-state", tr("doctor.proxy.name"), "ok", tr("doctor.proxy.stopped_passive", cfg.Proxy.Listen), "")
 	} else {
 		if ln, err := net.Listen("tcp", cfg.Proxy.Listen); err == nil {
 			_ = ln.Close()
@@ -280,9 +283,9 @@ func buildDoctorReport(ctx context.Context, in doctorInput) v1.DoctorReport {
 	} else {
 		add("ca-files", tr("doctor.ca_files.name"), "ok", tr("doctor.ca_files.valid", shortFingerprint(caSt.FingerprintSHA256)), "")
 		if !caSt.NotAfter.IsZero() && time.Until(caSt.NotAfter) < 30*24*time.Hour {
-			add("ca-expiry", "Local Root CA Expiry", "warn",
-				fmt.Sprintf("Root CA certificate expires soon (%s)", caSt.NotAfter.Format(time.RFC3339)),
-				"Rotate the local Root CA and re-install OS trust.")
+			add("ca-expiry", tr("doctor.ca_expiry.name"), "warn",
+				tr("doctor.ca_expiry.detail", caSt.NotAfter.Format(time.RFC3339)),
+				tr("doctor.ca_expiry.hint"))
 		}
 		if caSt.SystemUntrusted {
 			add("ca-trust", tr("doctor.ca_trust.name"), "fail", caSt.SystemTrustDetail, tr("doctor.ca_trust.untrusted_hint"))
@@ -343,6 +346,13 @@ func buildDoctorReport(ctx context.Context, in doctorInput) v1.DoctorReport {
 	} else {
 		add("ip-auto-update", tr("doctor.ipupdate.name"), "ok",
 			tr("doctor.ipupdate.ok", ipSt.Running, ipSt.AttemptsPerInterval, ipSt.IntervalSec, ipSt.AttemptSpacingSec, ipSt.TotalAttempts), "")
+	}
+
+	// 9. Audit Log Persistence
+	if in.auditWriteErrs > 0 {
+		add("audit-log", tr("doctor.audit_log.name"), "warn",
+			tr("doctor.audit_log.warn", in.auditWriteErrs, in.auditLastErr),
+			tr("doctor.audit_log.warn_hint"))
 	}
 
 	return rep

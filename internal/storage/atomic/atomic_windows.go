@@ -74,10 +74,16 @@ func replaceFile(tmpPath, targetPath string, _ fs.FileMode, private bool) error 
 
 	fromPtr, err := windows.UTF16PtrFromString(tmpPath)
 	if err != nil {
+		if hasExisting && savedAttrs&windows.FILE_ATTRIBUTE_READONLY != 0 {
+			_ = windows.SetFileAttributes(toPtr, savedAttrs)
+		}
 		return err
 	}
 
 	if err := windows.MoveFileEx(fromPtr, toPtr, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH); err != nil {
+		if hasExisting && savedAttrs&windows.FILE_ATTRIBUTE_READONLY != 0 {
+			_ = windows.SetFileAttributes(toPtr, savedAttrs)
+		}
 		return err
 	}
 

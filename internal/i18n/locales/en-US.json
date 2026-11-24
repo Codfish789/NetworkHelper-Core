@@ -55,5 +55,18 @@
   "doctor.ipupdate.disabled": "Disabled by configuration",
   "doctor.ipupdate.warn": "running=%[1]v (%[2]d attempts/%[3]ds, spacing=%[4]ds, lastError=%[5]s)",
   "doctor.ipupdate.warn_hint": "Check network reachability to Cloudflare pool source and custom IP feed URLs.",
-  "doctor.ipupdate.ok": "running=%[1]v (%[2]d attempts/%[3]ds, spacing=%[4]ds, total=%[5]d)"
+  "doctor.ipupdate.ok": "running=%[1]v (%[2]d attempts/%[3]ds, spacing=%[4]ds, total=%[5]d)",
+  "doctor.proxy_tls.name": "Proxy Upstream TLS",
+  "doctor.proxy_tls.detail": "proxy.insecureUpstream=true disables upstream TLS certificate verification",
+  "doctor.proxy_tls.hint": "Set proxy.insecureUpstream=false unless troubleshooting a trusted local test endpoint.",
+  "doctor.control_bind.name": "Control Plane Exposure",
+  "doctor.control_bind.detail": "control.allowExternal=true allows non-loopback control bindings (%s)",
+  "doctor.control_bind.hint": "Ensure a strong Bearer secret is configured and prefer loopback or SSH tunneling.",
+  "doctor.proxy.stopped_passive": "Configured (%s; passive check skipped port probe)",
+  "doctor.ca_expiry.name": "Local Root CA Expiry",
+  "doctor.ca_expiry.detail": "Root CA certificate expires soon (%s)",
+  "doctor.ca_expiry.hint": "Rotate the local Root CA via /api/v1/ca/rotate and re-install OS trust.",
+  "doctor.audit_log.name": "Audit Log Persistence",
+  "doctor.audit_log.warn": "%d audit log write failure(s) recorded (last: %s)",
+  "doctor.audit_log.warn_hint": "Check permissions and free disk space on the Core data directory."
 }

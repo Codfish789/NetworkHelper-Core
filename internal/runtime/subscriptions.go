@@ -20,6 +20,7 @@ const subscriptionCheckInterval = 2 * time.Second
 type SubscriptionManager struct {
 	daemon *Daemon
 
+	opMu    sync.Mutex
 	mu      sync.Mutex
 	running bool
 	cancel  context.CancelFunc
@@ -37,6 +38,9 @@ func NewSubscriptionManager(d *Daemon) *SubscriptionManager {
 
 // Start begins the lightweight background loop that checks for due subscriptions.
 func (m *SubscriptionManager) Start() {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
 	m.mu.Lock()
 	if m.running {
 		m.mu.Unlock()
@@ -54,6 +58,9 @@ func (m *SubscriptionManager) Start() {
 
 // Stop halts the background subscription polling loop cleanly.
 func (m *SubscriptionManager) Stop() {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
 	m.mu.Lock()
 	if !m.running {
 		m.mu.Unlock()
@@ -187,6 +194,10 @@ func (m *SubscriptionManager) Patch(ctx context.Context, id string, patch v1.Sub
 
 // Delete removes a subscription and optionally deletes all local rules owned by it.
 func (m *SubscriptionManager) Delete(ctx context.Context, id string, removeRules bool) (v1.SubscriptionsResponse, error) {
+	id = strings.TrimSpace(id)
+	if m.isSyncing(id) {
+		return v1.SubscriptionsResponse{}, v1.NewAPIError(v1.ErrCodeJobBusy, "cannot delete subscription while sync is in progress: "+id, true, nil)
+	}
 	subs, ver, err := m.daemon.subStore.Delete(ctx, id)
 	if err != nil {
 		code := v1.ErrCodeValidationFailed
@@ -311,6 +322,15 @@ func (m *SubscriptionManager) SyncOne(ctx context.Context, id string, req v1.Sub
 		}
 		r.SubscriptionID = id
 		incoming[i] = r
+	}
+
+	// Re-verify subscription still exists before committing remote rules/IPs (prevents resurrection after Delete).
+	if _, stillExists := m.daemon.subStore.Get(id); !stillExists {
+		return v1.SubscriptionSyncResult{
+			SubscriptionID: id,
+			SyncedAt:       now,
+			Error:          "subscription was deleted during sync",
+		}, v1.NewAPIError(v1.ErrCodeNotFound, "subscription deleted during sync: "+id, false, nil)
 	}
 
 	rules, groups, rver, rerr := m.daemon.ruleStore.ReplaceSubscriptionRules(ctx, id, incoming)

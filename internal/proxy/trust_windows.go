@@ -30,6 +30,7 @@ var (
 	procCertAddEncodedCertToStore = crypt32DLL.NewProc("CertAddEncodedCertificateToStore")
 	procCertDeleteCertFromStore   = crypt32DLL.NewProc("CertDeleteCertificateFromStore")
 	procCertDuplicateCertContext  = crypt32DLL.NewProc("CertDuplicateCertificateContext")
+	procCertFreeCertContext       = crypt32DLL.NewProc("CertFreeCertificateContext")
 )
 
 func openWinCertStore(storeName string, flags uint32) (windows.Handle, error) {
@@ -69,7 +70,7 @@ func storeHasCert(storeName string, locationFlag uint32, targetFP string) (bool,
 			if errno, ok := err.(windows.Errno); ok && uint32(errno) == cryptErrNotFound {
 				return false, nil
 			}
-			return false, nil
+			return false, err
 		}
 		if cur == nil {
 			return false, nil
@@ -128,7 +129,10 @@ func platformInstallSystemTrust(_ context.Context, pair *CAPair) error {
 func removeCertFromStore(storeName string, locationFlag uint32, targetFP string) (removed int, err error) {
 	// First check read-only whether the certificate is present so non-elevated runs don't fail
 	// when LocalMachine does not even contain the cert.
-	present, _ := storeHasCert(storeName, locationFlag, targetFP)
+	present, herr := storeHasCert(storeName, locationFlag, targetFP)
+	if herr != nil {
+		return 0, herr
+	}
 	if !present {
 		return 0, nil
 	}
@@ -138,27 +142,46 @@ func removeCertFromStore(storeName string, locationFlag uint32, targetFP string)
 	}
 	defer func() { _ = windows.CertCloseStore(store, 0) }()
 
+	// Collect matching duplicated contexts before deleting so store mutation never skips entries.
+	var toDelete []uintptr
 	var prev *windows.CertContext
 	for {
 		cur, enumErr := windows.CertEnumCertificatesInStore(store, prev)
-		if enumErr != nil || cur == nil {
+		if enumErr != nil {
+			if errno, ok := enumErr.(windows.Errno); ok && uint32(errno) == cryptErrNotFound {
+				break
+			}
+			for _, dup := range toDelete {
+				_, _, _ = procCertFreeCertContext.Call(dup)
+			}
+			return 0, enumErr
+		}
+		if cur == nil {
 			break
 		}
 		if certContextSHA256(cur) == targetFP {
-			// Duplicate context because CertDeleteCertificateFromStore frees the context passed to it.
 			dup, _, _ := procCertDuplicateCertContext.Call(uintptr(unsafe.Pointer(cur)))
 			if dup == 0 {
-				prev = cur
-				return removed, fmt.Errorf("CertDuplicateCertificateContext failed")
-			}
-			r1, _, delErr := procCertDeleteCertFromStore.Call(dup)
-			if r1 == 0 {
 				_ = windows.CertFreeCertificateContext(cur)
-				return removed, fmt.Errorf("CertDeleteCertificateFromStore failed: %w", delErr)
+				for _, d := range toDelete {
+					_, _, _ = procCertFreeCertContext.Call(d)
+				}
+				return 0, fmt.Errorf("CertDuplicateCertificateContext failed")
 			}
-			removed++
+			toDelete = append(toDelete, dup)
 		}
 		prev = cur
+	}
+	for i, dup := range toDelete {
+		// CertDeleteCertificateFromStore always frees the passed context, even on failure.
+		r1, _, delErr := procCertDeleteCertFromStore.Call(dup)
+		if r1 == 0 {
+			for _, rem := range toDelete[i+1:] {
+				_, _, _ = procCertFreeCertContext.Call(rem)
+			}
+			return removed, fmt.Errorf("CertDeleteCertificateFromStore failed: %w", delErr)
+		}
+		removed++
 	}
 	return removed, nil
 }

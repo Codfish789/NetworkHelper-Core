@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -156,6 +157,7 @@ func Default() v1.Config {
 
 // Clone deep-copies a v1.Config.
 func Clone(c v1.Config) v1.Config {
+	c.Control.AllowedOrigins = append([]string(nil), c.Control.AllowedOrigins...)
 	c.Probe.CloudflareCustomIPs = append([]string(nil), c.Probe.CloudflareCustomIPs...)
 	c.Proxy.AllowedDomains = append([]string(nil), c.Proxy.AllowedDomains...)
 	c.IPAutoUpdate.CustomFeedURLs = append([]string(nil), c.IPAutoUpdate.CustomFeedURLs...)
@@ -204,18 +206,22 @@ func validateRaw(c v1.Config) error {
 		if s == "" {
 			continue
 		}
-		low := strings.ToLower(s)
-		if trimmed := strings.Trim(low, "."); trimmed == "" || trimmed == "*" {
+		low := strings.TrimSuffix(strings.ToLower(s), ".")
+		if low == "" || low == "*" {
 			return fmt.Errorf("invalid proxy.allowedDomains entry %q: use *.example.com or set proxy.allowAll=true", d)
 		}
-		if idx := strings.IndexByte(low, '*'); idx >= 0 && !(idx == 0 && strings.HasPrefix(low, "*.")) {
-			return fmt.Errorf("invalid wildcard in proxy.allowedDomains entry %q: must be *.example.com", d)
+		if strings.Contains(s, "://") || strings.Contains(s, "/") || strings.ContainsAny(s, " \t\r\n\x00") {
+			return fmt.Errorf("invalid proxy.allowedDomains entry %q: domain only, no URL, path, or whitespace", d)
 		}
-		if strings.Contains(s, "://") || strings.Contains(s, "/") {
-			return fmt.Errorf("invalid proxy.allowedDomains entry %q: domain only, no URL or path", d)
+		if strings.Contains(s, ":") {
+			return fmt.Errorf("invalid proxy.allowedDomains entry %q: omit port number or IP literal", d)
 		}
-		if strings.Contains(s, ":") && !strings.Contains(s, "::") {
-			return fmt.Errorf("invalid proxy.allowedDomains entry %q: omit port number", d)
+		if starCount := strings.Count(low, "*"); starCount > 0 {
+			if starCount > 1 || !strings.HasPrefix(low, "*.") || !netguard.IsValidDNSName(low[2:]) {
+				return fmt.Errorf("invalid wildcard in proxy.allowedDomains entry %q: must be *.example.com", d)
+			}
+		} else if !netguard.IsValidDNSName(low) {
+			return fmt.Errorf("invalid proxy.allowedDomains entry %q: must be a valid DNS hostname", d)
 		}
 	}
 	if c.Scheduler.RefreshIntervalSec < 0 || c.Scheduler.HealthCheckSec < 0 {
@@ -235,12 +241,36 @@ func validateRaw(c v1.Config) error {
 		if u == "" {
 			continue
 		}
-		if _, err := netguard.ValidateOutboundURL(u, true); err != nil {
+		if _, err := netguard.ValidateOutboundURL(u, false); err != nil {
 			return fmt.Errorf("invalid ipAutoUpdate.customFeedUrls entry %q: %w", rawURL, err)
 		}
 	}
-	if strings.ContainsAny(c.Proxy.NSSDataHome, "\r\n\x00") {
-		return fmt.Errorf("proxy.nssDataHome must not contain control characters")
+	if len(c.Control.AllowedOrigins) > 32 {
+		return fmt.Errorf("control.allowedOrigins count %d exceeds maximum of 32", len(c.Control.AllowedOrigins))
+	}
+	for _, rawOrigin := range c.Control.AllowedOrigins {
+		o := strings.TrimSpace(rawOrigin)
+		if o == "" {
+			continue
+		}
+		if o == "tauri://localhost" || o == "https://tauri.localhost" {
+			continue
+		}
+		if strings.ContainsAny(o, "* \t\r\n\x00") {
+			return fmt.Errorf("invalid control.allowedOrigins entry %q: wildcards and whitespace are forbidden", rawOrigin)
+		}
+		u, err := url.Parse(o)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+			return fmt.Errorf("invalid control.allowedOrigins entry %q: expected exact origin scheme://host[:port]", rawOrigin)
+		}
+	}
+	if nss := strings.TrimSpace(c.Proxy.NSSDataHome); nss != "" {
+		if strings.ContainsAny(nss, "\r\n\x00") {
+			return fmt.Errorf("proxy.nssDataHome must not contain control characters")
+		}
+		if !filepath.IsAbs(nss) || strings.Contains(nss, "..") {
+			return fmt.Errorf("proxy.nssDataHome %q must be an absolute path without parent traversal", nss)
+		}
 	}
 	return nil
 }
@@ -254,6 +284,19 @@ func normalize(c *v1.Config) {
 	}
 	if strings.TrimSpace(c.Control.Listen) == "" {
 		c.Control.Listen = d.Control.Listen
+	}
+	if len(c.Control.AllowedOrigins) > 0 {
+		seenOrigin := map[string]bool{}
+		var normOrigins []string
+		for _, o := range c.Control.AllowedOrigins {
+			o = strings.TrimSpace(o)
+			if o == "" || seenOrigin[o] {
+				continue
+			}
+			seenOrigin[o] = true
+			normOrigins = append(normOrigins, o)
+		}
+		c.Control.AllowedOrigins = normOrigins
 	}
 	c.Hosts.Mode = strings.ToLower(strings.TrimSpace(c.Hosts.Mode))
 	if c.Modes.SNIGuard {
@@ -515,15 +558,15 @@ func validateNormalized(c v1.Config) error {
 		return fmt.Errorf("hosts.loopbackIP %q must be a valid loopback IP", c.Hosts.LoopbackIP)
 	}
 
-	// Validate outbound URLs against SSRF
+	// Validate outbound URLs against SSRF (HTTPS required by default)
 	if strings.TrimSpace(c.Probe.CloudflareSource) != "" {
-		if _, err := netguard.ValidateOutboundURL(c.Probe.CloudflareSource, true); err != nil {
+		if _, err := netguard.ValidateOutboundURL(c.Probe.CloudflareSource, false); err != nil {
 			return fmt.Errorf("invalid probe.cloudflareSource %q: %w", c.Probe.CloudflareSource, err)
 		}
 	}
 	if strings.TrimSpace(c.Speed.ProbeURL) != "" {
 		sample := strings.ReplaceAll(c.Speed.ProbeURL, "{domain}", "example.com")
-		if _, err := netguard.ValidateOutboundURL(sample, true); err != nil {
+		if _, err := netguard.ValidateOutboundURL(sample, false); err != nil {
 			return fmt.Errorf("invalid speed.probeUrl %q: %w", c.Speed.ProbeURL, err)
 		}
 	}

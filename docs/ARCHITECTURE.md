@@ -22,9 +22,11 @@ internal/runtime              Daemon facade, Job orchestrator, Preview planner,
         ├──► internal/dns/{wire,resolver}   RFC 1035 codec + DoH/DoT/UDP/System cascade
         ├──► internal/netprobe              TCP/ICMP/TLS/SNI/Throughput/Scorer/Cloudflare
         ├──► internal/hosts                 Managed marker blocks, backups, multi-OS DNS flush
-        ├──► internal/proxy                 Loopback MITM proxy, SNI evasion, CA, OS/NSS trust
-        ├──► internal/redirect              Linux loopback port redirection (iptables)
-        ├──► internal/catalog               Embedded declarative builtin.yaml + patch/pack store
+        ├──► internal/proxy                 Loopback MITM proxy, SNI evasion, CA rotation, OS/NSS trust
+        ├──► internal/redirect              Linux loopback port redirection (nftables/iptables)
+        ├──► internal/catalog               Embedded declarative builtin.yaml + patch/pack/subscription store
+        ├──► internal/audit                 Private JSONL privileged operational audit logger
+        ├──► internal/netguard              Outbound HTTPS-only SSRF guard & RFC 1035 hostname validator
         └──► internal/config                YAML config, validation, hot-reload snapshots
                 │
                 ▼

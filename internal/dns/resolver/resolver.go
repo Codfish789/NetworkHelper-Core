@@ -431,9 +431,15 @@ func ensureHostPort(addr, defaultPort string) string {
 	return net.JoinHostPort(strings.Trim(addr, "[]"), defaultPort)
 }
 
-func validateResponseQuestion(parsed wire.Response, domain string) error {
-	if parsed.QuestionName != "" && !strings.EqualFold(parsed.QuestionName, domain) {
+func validateResponseQuestion(parsed wire.Response, domain string, qtype uint16) error {
+	if parsed.QuestionCount != 1 {
+		return fmt.Errorf("DNS question count invalid: got %d want 1", parsed.QuestionCount)
+	}
+	if parsed.QuestionName == "" || !strings.EqualFold(parsed.QuestionName, domain) {
 		return fmt.Errorf("DNS question mismatch: got %q want %q", parsed.QuestionName, domain)
+	}
+	if parsed.QuestionType != qtype || parsed.QuestionClass != wire.ClassIN {
+		return fmt.Errorf("DNS question type/class mismatch: got %d/%d want %d/%d", parsed.QuestionType, parsed.QuestionClass, qtype, wire.ClassIN)
 	}
 	return nil
 }
@@ -475,7 +481,7 @@ func (c *Cascade) queryDoH(ctx context.Context, endpoint, domain string) ([]stri
 		if err != nil {
 			return nil, err
 		}
-		if err := validateResponseQuestion(parsed, domain); err != nil {
+		if err := validateResponseQuestion(parsed, domain, qtype); err != nil {
 			return nil, err
 		}
 		if parsed.RCode != 0 {
@@ -521,7 +527,7 @@ func (c *Cascade) queryDoT(ctx context.Context, addr, serverName, domain string)
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			return nil, err
 		}
-		return exchangeStreamDNS(tlsConn, pkt, txID, domain)
+		return exchangeStreamDNS(tlsConn, pkt, txID, domain, qtype)
 	})
 }
 
@@ -556,7 +562,7 @@ func (c *Cascade) queryUDP(ctx context.Context, addr, domain string) ([]string, 
 		if err != nil {
 			return nil, err
 		}
-		if err := validateResponseQuestion(parsed, domain); err != nil {
+		if err := validateResponseQuestion(parsed, domain, qtype); err != nil {
 			return nil, err
 		}
 		if parsed.Truncated {
@@ -567,7 +573,7 @@ func (c *Cascade) queryUDP(ctx context.Context, addr, domain string) ([]string, 
 				if dl, ok := ctx.Deadline(); ok {
 					_ = tcpConn.SetDeadline(dl)
 				}
-				return exchangeStreamDNS(tcpConn, pkt, txID, domain)
+				return exchangeStreamDNS(tcpConn, pkt, txID, domain, qtype)
 			}
 		}
 		if parsed.RCode != 0 {
@@ -577,7 +583,7 @@ func (c *Cascade) queryUDP(ctx context.Context, addr, domain string) ([]string, 
 	})
 }
 
-func exchangeStreamDNS(conn net.Conn, pkt []byte, txID uint16, domain string) ([]wire.Answer, error) {
+func exchangeStreamDNS(conn net.Conn, pkt []byte, txID uint16, domain string, qtype uint16) ([]wire.Answer, error) {
 	framed := make([]byte, 2+len(pkt))
 	binary.BigEndian.PutUint16(framed[0:2], uint16(len(pkt)))
 	copy(framed[2:], pkt)
@@ -600,7 +606,7 @@ func exchangeStreamDNS(conn net.Conn, pkt []byte, txID uint16, domain string) ([
 	if err != nil {
 		return nil, err
 	}
-	if err := validateResponseQuestion(parsed, domain); err != nil {
+	if err := validateResponseQuestion(parsed, domain, qtype); err != nil {
 		return nil, err
 	}
 	if parsed.RCode != 0 {

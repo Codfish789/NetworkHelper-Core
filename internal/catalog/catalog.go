@@ -192,13 +192,17 @@ func ValidateRule(r v1.Rule) error {
 		}
 	}
 	for _, ip := range r.StaticIPs {
-		if _, ok := netguard.ParseRoutablePublicIP(ip); !ok {
+		trimmed := strings.TrimSpace(ip)
+		if _, _, serr := net.SplitHostPort(trimmed); serr == nil {
+			return fmt.Errorf("rule %q staticIP %q must not include a port number", id, ip)
+		}
+		if _, ok := netguard.ParseRoutablePublicIP(trimmed); !ok {
 			return fmt.Errorf("rule %q has invalid or non-public staticIP %q", id, ip)
 		}
 	}
 	if strings.TrimSpace(r.ProbeURL) != "" {
 		sampleURL := strings.ReplaceAll(strings.TrimSpace(r.ProbeURL), "{domain}", "example.com")
-		if _, err := netguard.ValidateOutboundURL(sampleURL, true); err != nil {
+		if _, err := netguard.ValidateOutboundURL(sampleURL, false); err != nil {
 			return fmt.Errorf("rule %q has unsafe probeUrl: %w", id, err)
 		}
 	}
@@ -220,7 +224,23 @@ func normalizeRule(r *v1.Rule) {
 	}
 	r.Domains = dedupeLower(r.Domains)
 	r.ResolveDomains = dedupeLower(r.ResolveDomains)
-	r.StaticIPs = dedupeTrim(r.StaticIPs)
+	rawStatic := dedupeTrim(r.StaticIPs)
+	if len(rawStatic) > 0 {
+		normStatic := make([]string, 0, len(rawStatic))
+		seen := make(map[string]bool, len(rawStatic))
+		for _, s := range rawStatic {
+			if canon, ok := netguard.ParseRoutablePublicIP(s); ok {
+				s = canon
+			}
+			if !seen[s] {
+				seen[s] = true
+				normStatic = append(normStatic, s)
+			}
+		}
+		r.StaticIPs = normStatic
+	} else {
+		r.StaticIPs = nil
+	}
 	r.ProbeURL = strings.TrimSpace(r.ProbeURL)
 	r.Note = strings.TrimSpace(r.Note)
 	r.SubscriptionID = strings.TrimSpace(r.SubscriptionID)
@@ -607,7 +627,7 @@ func saveOverlay(path string, records []OverlayRecord) error {
 		return fmt.Errorf("marshal rules overlay: %w", err)
 	}
 	header := "# NetworkHelper-Core user rules overlay (overrides built-in catalog by ID)\n\n"
-	return atomic.WriteFile(path, append([]byte(header), raw...), 0o600)
+	return atomic.WritePrivateFile(path, append([]byte(header), raw...))
 }
 
 func mergeBuiltinsAndOverlay(builtins []v1.Rule, overlay []OverlayRecord) ([]v1.Rule, error) {

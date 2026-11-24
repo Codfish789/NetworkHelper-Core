@@ -22,23 +22,25 @@ const (
 	pipeClientSecurityFlags = windows.SECURITY_SQOS_PRESENT | windows.SECURITY_ANONYMOUS
 )
 
-func validatePipePath(pipePath string) error {
+func validatePipePath(pipePath string) (string, error) {
 	pipePath = strings.TrimSpace(pipePath)
 	if !strings.HasPrefix(strings.ToLower(pipePath), `\\.\pipe\`) {
-		return fmt.Errorf("invalid Windows named pipe path %q (must start with \\\\.\\pipe\\)", pipePath)
+		return "", fmt.Errorf("invalid Windows named pipe path %q (must start with \\\\.\\pipe\\)", pipePath)
 	}
 	name := pipePath[len(`\\.\pipe\`):]
 	if name == "" || strings.Contains(name, "..") || strings.ContainsAny(name, "\r\n\x00") {
-		return fmt.Errorf("unsafe Windows named pipe path %q", pipePath)
+		return "", fmt.Errorf("unsafe Windows named pipe path %q", pipePath)
 	}
-	return nil
+	return pipePath, nil
 }
 
 // DialIPC connects to a local Windows Named Pipe for Control API v1.
 func DialIPC(ctx context.Context, pipePath string) (net.Conn, error) {
-	if err := validatePipePath(pipePath); err != nil {
+	cleanPath, err := validatePipePath(pipePath)
+	if err != nil {
 		return nil, err
 	}
+	pipePath = cleanPath
 	namePtr, err := windows.UTF16PtrFromString(pipePath)
 	if err != nil {
 		return nil, err
@@ -127,11 +129,17 @@ func newWinPipeClientConn(h windows.Handle, name string) (*winPipeClientConn, er
 	}, nil
 }
 
-func cancelAndWaitOverlappedClient(h windows.Handle, ov *windows.Overlapped) {
+func cancelAndWaitOverlappedClient(h windows.Handle, ov *windows.Overlapped) (int, error) {
 	_ = windows.CancelIoEx(h, ov)
 	var transferred uint32
-	// Block until kernel guarantees it will no longer write into stack-allocated ov or caller buffer.
-	_ = windows.GetOverlappedResult(h, ov, &transferred, true)
+	gerr := windows.GetOverlappedResult(h, ov, &transferred, true)
+	if gerr == nil {
+		return int(transferred), nil
+	}
+	if errors.Is(gerr, windows.ERROR_BROKEN_PIPE) || errors.Is(gerr, windows.ERROR_HANDLE_EOF) {
+		return int(transferred), io.EOF
+	}
+	return int(transferred), gerr
 }
 
 func clampTimeoutMs(d time.Duration) uint32 {
@@ -166,14 +174,23 @@ func (c *winPipeClientConn) waitIO(h, closeEv, dlEv windows.Handle, ov *windows.
 		if dl := deadline.Load(); dl > 0 {
 			rem := time.Until(time.Unix(0, dl))
 			if rem <= 0 {
-				cancelAndWaitOverlappedClient(h, ov)
+				n, cerr := cancelAndWaitOverlappedClient(h, ov)
+				if cerr == nil && n > 0 {
+					return n, nil
+				}
+				if errors.Is(cerr, io.EOF) {
+					return n, io.EOF
+				}
 				return 0, pipeTimeoutErr{}
 			}
 			timeoutMs = clampTimeoutMs(rem)
 		}
 		res, err := windows.WaitForMultipleObjects(handles, false, timeoutMs)
 		if err != nil {
-			cancelAndWaitOverlappedClient(h, ov)
+			n, cerr := cancelAndWaitOverlappedClient(h, ov)
+			if cerr == nil && n > 0 {
+				return n, nil
+			}
 			return 0, err
 		}
 		switch res {
@@ -187,16 +204,24 @@ func (c *winPipeClientConn) waitIO(h, closeEv, dlEv windows.Handle, ov *windows.
 			}
 			return int(n), nil
 		case windows.WAIT_OBJECT_0 + 1:
-			cancelAndWaitOverlappedClient(h, ov)
+			n, cerr := cancelAndWaitOverlappedClient(h, ov)
+			if cerr == nil && n > 0 {
+				return n, nil
+			}
 			return 0, net.ErrClosed
 		case windows.WAIT_OBJECT_0 + 2:
-			// Deadline changed; re-evaluate loop immediately.
 			continue
 		case uint32(windows.WAIT_TIMEOUT):
-			cancelAndWaitOverlappedClient(h, ov)
+			n, cerr := cancelAndWaitOverlappedClient(h, ov)
+			if cerr == nil && n > 0 {
+				return n, nil
+			}
+			if errors.Is(cerr, io.EOF) {
+				return n, io.EOF
+			}
 			return 0, pipeTimeoutErr{}
 		default:
-			cancelAndWaitOverlappedClient(h, ov)
+			_, _ = cancelAndWaitOverlappedClient(h, ov)
 			return 0, fmt.Errorf("unexpected pipe wait result: %d", res)
 		}
 	}
@@ -224,13 +249,14 @@ func (c *winPipeClientConn) Read(b []byte) (int, error) {
 
 	var ov windows.Overlapped
 	ov.HEvent = ev
-	var done uint32
-	err = windows.ReadFile(h, b, &done, &ov)
+	err = windows.ReadFile(h, b, nil, &ov)
 	if err == nil {
+		var done uint32
+		_ = windows.GetOverlappedResult(h, &ov, &done, false)
 		return int(done), nil
 	}
 	if errors.Is(err, windows.ERROR_BROKEN_PIPE) || errors.Is(err, windows.ERROR_HANDLE_EOF) {
-		return int(done), io.EOF
+		return 0, io.EOF
 	}
 	if !errors.Is(err, windows.ERROR_IO_PENDING) {
 		return 0, err
@@ -260,9 +286,10 @@ func (c *winPipeClientConn) Write(b []byte) (int, error) {
 
 	var ov windows.Overlapped
 	ov.HEvent = ev
-	var done uint32
-	err = windows.WriteFile(h, b, &done, &ov)
+	err = windows.WriteFile(h, b, nil, &ov)
 	if err == nil {
+		var done uint32
+		_ = windows.GetOverlappedResult(h, &ov, &done, false)
 		return int(done), nil
 	}
 	if !errors.Is(err, windows.ERROR_IO_PENDING) {
@@ -306,12 +333,19 @@ func (c *winPipeClientConn) SetDeadline(t time.Time) error {
 	return c.SetWriteDeadline(t)
 }
 
-func (c *winPipeClientConn) SetReadDeadline(t time.Time) error {
+func encodeDeadlineNano(t time.Time) int64 {
 	if t.IsZero() {
-		c.readDeadline.Store(0)
-	} else {
-		c.readDeadline.Store(t.UnixNano())
+		return 0
 	}
+	ns := t.UnixNano()
+	if ns <= 0 {
+		return 1
+	}
+	return ns
+}
+
+func (c *winPipeClientConn) SetReadDeadline(t time.Time) error {
+	c.readDeadline.Store(encodeDeadlineNano(t))
 	c.mu.Lock()
 	if !c.closed {
 		_ = windows.SetEvent(c.readDeadlineEv)
@@ -321,11 +355,7 @@ func (c *winPipeClientConn) SetReadDeadline(t time.Time) error {
 }
 
 func (c *winPipeClientConn) SetWriteDeadline(t time.Time) error {
-	if t.IsZero() {
-		c.writeDeadline.Store(0)
-	} else {
-		c.writeDeadline.Store(t.UnixNano())
-	}
+	c.writeDeadline.Store(encodeDeadlineNano(t))
 	c.mu.Lock()
 	if !c.closed {
 		_ = windows.SetEvent(c.writeDeadlineEv)

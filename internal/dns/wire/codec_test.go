@@ -69,3 +69,57 @@ func TestBuildAndParseResponse(t *testing.T) {
 		t.Fatalf("expected ErrCompressionLoop, got %v", err)
 	}
 }
+
+func TestParseResponseEnforcesRFC1035LimitsAndQuestionFields(t *testing.T) {
+	// 1. Verify QuestionCount, QuestionType, QuestionClass are parsed accurately.
+	q, err := BuildQuery(0x2222, "api.github.com", TypeAAAA)
+	if err != nil {
+		t.Fatalf("BuildQuery: %v", err)
+	}
+	respPkt := append([]byte(nil), q...)
+	binary.BigEndian.PutUint16(respPkt[2:4], 0x8180)
+	parsed, err := ParseResponse(respPkt, 0x2222)
+	if err != nil {
+		t.Fatalf("ParseResponse: %v", err)
+	}
+	if parsed.QuestionCount != 1 || parsed.QuestionName != "api.github.com" || parsed.QuestionType != TypeAAAA || parsed.QuestionClass != ClassIN {
+		t.Fatalf("unexpected parsed question metadata: %+v", parsed)
+	}
+
+	// 2. Reject excessive QDCOUNT (>16).
+	manyQD := make([]byte, 12)
+	binary.BigEndian.PutUint16(manyQD[0:2], 0x3333)
+	binary.BigEndian.PutUint16(manyQD[2:4], 0x8180)
+	binary.BigEndian.PutUint16(manyQD[4:6], 32)
+	if _, err := ParseResponse(manyQD, 0x3333); err == nil {
+		t.Fatal("expected QDCOUNT > 16 to be rejected")
+	}
+
+	// 3. Reject decoded name exceeding 255 octets (RFC 1035).
+	longPkt := make([]byte, 12)
+	binary.BigEndian.PutUint16(longPkt[0:2], 0x4444)
+	binary.BigEndian.PutUint16(longPkt[2:4], 0x8180)
+	binary.BigEndian.PutUint16(longPkt[4:6], 1)
+	for i := 0; i < 5; i++ {
+		longPkt = append(longPkt, 60)
+		for j := 0; j < 60; j++ {
+			longPkt = append(longPkt, 'a')
+		}
+	}
+	longPkt = append(longPkt, 0, 0, 1, 0, 1)
+	if _, err := ParseResponse(longPkt, 0x4444); err == nil {
+		t.Fatal("expected >255-octet DNS name to be rejected")
+	}
+
+	// 4. Reject forward compression pointer.
+	fwdPkt := make([]byte, 20)
+	binary.BigEndian.PutUint16(fwdPkt[0:2], 0x5555)
+	binary.BigEndian.PutUint16(fwdPkt[2:4], 0x8180)
+	binary.BigEndian.PutUint16(fwdPkt[4:6], 1)
+	fwdPkt[12] = 0xC0
+	fwdPkt[13] = 0x10 // points forward to offset 16
+	fwdPkt[16] = 0x00
+	if _, err := ParseResponse(fwdPkt, 0x5555); !errors.Is(err, ErrCompressionLoop) {
+		t.Fatalf("expected forward pointer to return ErrCompressionLoop, got %v", err)
+	}
+}

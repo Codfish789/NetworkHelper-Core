@@ -51,11 +51,12 @@ type ResolverConfig struct {
 
 // ControlConfig configures Core's control plane transports.
 type ControlConfig struct {
-	Listen           string `yaml:"listen" json:"listen"`
-	IPCPath          string `yaml:"ipcPath,omitempty" json:"ipcPath,omitempty"`
-	Secret           string `yaml:"secret,omitempty" json:"-"`
-	SecretConfigured bool   `yaml:"-" json:"secretConfigured,omitempty"`
-	AllowExternal    bool   `yaml:"allowExternal,omitempty" json:"allowExternal,omitempty"`
+	Listen           string   `yaml:"listen" json:"listen"`
+	IPCPath          string   `yaml:"ipcPath,omitempty" json:"ipcPath,omitempty"`
+	Secret           string   `yaml:"secret,omitempty" json:"-"`
+	SecretConfigured bool     `yaml:"-" json:"secretConfigured,omitempty"`
+	AllowExternal    bool     `yaml:"allowExternal,omitempty" json:"allowExternal,omitempty"`
+	AllowedOrigins   []string `yaml:"allowedOrigins,omitempty" json:"allowedOrigins,omitempty"`
 }
 
 // ProbeConfig tunes multi-round DNS and endpoint probing.
@@ -286,27 +287,33 @@ type ConfigResponse struct {
 
 // ConfigPatchRequest applies explicit allowlisted partial updates to Core's configuration.
 type ConfigPatchRequest struct {
-	ExpectedVersion *int64              `json:"expectedVersion,omitempty"`
-	Language        *string             `json:"language,omitempty"`
-	HostsOptimize   *bool               `json:"hostsOptimize,omitempty"`
-	SNIGuard        *bool               `json:"sniGuard,omitempty"`
-	HostsMode       *string             `json:"hostsMode,omitempty"`
-	LoopbackIP      *string             `json:"loopbackIP,omitempty"`
-	RefreshSec      *int                `json:"refreshIntervalSec,omitempty"`
-	HealthSec       *int                `json:"healthCheckSec,omitempty"`
-	RefreshStartup  *bool               `json:"refreshOnStartup,omitempty"`
-	AutoStart       *bool               `json:"autoStart,omitempty"`
-	ProxyEnabled    *bool               `json:"proxyEnabled,omitempty"`
-	ProxyListen     *string             `json:"proxyListen,omitempty"`
-	ProxyHTTPListen *string             `json:"proxyHttpListen,omitempty"`
-	ProxySNIMode    *string             `json:"proxySniMode,omitempty"`
-	ProxyAllowAll   *bool               `json:"proxyAllowAll,omitempty"`
-	ProxyAllowed    *[]string           `json:"proxyAllowedDomains,omitempty"`
-	CFOptimize      *bool               `json:"cloudflareOptimize,omitempty"`
-	CFCustomIPs     *[]string           `json:"cloudflareCustomIPs,omitempty"`
-	SpeedEnabled    *bool               `json:"speedEnabled,omitempty"`
-	PreferFamily    *string             `json:"preferFamily,omitempty"`
-	IPAutoUpdate    *IPAutoUpdateConfig `json:"ipAutoUpdate,omitempty"`
+	ExpectedVersion       *int64              `json:"expectedVersion,omitempty"`
+	Language              *string             `json:"language,omitempty"`
+	HostsOptimize         *bool               `json:"hostsOptimize,omitempty"`
+	SNIGuard              *bool               `json:"sniGuard,omitempty"`
+	HostsMode             *string             `json:"hostsMode,omitempty"`
+	LoopbackIP            *string             `json:"loopbackIP,omitempty"`
+	RefreshSec            *int                `json:"refreshIntervalSec,omitempty"`
+	HealthSec             *int                `json:"healthCheckSec,omitempty"`
+	RefreshStartup        *bool               `json:"refreshOnStartup,omitempty"`
+	AutoStart             *bool               `json:"autoStart,omitempty"`
+	ProxyEnabled          *bool               `json:"proxyEnabled,omitempty"`
+	ProxyListen           *string             `json:"proxyListen,omitempty"`
+	ProxyHTTPListen       *string             `json:"proxyHttpListen,omitempty"`
+	ProxySNIMode          *string             `json:"proxySniMode,omitempty"`
+	ProxyAllowAll         *bool               `json:"proxyAllowAll,omitempty"`
+	ProxyAllowed          *[]string           `json:"proxyAllowedDomains,omitempty"`
+	ControlAllowedOrigins *[]string           `json:"controlAllowedOrigins,omitempty"`
+	CFOptimize            *bool               `json:"cloudflareOptimize,omitempty"`
+	CFCustomIPs           *[]string           `json:"cloudflareCustomIPs,omitempty"`
+	SpeedEnabled          *bool               `json:"speedEnabled,omitempty"`
+	PreferFamily          *string             `json:"preferFamily,omitempty"`
+	IPAutoUpdate          *IPAutoUpdateConfig `json:"ipAutoUpdate,omitempty"`
+}
+
+// CARotateRequest configures local Root CA rotation.
+type CARotateRequest struct {
+	ReinstallTrust bool `json:"reinstallTrust,omitempty"`
 }
 
 // Rule defines an acceleration rule targeting one or more exact domains.

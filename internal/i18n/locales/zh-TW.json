@@ -55,5 +55,18 @@
   "doctor.ipupdate.disabled": "已在設定中停用",
   "doctor.ipupdate.warn": "執行中=%[1]v（每 %[3]d 秒內 %[2]d 次嘗試，間隔 %[4]d 秒，最近錯誤=%[5]s）",
   "doctor.ipupdate.warn_hint": "請檢查 Cloudflare IP 集區來源與自訂 IP 來源 URL 的網路連線。",
-  "doctor.ipupdate.ok": "執行中=%[1]v（每 %[3]d 秒內 %[2]d 次嘗試，間隔 %[4]d 秒，累計 %[5]d 次）"
+  "doctor.ipupdate.ok": "執行中=%[1]v（每 %[3]d 秒內 %[2]d 次嘗試，間隔 %[4]d 秒，累計 %[5]d 次）",
+  "doctor.proxy_tls.name": "代理上游 TLS 驗證",
+  "doctor.proxy_tls.detail": "proxy.insecureUpstream=true 已停用上游 TLS 憑證驗證",
+  "doctor.proxy_tls.hint": "除非正在排查受信任的本機測試端點，否則請將 proxy.insecureUpstream 設為 false。",
+  "doctor.control_bind.name": "控制面暴露風險",
+  "doctor.control_bind.detail": "control.allowExternal=true 允許非迴環控制面繫結（%s）",
+  "doctor.control_bind.hint": "請確認已設定高強度 Bearer 金鑰，並優先使用迴環位址或 SSH 通道。",
+  "doctor.proxy.stopped_passive": "已設定（%s；唯讀診斷已略過連接埠探測）",
+  "doctor.ca_expiry.name": "本機根憑證 CA 有效期限",
+  "doctor.ca_expiry.detail": "根憑證 CA 即將到期（%s）",
+  "doctor.ca_expiry.hint": "請透過 /api/v1/ca/rotate 輪換本機根憑證並重新安裝系統信任。",
+  "doctor.audit_log.name": "稽核日誌持久化",
+  "doctor.audit_log.warn": "記錄到 %d 次稽核日誌寫入失敗（最近錯誤：%s）",
+  "doctor.audit_log.warn_hint": "請檢查 Core 資料目錄的檔案權限與剩餘磁碟空間。"
 }
