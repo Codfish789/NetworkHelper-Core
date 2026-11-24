@@ -1,0 +1,502 @@
+package control
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Codfish789/NetworkHelper-Core/internal/catalog"
+	"github.com/Codfish789/NetworkHelper-Core/internal/runtime"
+	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
+)
+
+func (s *Server) registerRoutes() {
+	m := s.mux
+
+	m.HandleFunc("GET /api/v1/healthz", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+	m.HandleFunc("GET /api/v1/info", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.daemon.Info())
+	})
+	m.HandleFunc("GET /api/v1/snapshot", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.daemon.Snapshot(r.Context()))
+	})
+	m.HandleFunc("GET /api/v1/events", s.handleSSE)
+
+	// Jobs
+	m.HandleFunc("GET /api/v1/jobs", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.daemon.Jobs().List())
+	})
+	m.HandleFunc("GET /api/v1/jobs/{id}", func(w http.ResponseWriter, r *http.Request) {
+		snap, ok := s.daemon.Jobs().Get(r.PathValue("id"))
+		if !ok {
+			writeAPIError(w, v1.NewAPIError(v1.ErrCodeNotFound, "job not found", false, nil))
+			return
+		}
+		writeJSON(w, http.StatusOK, snap)
+	})
+	m.HandleFunc("POST /api/v1/jobs/probe", s.handleStartProbe)
+	m.HandleFunc("POST /api/v1/jobs/health", s.handleStartHealth)
+	m.HandleFunc("POST /api/v1/jobs/resolvers", s.handleStartResolvers)
+	m.HandleFunc("POST /api/v1/jobs/{id}/cancel", func(w http.ResponseWriter, r *http.Request) {
+		snap, err := s.daemon.Jobs().Cancel(r.PathValue("id"))
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, snap)
+	})
+
+	// Preview-then-Commit & Hosts mutations
+	m.HandleFunc("POST /api/v1/apply/previews", s.handleStartPreview)
+	m.HandleFunc("GET /api/v1/apply/previews/{planId}", func(w http.ResponseWriter, r *http.Request) {
+		pl, ok := s.daemon.Planner().Get(r.PathValue("planId"))
+		if !ok {
+			writeAPIError(w, v1.NewAPIError(v1.ErrCodeNotFound, "preview plan not found", false, nil))
+			return
+		}
+		writeJSON(w, http.StatusOK, pl)
+	})
+	m.HandleFunc("POST /api/v1/apply/previews/{planId}/commit", func(w http.ResponseWriter, r *http.Request) {
+		out, err := s.daemon.CommitPreviewPlan(r.Context(), r.PathValue("planId"))
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, out)
+	})
+	m.HandleFunc("POST /api/v1/hosts/apply", s.handleDirectApply)
+	m.HandleFunc("POST /api/v1/hosts/restore", func(w http.ResponseWriter, r *http.Request) {
+		var req v1.RestoreRequest
+		if err := decodeJSON(r, &req, 64*1024); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		out, err := s.daemon.RestoreHosts(r.Context(), req.FromBackup)
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, out)
+	})
+
+	// Rules CRUD & packs
+	m.HandleFunc("GET /api/v1/rules", func(w http.ResponseWriter, r *http.Request) {
+		rules, groups, ver := s.daemon.RuleStore().Snapshot()
+		writeJSON(w, http.StatusOK, v1.RulesResponse{Version: ver, Rules: rules, Groups: groups})
+	})
+	m.HandleFunc("POST /api/v1/rules", func(w http.ResponseWriter, r *http.Request) {
+		var rule v1.Rule
+		if err := decodeJSON(r, &rule, 512*1024); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		rules, groups, ver, err := s.daemon.RuleStore().Upsert(r.Context(), rule)
+		if err != nil {
+			writeAPIError(w, v1.NewAPIError(v1.ErrCodeValidationFailed, err.Error(), false, nil))
+			return
+		}
+		s.daemon.Planner().InvalidateAll()
+		resp := v1.RulesResponse{Version: ver, Rules: rules, Groups: groups}
+		s.daemon.Bus().Publish("rules.updated", "", resp)
+		writeJSON(w, http.StatusOK, resp)
+	})
+	m.HandleFunc("PATCH /api/v1/rules/{id}", func(w http.ResponseWriter, r *http.Request) {
+		var patch v1.RulePatch
+		if err := decodeJSON(r, &patch, 512*1024); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		rules, groups, ver, err := s.daemon.RuleStore().Patch(r.Context(), r.PathValue("id"), patch)
+		if err != nil {
+			code := v1.ErrCodeValidationFailed
+			if errors.Is(err, catalog.ErrRuleNotFound) {
+				code = v1.ErrCodeNotFound
+			}
+			writeAPIError(w, v1.NewAPIError(code, err.Error(), false, nil))
+			return
+		}
+		s.daemon.Planner().InvalidateAll()
+		resp := v1.RulesResponse{Version: ver, Rules: rules, Groups: groups}
+		s.daemon.Bus().Publish("rules.updated", "", resp)
+		writeJSON(w, http.StatusOK, resp)
+	})
+	m.HandleFunc("DELETE /api/v1/rules/{id}", func(w http.ResponseWriter, r *http.Request) {
+		rules, groups, ver, err := s.daemon.RuleStore().Delete(r.Context(), r.PathValue("id"))
+		if err != nil {
+			code := v1.ErrCodeValidationFailed
+			if errors.Is(err, catalog.ErrRuleNotFound) {
+				code = v1.ErrCodeNotFound
+			}
+			writeAPIError(w, v1.NewAPIError(code, err.Error(), false, nil))
+			return
+		}
+		s.daemon.Planner().InvalidateAll()
+		resp := v1.RulesResponse{Version: ver, Rules: rules, Groups: groups}
+		s.daemon.Bus().Publish("rules.updated", "", resp)
+		writeJSON(w, http.StatusOK, resp)
+	})
+	m.HandleFunc("POST /api/v1/rules/group-toggle", func(w http.ResponseWriter, r *http.Request) {
+		var req v1.GroupToggleRequest
+		if err := decodeJSON(r, &req, 64*1024); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		changed, total, ver, err := s.daemon.RuleStore().ToggleGroup(r.Context(), req.Group, req.Enabled)
+		if err != nil {
+			writeAPIError(w, v1.NewAPIError(v1.ErrCodeValidationFailed, err.Error(), false, nil))
+			return
+		}
+		s.daemon.Planner().InvalidateAll()
+		resp := v1.GroupToggleResponse{Version: ver, Changed: changed, Total: total}
+		s.daemon.Bus().Publish("rules.updated", "", resp)
+		writeJSON(w, http.StatusOK, resp)
+	})
+	m.HandleFunc("POST /api/v1/rules/import", func(w http.ResponseWriter, r *http.Request) {
+		var req v1.RuleImportRequest
+		if err := decodeJSON(r, &req, catalog.MaxPackBytes+16*1024); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		var parsed []v1.Rule
+		var err error
+		if strings.TrimSpace(req.URL) != "" {
+			parsed, err = catalog.FetchPackURL(r.Context(), req.URL)
+		} else {
+			parsed, err = catalog.ParsePack([]byte(req.Content))
+		}
+		if err != nil {
+			writeAPIError(w, v1.NewAPIError(v1.ErrCodeValidationFailed, err.Error(), false, nil))
+			return
+		}
+		imported, total, ver, err := s.daemon.RuleStore().ImportRules(r.Context(), parsed)
+		if err != nil {
+			writeAPIError(w, v1.NewAPIError(v1.ErrCodeValidationFailed, err.Error(), false, nil))
+			return
+		}
+		s.daemon.Planner().InvalidateAll()
+		resp := v1.RuleImportResponse{Version: ver, Imported: imported, Total: total}
+		s.daemon.Bus().Publish("rules.updated", "", resp)
+		writeJSON(w, http.StatusOK, resp)
+	})
+	m.HandleFunc("GET /api/v1/rules/export", func(w http.ResponseWriter, r *http.Request) {
+		raw, err := s.daemon.RuleStore().ExportYAML()
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/yaml; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="networkhelper-rules.yaml"`)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(raw)
+	})
+
+	// Config
+	m.HandleFunc("GET /api/v1/config", func(w http.ResponseWriter, r *http.Request) {
+		cfg, ver := s.daemon.ConfigStore().Snapshot()
+		writeJSON(w, http.StatusOK, v1.ConfigResponse{Version: ver, Config: cfg})
+	})
+	m.HandleFunc("PATCH /api/v1/config", func(w http.ResponseWriter, r *http.Request) {
+		var req v1.ConfigPatchRequest
+		if err := decodeJSON(r, &req, 1<<20); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		resp, err := s.daemon.UpdateConfig(r.Context(), req)
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+	})
+
+	// Proxy
+	m.HandleFunc("GET /api/v1/proxy/status", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.daemon.ProxyStatus())
+	})
+	m.HandleFunc("POST /api/v1/proxy/start", func(w http.ResponseWriter, r *http.Request) {
+		if err := s.daemon.StartProxy(); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, s.daemon.ProxyStatus())
+	})
+	m.HandleFunc("POST /api/v1/proxy/stop", func(w http.ResponseWriter, r *http.Request) {
+		if err := s.daemon.StopProxy(r.Context()); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, s.daemon.ProxyStatus())
+	})
+	m.HandleFunc("POST /api/v1/proxy/restart", func(w http.ResponseWriter, r *http.Request) {
+		if err := s.daemon.RestartProxy(); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, s.daemon.ProxyStatus())
+	})
+
+	// CA & Trust
+	m.HandleFunc("GET /api/v1/ca/status", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.daemon.CAStatus(r.Context()))
+	})
+	m.HandleFunc("POST /api/v1/ca/init", func(w http.ResponseWriter, r *http.Request) {
+		st, err := s.daemon.CAInit(r.Context())
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
+	})
+	m.HandleFunc("POST /api/v1/ca/install", func(w http.ResponseWriter, r *http.Request) {
+		st, err := s.daemon.CAInstall(r.Context())
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
+	})
+	m.HandleFunc("POST /api/v1/ca/remove", func(w http.ResponseWriter, r *http.Request) {
+		st, err := s.daemon.CARemove(r.Context())
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
+	})
+
+	// Redirect
+	m.HandleFunc("GET /api/v1/redirect/status", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.daemon.RedirectStatus(r.Context()))
+	})
+	m.HandleFunc("POST /api/v1/redirect/install", func(w http.ResponseWriter, r *http.Request) {
+		st, err := s.daemon.RedirectInstall(r.Context())
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
+	})
+	m.HandleFunc("POST /api/v1/redirect/remove", func(w http.ResponseWriter, r *http.Request) {
+		st, err := s.daemon.RedirectRemove(r.Context())
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
+	})
+
+	// Scheduler
+	m.HandleFunc("GET /api/v1/scheduler/status", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.daemon.Scheduler().Status())
+	})
+	m.HandleFunc("POST /api/v1/scheduler/start", func(w http.ResponseWriter, r *http.Request) {
+		var req v1.SchedulerStartRequest
+		if err := decodeJSON(r, &req, 64*1024); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		st, err := s.daemon.Scheduler().Start(req)
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
+	})
+	m.HandleFunc("POST /api/v1/scheduler/stop", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.daemon.Scheduler().Stop())
+	})
+
+	// Cloudflare
+	m.HandleFunc("GET /api/v1/cloudflare/status", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.daemon.CloudflareStatus())
+	})
+	m.HandleFunc("POST /api/v1/cloudflare/refresh", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.daemon.CloudflareRefresh(r.Context()))
+	})
+
+	// Doctor, Logs, Shutdown
+	m.HandleFunc("GET /api/v1/doctor", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.daemon.RunDoctor(r.Context()))
+	})
+	m.HandleFunc("GET /api/v1/logs", func(w http.ResponseWriter, r *http.Request) {
+		level := r.URL.Query().Get("level")
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		since, _ := strconv.ParseInt(r.URL.Query().Get("sinceSeq"), 10, 64)
+		writeJSON(w, http.StatusOK, s.daemon.Logs().Query(level, limit, since))
+	})
+	m.HandleFunc("POST /api/v1/shutdown", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusAccepted, map[string]string{"status": "shutting_down"})
+		s.daemon.TriggerShutdown()
+	})
+}
+
+func (s *Server) handleStartProbe(w http.ResponseWriter, r *http.Request) {
+	var req v1.ProbeJobRequest
+	if err := decodeJSON(r, &req, 256*1024); err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	fp := fmt.Sprintf("probe|%v|%v|%v", req.RuleIDs, req.Fresh, req.WithSpeed)
+	snap, err := s.daemon.Jobs().Start("probe", req.Source, req.RequestID, fp, func(ctx context.Context, rep runtime.JobReporter) (any, error) {
+		return s.daemon.EvaluateRules(ctx, req.RuleIDs, req.Fresh, req.WithSpeed, rep)
+	})
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, snap)
+}
+
+func (s *Server) handleStartPreview(w http.ResponseWriter, r *http.Request) {
+	var req v1.ProbeJobRequest
+	if err := decodeJSON(r, &req, 256*1024); err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	fp := fmt.Sprintf("preview|%v|%v|%v", req.RuleIDs, req.Fresh, req.WithSpeed)
+	snap, err := s.daemon.Jobs().Start("preview", req.Source, req.RequestID, fp, func(ctx context.Context, rep runtime.JobReporter) (any, error) {
+		return s.daemon.BuildApplyPreview(ctx, req, rep)
+	})
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, snap)
+}
+
+func (s *Server) handleDirectApply(w http.ResponseWriter, r *http.Request) {
+	var req v1.ProbeJobRequest
+	if err := decodeJSON(r, &req, 256*1024); err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	fp := fmt.Sprintf("apply|%v|%v|%v", req.RuleIDs, req.Fresh, req.WithSpeed)
+	snap, err := s.daemon.Jobs().Start("apply", req.Source, req.RequestID, fp, func(ctx context.Context, rep runtime.JobReporter) (any, error) {
+		return s.daemon.DirectApply(ctx, req, rep)
+	})
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, snap)
+}
+
+func (s *Server) handleStartHealth(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		RequestID string `json:"requestId"`
+		Source    string `json:"source"`
+	}
+	if err := decodeJSON(r, &req, 64*1024); err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	snap, err := s.daemon.Jobs().Start("health", req.Source, req.RequestID, "health", func(ctx context.Context, rep runtime.JobReporter) (any, error) {
+		return s.daemon.RunHealthCheck(ctx, rep)
+	})
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, snap)
+}
+
+func (s *Server) handleStartResolvers(w http.ResponseWriter, r *http.Request) {
+	var req v1.ResolverBenchRequest
+	if err := decodeJSON(r, &req, 64*1024); err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	fp := "resolvers|" + req.Domain
+	snap, err := s.daemon.Jobs().Start("resolvers", req.Source, req.RequestID, fp, func(ctx context.Context, rep runtime.JobReporter) (any, error) {
+		rep.Progress("resolvers", 0, 1, "Benchmarking upstream DNS resolvers")
+		res := s.daemon.BenchmarkResolvers(ctx, req.Domain)
+		rep.Progress("resolvers", 1, 1, "Completed")
+		return res, nil
+	})
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, snap)
+}
+
+func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeAPIError(w, v1.NewAPIError(v1.ErrCodeInternalError, "streaming unsupported", false, nil))
+		return
+	}
+
+	var afterSeq int64
+	if raw := r.URL.Query().Get("cursor"); raw != "" {
+		afterSeq, _ = strconv.ParseInt(raw, 10, 64)
+	} else if raw := r.Header.Get("Last-Event-ID"); raw != "" {
+		afterSeq, _ = strconv.ParseInt(raw, 10, 64)
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	writeEvent := func(ev v1.EventEnvelope) bool {
+		raw, err := json.Marshal(ev)
+		if err != nil {
+			return false
+		}
+		if _, err := fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", ev.Seq, ev.Type, raw); err != nil {
+			return false
+		}
+		flusher.Flush()
+		return true
+	}
+
+	backlog, gap, ch, unsub := s.daemon.Bus().Subscribe(afterSeq)
+	defer unsub()
+
+	if gap {
+		_ = writeEvent(v1.EventEnvelope{
+			InstanceID: s.daemon.Bus().InstanceID(),
+			Generation: s.daemon.Bus().Generation(),
+			Seq:        s.daemon.Bus().Cursor(),
+			Type:       "resync_required",
+			Timestamp:  time.Now().UTC(),
+		})
+	} else {
+		for _, ev := range backlog {
+			if !writeEvent(ev) {
+				return
+			}
+		}
+	}
+
+	heartbeat := time.NewTicker(20 * time.Second)
+	defer heartbeat.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-heartbeat.C:
+			if _, err := fmt.Fprint(w, ": heartbeat\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
+		case ev, open := <-ch:
+			if !open {
+				return
+			}
+			if !writeEvent(ev) {
+				return
+			}
+		}
+	}
+}

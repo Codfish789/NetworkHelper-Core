@@ -1,0 +1,103 @@
+package runtime
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"sync"
+	"time"
+
+	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
+)
+
+const DefaultPlanTTL = 5 * time.Minute
+
+// PlanRegistry stores single-use, time-bounded hosts apply previews bound to config/rules/hosts versions.
+type PlanRegistry struct {
+	mu    sync.Mutex
+	ttl   time.Duration
+	plans map[string]*v1.ApplyPlan
+}
+
+// NewPlanRegistry constructs a PlanRegistry with the given TTL (defaults to 5 minutes).
+func NewPlanRegistry(ttl time.Duration) *PlanRegistry {
+	if ttl <= 0 {
+		ttl = DefaultPlanTTL
+	}
+	return &PlanRegistry{
+		ttl:   ttl,
+		plans: make(map[string]*v1.ApplyPlan),
+	}
+}
+
+// Store saves a newly generated preview plan and assigns its ID and expiration timestamp.
+func (p *PlanRegistry) Store(plan v1.ApplyPlan) v1.ApplyPlan {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	now := time.Now().UTC()
+	plan.PlanID = "plan-" + hex.EncodeToString(b[:])
+	plan.CreatedAt = now
+	plan.ExpiresAt = now.Add(p.ttl)
+	plan.Consumed = false
+
+	p.mu.Lock()
+	p.pruneLocked(now)
+	cp := plan
+	p.plans[plan.PlanID] = &cp
+	p.mu.Unlock()
+	return plan
+}
+
+// Get returns a preview plan if it exists.
+func (p *PlanRegistry) Get(planID string) (v1.ApplyPlan, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pl, ok := p.plans[planID]
+	if !ok {
+		return v1.ApplyPlan{}, false
+	}
+	return *pl, true
+}
+
+// Consume atomically validates TTL, single-use status, and config/rules version match,
+// marking the plan consumed so concurrent duplicate commits are rejected.
+func (p *PlanRegistry) Consume(planID string, curConfigVer, curRulesVer int64) (v1.ApplyPlan, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	pl, ok := p.plans[planID]
+	if !ok {
+		return v1.ApplyPlan{}, v1.NewAPIError(v1.ErrCodeNotFound, "preview plan not found", false, nil)
+	}
+	if pl.Consumed {
+		return v1.ApplyPlan{}, v1.NewAPIError(v1.ErrCodePlanConflict, "preview plan was already committed", false, nil)
+	}
+	if time.Now().UTC().After(pl.ExpiresAt) {
+		delete(p.plans, planID)
+		return v1.ApplyPlan{}, v1.NewAPIError(v1.ErrCodePlanExpired, "preview plan has expired; generate a new preview", false, nil)
+	}
+	if pl.ConfigVersion != curConfigVer || pl.RulesVersion != curRulesVer {
+		return v1.ApplyPlan{}, v1.NewAPIError(v1.ErrCodePlanConflict, "config or rules changed since preview was generated", false, map[string]any{
+			"planConfigVersion":    pl.ConfigVersion,
+			"currentConfigVersion": curConfigVer,
+			"planRulesVersion":     pl.RulesVersion,
+			"currentRulesVersion":  curRulesVer,
+		})
+	}
+	pl.Consumed = true
+	return *pl, nil
+}
+
+// InvalidateAll clears all unconsumed plans when config, rules, or hosts change.
+func (p *PlanRegistry) InvalidateAll() {
+	p.mu.Lock()
+	clear(p.plans)
+	p.mu.Unlock()
+}
+
+func (p *PlanRegistry) pruneLocked(now time.Time) {
+	for id, pl := range p.plans {
+		if now.After(pl.ExpiresAt) {
+			delete(p.plans, id)
+		}
+	}
+}

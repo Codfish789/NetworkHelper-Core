@@ -1,0 +1,615 @@
+package runtime
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sync"
+	"time"
+
+	"github.com/Codfish789/NetworkHelper-Core/internal/buildinfo"
+	"github.com/Codfish789/NetworkHelper-Core/internal/catalog"
+	"github.com/Codfish789/NetworkHelper-Core/internal/config"
+	"github.com/Codfish789/NetworkHelper-Core/internal/dns/resolver"
+	"github.com/Codfish789/NetworkHelper-Core/internal/hosts"
+	"github.com/Codfish789/NetworkHelper-Core/internal/netprobe"
+	"github.com/Codfish789/NetworkHelper-Core/internal/proxy"
+	"github.com/Codfish789/NetworkHelper-Core/internal/redirect"
+	"github.com/Codfish789/NetworkHelper-Core/internal/storage/state"
+	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
+)
+
+// DaemonOptions configures a NetworkHelper-Core Daemon runtime.
+type DaemonOptions struct {
+	DataDir    string
+	HostsPath  string // empty = OS default
+	IPCAddress string
+	Mode       string // "user" | "service"
+	LogMirror  io.Writer
+	OnShutdown func()
+}
+
+// Daemon is the top-level runtime facade owning all Core subsystems cleanly via dependency injection.
+type Daemon struct {
+	dataDir    string
+	ipcAddr    string
+	mode       string
+	startedAt  time.Time
+	onShutdown func()
+
+	cfgStore   *config.Store
+	ruleStore  *catalog.Store
+	stateStore *state.Store
+	hostsMgr   *hosts.Manager
+	cfPool     *netprobe.CloudflarePool
+	bus        *EventBus
+	logs       *LogRing
+	jobs       *JobManager
+	planner    *PlanRegistry
+	proxySrv   *proxy.Server
+	scheduler  *Scheduler
+
+	snapMu             sync.RWMutex
+	dnsCascade         *resolver.Cascade
+	limiter            *netprobe.Limiter
+	lastResults        []v1.RuleProbeResult
+	optimizedUpstreams map[string][]string
+	lastAppliedAt      time.Time
+}
+
+// NewDaemon initializes and wires all Core subsystems for dataDir.
+func NewDaemon(opts DaemonOptions) (*Daemon, error) {
+	if opts.DataDir == "" {
+		return nil, fmt.Errorf("dataDir is required")
+	}
+	if err := os.MkdirAll(opts.DataDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create dataDir: %w", err)
+	}
+	if opts.Mode == "" {
+		opts.Mode = "user"
+	}
+
+	cfgStore, err := config.OpenStore(filepath.Join(opts.DataDir, "config.yaml"))
+	if err != nil {
+		return nil, err
+	}
+	_ = cfgStore.SaveInitial(context.Background())
+
+	ruleStore, err := catalog.OpenStore(filepath.Join(opts.DataDir, "rules.yaml"))
+	if err != nil {
+		return nil, err
+	}
+
+	stateStore := state.NewStore(filepath.Join(opts.DataDir, "state.json"))
+	stateDoc, corrupt, serr := stateStore.Load()
+
+	bus := NewEventBus()
+	logs := NewLogRing(bus, opts.LogMirror)
+	if serr != nil {
+		logs.Warn("state", fmt.Sprintf("State load warning: %v", serr), nil)
+	} else if corrupt {
+		logs.Warn("state", "Corrupt state.json detected; starting with empty cached results", nil)
+	}
+
+	d := &Daemon{
+		dataDir:            opts.DataDir,
+		ipcAddr:            opts.IPCAddress,
+		mode:               opts.Mode,
+		startedAt:          time.Now().UTC(),
+		onShutdown:         opts.OnShutdown,
+		cfgStore:           cfgStore,
+		ruleStore:          ruleStore,
+		stateStore:         stateStore,
+		hostsMgr:           hosts.NewManager(opts.HostsPath, opts.DataDir),
+		cfPool:             netprobe.NewCloudflarePool(filepath.Join(opts.DataDir, "cloudflare-ip.txt")),
+		bus:                bus,
+		logs:               logs,
+		jobs:               NewJobManager(bus),
+		planner:            NewPlanRegistry(DefaultPlanTTL),
+		lastResults:        stateDoc.LastResults,
+		optimizedUpstreams: cloneUpstreamsMap(stateDoc.OptimizedUpstreams),
+		lastAppliedAt:      stateDoc.LastAppliedAt,
+	}
+
+	d.proxySrv = proxy.NewServer(proxy.ServerOptions{UpstreamResolver: d})
+	d.scheduler = NewScheduler(d)
+	d.rebuildRuntimeSnapshot()
+
+	cfg, _ := cfgStore.Snapshot()
+	if cfg.Proxy.Enabled {
+		if perr := d.StartProxy(); perr != nil {
+			logs.Warn("proxy", fmt.Sprintf("Auto-start local proxy failed: %v", perr), nil)
+		}
+	}
+	if cfg.Scheduler.AutoStart {
+		if _, scErr := d.scheduler.Start(v1.SchedulerStartRequest{}); scErr != nil {
+			logs.Warn("scheduler", fmt.Sprintf("Auto-start scheduler failed: %v", scErr), nil)
+		}
+	}
+
+	logs.Info("daemon", fmt.Sprintf("NetworkHelper-Core %s initialized (instance=%s, dataDir=%s)", buildinfo.Version, bus.InstanceID(), opts.DataDir), nil)
+	return d, nil
+}
+
+// Close gracefully shuts down scheduler, drains jobs, stops proxy (restoring loopback hosts if active).
+func (d *Daemon) Close(ctx context.Context) error {
+	d.logs.Info("daemon", "Shutting down NetworkHelper-Core", nil)
+	d.scheduler.Stop()
+	d.jobs.WaitAll(5 * time.Second)
+	if d.proxySrv.Status().Running {
+		cfg, _ := d.cfgStore.Snapshot()
+		_ = d.proxySrv.Stop()
+		if cfg.Hosts.Mode == "loopback" {
+			// Prevent stranding hosts at 127.0.0.1 when proxy exits.
+			_, _ = d.RestoreHosts(ctx, false)
+		}
+	}
+	return nil
+}
+
+// TriggerShutdown invokes the daemon's shutdown callback (used by POST /api/v1/shutdown).
+func (d *Daemon) TriggerShutdown() {
+	if d.onShutdown != nil {
+		go d.onShutdown()
+	}
+}
+
+// CandidatesForDomain implements proxy.UpstreamResolver.
+//   - Combined mode (HostsOptimize + SNIGuard): prioritizes probed fastest IPs first, then static/DNS fallback.
+//   - SNI Guard only (!HostsOptimize): skips optimization overrides and uses standard DNS/static IPs only.
+func (d *Daemon) CandidatesForDomain(ctx context.Context, domain string) ([]string, error) {
+	cfg, _ := d.cfgStore.Snapshot()
+	seen := map[string]bool{}
+	var ips []string
+	add := func(ip string) {
+		if ip != "" && !seen[ip] {
+			seen[ip] = true
+			ips = append(ips, ip)
+		}
+	}
+
+	if cfg.Modes.HostsOptimize && cfg.Modes.SNIGuard {
+		d.snapMu.RLock()
+		optIPs := append([]string(nil), d.optimizedUpstreams[domain]...)
+		d.snapMu.RUnlock()
+		for _, ip := range optIPs {
+			add(ip)
+		}
+	}
+
+	rules, _, _ := d.ruleStore.Snapshot()
+	for _, r := range rules {
+		for _, dom := range r.Domains {
+			if dom == domain {
+				for _, sip := range r.StaticIPs {
+					add(sip)
+				}
+			}
+		}
+	}
+
+	if res, err := d.currentResolver().Resolve(ctx, domain); err == nil {
+		for _, ip := range res.IPs {
+			add(ip)
+		}
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("no upstream IPs available for %s", domain)
+	}
+	return ips, nil
+}
+
+func (d *Daemon) setOptimizedUpstreams(m map[string][]string) {
+	d.snapMu.Lock()
+	d.optimizedUpstreams = cloneUpstreamsMap(m)
+	d.snapMu.Unlock()
+}
+
+func cloneUpstreamsMap(in map[string][]string) map[string][]string {
+	if len(in) == 0 {
+		return make(map[string][]string)
+	}
+	out := make(map[string][]string, len(in))
+	for k, v := range in {
+		out[k] = append([]string(nil), v...)
+	}
+	return out
+}
+
+func (d *Daemon) rebuildRuntimeSnapshot() {
+	cfg, _ := d.cfgStore.Snapshot()
+	cas := resolver.NewCascade(resolver.Options{
+		Resolvers:        cfg.Resolvers,
+		FallbackToSystem: cfg.FallbackToSystem,
+		Concurrency:      cfg.Probe.ResolveConcurrency,
+		NodeTimeout:      time.Duration(cfg.Probe.ResolveTimeoutMs) * time.Millisecond,
+		EarlyExit:        time.Duration(cfg.Probe.ResolveEarlyExitMs) * time.Millisecond,
+	})
+	lim := netprobe.NewLimiter(cfg.Probe.Concurrency)
+
+	d.snapMu.Lock()
+	d.dnsCascade = cas
+	d.limiter = lim
+	d.snapMu.Unlock()
+}
+
+func (d *Daemon) currentResolver() *resolver.Cascade {
+	d.snapMu.RLock()
+	defer d.snapMu.RUnlock()
+	return d.dnsCascade
+}
+
+func (d *Daemon) currentLimiter() *netprobe.Limiter {
+	d.snapMu.RLock()
+	defer d.snapMu.RUnlock()
+	return d.limiter
+}
+
+// Accessors for Control Plane handlers
+func (d *Daemon) Bus() *EventBus             { return d.bus }
+func (d *Daemon) Logs() *LogRing             { return d.logs }
+func (d *Daemon) Jobs() *JobManager          { return d.jobs }
+func (d *Daemon) Planner() *PlanRegistry     { return d.planner }
+func (d *Daemon) Scheduler() *Scheduler      { return d.scheduler }
+func (d *Daemon) ConfigStore() *config.Store { return d.cfgStore }
+func (d *Daemon) RuleStore() *catalog.Store  { return d.ruleStore }
+
+// Info returns Core metadata and host capabilities.
+func (d *Daemon) Info() v1.CoreInfo {
+	cfg, _ := d.cfgStore.Snapshot()
+	return v1.CoreInfo{
+		Version:            buildinfo.Version,
+		Commit:             buildinfo.Commit,
+		BuildDate:          buildinfo.BuildDate,
+		ProtocolVersion:    buildinfo.ProtocolVersion,
+		MinProtocolVersion: buildinfo.MinCompatibleClientVersion,
+		InstanceID:         d.bus.InstanceID(),
+		Generation:         d.bus.Generation(),
+		OS:                 runtime.GOOS,
+		Arch:               runtime.GOARCH,
+		PID:                os.Getpid(),
+		StartedAt:          d.startedAt,
+		Mode:               d.mode,
+		Capabilities: v1.Capabilities{
+			HostsWritable:   d.hostsMgr.CanWrite() == nil,
+			ProxySupported:  true,
+			CATrustManage:   runtime.GOOS == "windows" || runtime.GOOS == "linux" || runtime.GOOS == "darwin",
+			RedirectSupport: runtime.GOOS == "linux",
+			ICMPSupport:     true,
+		},
+		Paths: v1.RuntimePaths{
+			DataDir:    d.dataDir,
+			ConfigFile: d.cfgStore.Path(),
+			RulesFile:  d.ruleStore.Path(),
+			StateFile:  d.stateStore.Path(),
+			CADir:      config.ResolveCADir(d.dataDir, cfg),
+			HostsFile:  d.hostsMgr.Path(),
+			IPCAddress: d.ipcAddr,
+		},
+	}
+}
+
+// Snapshot builds the complete atomic operational projection.
+func (d *Daemon) Snapshot(ctx context.Context) v1.Snapshot {
+	cfg, cfgVer := d.cfgStore.Snapshot()
+	rules, groups, rulesVer := d.ruleStore.Snapshot()
+	activeJob, lastJob := d.jobs.CurrentState()
+
+	d.snapMu.RLock()
+	lastRes := append([]v1.RuleProbeResult(nil), d.lastResults...)
+	lastApplied := d.lastAppliedAt
+	d.snapMu.RUnlock()
+
+	caDir := config.ResolveCADir(d.dataDir, cfg)
+	return v1.Snapshot{
+		Info:          d.Info(),
+		Modes:         config.ModeStatus(cfg.Modes),
+		ConfigVersion: cfgVer,
+		RulesVersion:  rulesVer,
+		EventCursor:   d.bus.Cursor(),
+		Config:        cfg,
+		Rules:         rules,
+		Groups:        groups,
+		Hosts:         d.hostsMgr.Inspect(cfg.Hosts),
+		Proxy:         d.proxySrv.Status(),
+		CA:            proxy.InspectCA(ctx, caDir, cfg.Proxy),
+		Redirect:      redirect.Status(ctx, cfg),
+		Scheduler:     d.scheduler.Status(),
+		Cloudflare:    d.cfPool.Status(cfg.Probe),
+		ActiveJob:     activeJob,
+		LastJob:       lastJob,
+		LastResults:   lastRes,
+		LastAppliedAt: lastApplied,
+	}
+}
+
+// UpdateConfig transactionally updates config.yaml, refreshes runtime snapshots,
+// invalidates preview plans, and marks proxy restartRequired when proxy listeners/CA/SNI/allowlist changed.
+func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v1.ConfigResponse, error) {
+	before, _ := d.cfgStore.Snapshot()
+	updated, ver, err := d.cfgStore.Update(ctx, req.ExpectedVersion, func(c *v1.Config) error {
+		if req.Config != nil {
+			*c = config.Clone(*req.Config)
+		}
+		if req.Language != nil {
+			c.Language = *req.Language
+		}
+		if req.HostsMode != nil {
+			c.Hosts.Mode = *req.HostsMode
+			c.Modes.SNIGuard = (*req.HostsMode == "loopback")
+		}
+		if req.HostsOptimize != nil {
+			c.Modes.HostsOptimize = *req.HostsOptimize
+		}
+		if req.SNIGuard != nil {
+			c.Modes.SNIGuard = *req.SNIGuard
+		}
+		if req.LoopbackIP != nil {
+			c.Hosts.LoopbackIP = *req.LoopbackIP
+		}
+		if req.RefreshSec != nil {
+			c.Scheduler.RefreshIntervalSec = *req.RefreshSec
+		}
+		if req.HealthSec != nil {
+			c.Scheduler.HealthCheckSec = *req.HealthSec
+		}
+		if req.RefreshStartup != nil {
+			c.Scheduler.RefreshOnStartup = *req.RefreshStartup
+		}
+		if req.AutoStart != nil {
+			c.Scheduler.AutoStart = *req.AutoStart
+		}
+		if req.ProxyEnabled != nil {
+			c.Proxy.Enabled = *req.ProxyEnabled
+		}
+		if req.ProxyListen != nil {
+			c.Proxy.Listen = *req.ProxyListen
+		}
+		if req.ProxyHTTPListen != nil {
+			c.Proxy.HTTPListen = *req.ProxyHTTPListen
+		}
+		if req.ProxySNIMode != nil {
+			c.Proxy.SNIMode = *req.ProxySNIMode
+		}
+		if req.ProxyAllowAll != nil {
+			c.Proxy.AllowAll = *req.ProxyAllowAll
+		}
+		if req.ProxyAllowed != nil {
+			c.Proxy.AllowedDomains = append([]string(nil), (*req.ProxyAllowed)...)
+		}
+		if req.CFOptimize != nil {
+			c.Probe.CloudflareOptimize = *req.CFOptimize
+		}
+		if req.CFCustomIPs != nil {
+			c.Probe.CloudflareCustomIPs = append([]string(nil), (*req.CFCustomIPs)...)
+		}
+		if req.SpeedEnabled != nil {
+			c.Speed.Enabled = *req.SpeedEnabled
+		}
+		if req.PreferFamily != nil {
+			c.Probe.PreferFamily = *req.PreferFamily
+		}
+		return nil
+	})
+	if err != nil {
+		if err.Error() != "" && isVersionConflict(err) {
+			return v1.ConfigResponse{}, v1.NewAPIError(v1.ErrCodeVersionConflict, err.Error(), true, nil)
+		}
+		return v1.ConfigResponse{}, v1.NewAPIError(v1.ErrCodeValidationFailed, err.Error(), false, nil)
+	}
+
+	d.rebuildRuntimeSnapshot()
+	d.planner.InvalidateAll()
+	if proxyConfigChanged(before.Proxy, updated.Proxy) {
+		d.proxySrv.MarkRestartRequired()
+	}
+	resp := v1.ConfigResponse{Version: ver, Config: updated}
+	d.bus.Publish("config.updated", "", resp)
+	return resp, nil
+}
+
+// StartProxy launches the local reverse proxy with the effective domain allowlist.
+func (d *Daemon) StartProxy() error {
+	cfg, _ := d.cfgStore.Snapshot()
+	if d.proxySrv.Status().Running {
+		if d.proxySrv.Status().RestartRequired {
+			return v1.NewAPIError(v1.ErrCodeProxyRestartRequired, "proxy is running with stale config; call restart", false, nil)
+		}
+		return nil
+	}
+	allowed := d.effectiveProxyAllowlist(cfg)
+	caDir := config.ResolveCADir(d.dataDir, cfg)
+	proxyCfg := cfg.Proxy
+	// When SNI Guard is enabled, never allow plain "real" SNI; default to active anti-SNI evasion.
+	if cfg.Modes.SNIGuard && proxyCfg.SNIMode == "real" {
+		proxyCfg.SNIMode = "auto"
+	}
+	if err := d.proxySrv.Start(proxyCfg, caDir, allowed); err != nil {
+		return v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), false, nil)
+	}
+	st := d.proxySrv.Status()
+	d.logs.Info("proxy", fmt.Sprintf("Local proxy started on %s (SNI=%s, allowlist=%d)", st.Listen, st.SNIMode, st.AllowedCount), nil)
+	d.bus.Publish("proxy.started", "", st)
+	return nil
+}
+
+// StopProxy halts the local reverse proxy and safely restores loopback hosts if active.
+func (d *Daemon) StopProxy(ctx context.Context) error {
+	cfg, _ := d.cfgStore.Snapshot()
+	if err := d.proxySrv.Stop(); err != nil {
+		return err
+	}
+	if cfg.Hosts.Mode == "loopback" {
+		_, _ = d.RestoreHosts(ctx, false)
+	}
+	st := d.proxySrv.Status()
+	d.logs.Info("proxy", "Local proxy stopped", nil)
+	d.bus.Publish("proxy.stopped", "", st)
+	return nil
+}
+
+// RestartProxy stops and immediately starts the local reverse proxy with current config.
+func (d *Daemon) RestartProxy() error {
+	_ = d.proxySrv.Stop()
+	return d.StartProxy()
+}
+
+func (d *Daemon) ProxyStatus() v1.ProxyStatus { return d.proxySrv.Status() }
+
+func (d *Daemon) CAStatus(ctx context.Context) v1.CAStatus {
+	cfg, _ := d.cfgStore.Snapshot()
+	return proxy.InspectCA(ctx, config.ResolveCADir(d.dataDir, cfg), cfg.Proxy)
+}
+
+func (d *Daemon) CAInit(ctx context.Context) (v1.CAStatus, error) {
+	cfg, _ := d.cfgStore.Snapshot()
+	caDir := config.ResolveCADir(d.dataDir, cfg)
+	if _, err := proxy.InitCA(caDir); err != nil {
+		return d.CAStatus(ctx), v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), false, nil)
+	}
+	st := d.CAStatus(ctx)
+	d.bus.Publish("ca.updated", "", st)
+	return st, nil
+}
+
+func (d *Daemon) CAInstall(ctx context.Context) (v1.CAStatus, error) {
+	cfg, _ := d.cfgStore.Snapshot()
+	st, err := proxy.InstallCATrust(ctx, config.ResolveCADir(d.dataDir, cfg), cfg.Proxy)
+	if err != nil {
+		return st, v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), false, nil)
+	}
+	d.bus.Publish("ca.updated", "", st)
+	return st, nil
+}
+
+func (d *Daemon) CARemove(ctx context.Context) (v1.CAStatus, error) {
+	cfg, _ := d.cfgStore.Snapshot()
+	st, err := proxy.RemoveCATrust(ctx, config.ResolveCADir(d.dataDir, cfg), cfg.Proxy)
+	if err != nil {
+		return st, v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), false, nil)
+	}
+	d.bus.Publish("ca.updated", "", st)
+	return st, nil
+}
+
+func (d *Daemon) RedirectStatus(ctx context.Context) v1.RedirectStatus {
+	cfg, _ := d.cfgStore.Snapshot()
+	return redirect.Status(ctx, cfg)
+}
+
+func (d *Daemon) RedirectInstall(ctx context.Context) (v1.RedirectStatus, error) {
+	cfg, _ := d.cfgStore.Snapshot()
+	st, err := redirect.Install(ctx, cfg)
+	if err != nil {
+		return st, v1.NewAPIError(v1.ErrCodeUnsupportedPlatform, err.Error(), false, nil)
+	}
+	return st, nil
+}
+
+func (d *Daemon) RedirectRemove(ctx context.Context) (v1.RedirectStatus, error) {
+	cfg, _ := d.cfgStore.Snapshot()
+	st, err := redirect.Remove(ctx, cfg)
+	if err != nil {
+		return st, v1.NewAPIError(v1.ErrCodeUnsupportedPlatform, err.Error(), false, nil)
+	}
+	return st, nil
+}
+
+func (d *Daemon) CloudflareStatus() v1.CloudflarePoolStatus {
+	cfg, _ := d.cfgStore.Snapshot()
+	return d.cfPool.Status(cfg.Probe)
+}
+
+func (d *Daemon) CloudflareRefresh(ctx context.Context) v1.CloudflarePoolStatus {
+	cfg, _ := d.cfgStore.Snapshot()
+	_ = d.cfPool.Candidates(ctx, cfg.Probe, true)
+	return d.cfPool.Status(cfg.Probe)
+}
+
+func (d *Daemon) BenchmarkResolvers(ctx context.Context, domain string) []v1.ResolverNodeResult {
+	return d.currentResolver().Benchmark(ctx, domain)
+}
+
+func (d *Daemon) effectiveProxyAllowlist(cfg v1.Config) []string {
+	if len(cfg.Proxy.AllowedDomains) > 0 {
+		return cfg.Proxy.AllowedDomains
+	}
+	rules, _, _ := d.ruleStore.Snapshot()
+	var out []string
+	for _, r := range rules {
+		if r.Enabled {
+			out = append(out, r.Domains...)
+		}
+	}
+	return out
+}
+
+func (d *Daemon) cachedResultsByRuleID() map[string]v1.RuleProbeResult {
+	d.snapMu.RLock()
+	defer d.snapMu.RUnlock()
+	m := make(map[string]v1.RuleProbeResult, len(d.lastResults))
+	for _, r := range d.lastResults {
+		m[r.RuleID] = r
+	}
+	return m
+}
+
+func (d *Daemon) mergeLastResults(fresh []v1.RuleProbeResult) {
+	d.snapMu.Lock()
+	defer d.snapMu.Unlock()
+	byID := make(map[string]v1.RuleProbeResult, len(d.lastResults)+len(fresh))
+	order := make([]string, 0, len(d.lastResults)+len(fresh))
+	for _, r := range d.lastResults {
+		byID[r.RuleID] = r
+		order = append(order, r.RuleID)
+	}
+	for _, r := range fresh {
+		if _, exists := byID[r.RuleID]; !exists {
+			order = append(order, r.RuleID)
+		}
+		byID[r.RuleID] = r
+	}
+	merged := make([]v1.RuleProbeResult, 0, len(order))
+	for _, id := range order {
+		merged = append(merged, byID[id])
+	}
+	d.lastResults = merged
+}
+
+func (d *Daemon) persistState(ctx context.Context, updateApplied bool, activeEntries []v1.HostsEntry) error {
+	d.snapMu.Lock()
+	if updateApplied {
+		d.lastAppliedAt = time.Now().UTC()
+	}
+	doc := state.Document{
+		LastAppliedAt:      d.lastAppliedAt,
+		ActiveEntries:      activeEntries,
+		OptimizedUpstreams: cloneUpstreamsMap(d.optimizedUpstreams),
+		LastResults:        append([]v1.RuleProbeResult(nil), d.lastResults...),
+	}
+	d.snapMu.Unlock()
+	return d.stateStore.Save(ctx, doc)
+}
+
+func isVersionConflict(err error) bool {
+	return errors.Is(err, config.ErrVersionConflict)
+}
+
+func proxyConfigChanged(a, b v1.ProxyConfig) bool {
+	if a.Listen != b.Listen || a.HTTPListen != b.HTTPListen || a.CADir != b.CADir ||
+		a.SNIMode != b.SNIMode || a.AllowAll != b.AllowAll || a.InsecureUpstream != b.InsecureUpstream ||
+		a.IdleTimeoutSec != b.IdleTimeoutSec || a.MaxConnections != b.MaxConnections ||
+		len(a.AllowedDomains) != len(b.AllowedDomains) {
+		return true
+	}
+	for i := range a.AllowedDomains {
+		if a.AllowedDomains[i] != b.AllowedDomains[i] {
+			return true
+		}
+	}
+	return false
+}

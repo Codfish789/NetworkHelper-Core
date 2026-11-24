@@ -1,0 +1,265 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"net"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/Codfish789/NetworkHelper-Core/internal/buildinfo"
+	"github.com/Codfish789/NetworkHelper-Core/internal/config"
+	"github.com/Codfish789/NetworkHelper-Core/internal/control"
+	"github.com/Codfish789/NetworkHelper-Core/internal/platform"
+	coreruntime "github.com/Codfish789/NetworkHelper-Core/internal/runtime"
+	"github.com/Codfish789/NetworkHelper-Core/internal/storage/atomic"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		os.Exit(runServe(nil))
+	}
+	cmd := strings.ToLower(strings.TrimSpace(os.Args[1]))
+	switch cmd {
+	case "serve", "run", "daemon":
+		os.Exit(runServe(os.Args[2:]))
+	case "doctor":
+		os.Exit(runDoctor(os.Args[2:]))
+	case "config-check", "check":
+		os.Exit(runConfigCheck(os.Args[2:]))
+	case "version", "-v", "--version":
+		fmt.Printf("networkhelper-core %s (protocol v%s, commit %s, built %s, %s/%s)\n",
+			buildinfo.Version, buildinfo.ProtocolVersion, buildinfo.Commit, buildinfo.BuildDate, runtime.GOOS, runtime.GOARCH)
+		os.Exit(0)
+	case "help", "-h", "--help":
+		printUsage()
+		os.Exit(0)
+	default:
+		if strings.HasPrefix(cmd, "-") {
+			os.Exit(runServe(os.Args[1:]))
+		}
+		fmt.Fprintf(os.Stderr, "unknown command: %s\n", cmd)
+		printUsage()
+		os.Exit(2)
+	}
+}
+
+func printUsage() {
+	fmt.Println(`NetworkHelper-Core — Cross-platform headless network acceleration core daemon
+
+Usage:
+  networkhelper-core serve [flags]         Start headless daemon & Control API v1 (default)
+  networkhelper-core doctor [flags]        Run read-only host/network diagnostics
+  networkhelper-core config-check [flags]  Validate config.yaml and exit
+  networkhelper-core version               Print version and protocol metadata
+
+Serve Flags:
+  --data-dir PATH          Directory for config.yaml, rules.yaml, state.json, ca/
+  --control-listen ADDR    Loopback HTTP Control API address (e.g. 127.0.0.1:35566, or "off")
+  --control-ipc PATH       Local IPC socket/pipe (Unix socket or \\.\pipe\...)
+  --secret TOKEN           Bearer auth secret (auto-generated into control.secret if omitted)
+  --hosts-file PATH        Override system hosts path (testing/isolation)
+  --mode user|service      Runtime ownership mode label (default "user")`)
+}
+
+func defaultDataDir() string {
+	if env := strings.TrimSpace(os.Getenv("NETWORKHELPER_DATA_DIR")); env != "" {
+		return env
+	}
+	if base, err := os.UserConfigDir(); err == nil {
+		return filepath.Join(base, "networkhelper-core")
+	}
+	return filepath.Join(".", "data")
+}
+
+func runServe(args []string) int {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	dataDir := fs.String("data-dir", defaultDataDir(), "runtime data directory")
+	ctrlListen := fs.String("control-listen", "", "control HTTP listen address")
+	ctrlIPC := fs.String("control-ipc", "", "control IPC socket or named pipe path")
+	secretFlag := fs.String("secret", "", "control bearer auth secret")
+	hostsPath := fs.String("hosts-file", "", "override system hosts file path")
+	mode := fs.String("mode", "user", "runtime mode: user or service")
+	noSecret := fs.Bool("no-secret", false, "disable bearer token requirement on loopback/IPC")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	absDir, err := filepath.Abs(*dataDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "resolve data-dir: %v\n", err)
+		return 1
+	}
+
+	guard, err := platform.AcquireInstanceLock(absDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "instance lock error: %v\n", err)
+		return 1
+	}
+	defer guard.Release()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	ipcAddr := strings.TrimSpace(*ctrlIPC)
+	d, err := coreruntime.NewDaemon(coreruntime.DaemonOptions{
+		DataDir:    absDir,
+		HostsPath:  *hostsPath,
+		IPCAddress: ipcAddr,
+		Mode:       *mode,
+		LogMirror:  os.Stderr,
+		OnShutdown: stop,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "initialize core daemon: %v\n", err)
+		return 1
+	}
+
+	cfg, _ := d.ConfigStore().Snapshot()
+	listenAddr := strings.TrimSpace(*ctrlListen)
+	if listenAddr == "" {
+		listenAddr = cfg.Control.Listen
+	}
+	if ipcAddr == "" {
+		ipcAddr = strings.TrimSpace(cfg.Control.IPCPath)
+	}
+
+	secret := strings.TrimSpace(*secretFlag)
+	if secret == "" {
+		secret = strings.TrimSpace(os.Getenv("NETWORKHELPER_SECRET"))
+	}
+	if secret == "" {
+		secret = strings.TrimSpace(cfg.Control.Secret)
+	}
+	if secret == "" && !*noSecret {
+		secret = config.GenerateSecret()
+		_ = atomic.WritePrivateFile(filepath.Join(absDir, "control.secret"), []byte(secret+"\n"))
+	}
+
+	var tcpLn net.Listener
+	if listenAddr != "" && listenAddr != "off" {
+		tcpLn, err = net.Listen("tcp", listenAddr)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "listen control HTTP %s: %v\n", listenAddr, err)
+			_ = d.Close(context.Background())
+			return 1
+		}
+		defer tcpLn.Close()
+	}
+
+	var ipcLn net.Listener
+	if ipcAddr != "" {
+		ipcLn, err = platform.ListenIPC(ipcAddr)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "listen control IPC %s: %v\n", ipcAddr, err)
+			_ = d.Close(context.Background())
+			return 1
+		}
+		defer ipcLn.Close()
+	}
+
+	if tcpLn == nil && ipcLn == nil {
+		fmt.Fprintln(os.Stderr, "at least one control listener (--control-listen or --control-ipc) must be enabled")
+		_ = d.Close(context.Background())
+		return 2
+	}
+
+	// Write runtime connection discovery descriptor (0600 / protected ACL) for Desktop & TUI clients.
+	endpointInfo := map[string]any{
+		"instanceId":      d.Bus().InstanceID(),
+		"protocolVersion": buildinfo.ProtocolVersion,
+		"pid":             os.Getpid(),
+		"mode":            *mode,
+		"startedAt":       time.Now().UTC(),
+	}
+	if tcpLn != nil {
+		endpointInfo["httpUrl"] = "http://" + tcpLn.Addr().String()
+	}
+	if ipcLn != nil {
+		endpointInfo["ipcPath"] = ipcAddr
+	}
+	if secret != "" {
+		endpointInfo["secret"] = secret
+	}
+	if rawEP, merr := json.MarshalIndent(endpointInfo, "", "  "); merr == nil {
+		_ = atomic.WritePrivateFile(filepath.Join(absDir, "core-endpoint.json"), rawEP)
+	}
+	defer os.Remove(filepath.Join(absDir, "core-endpoint.json"))
+
+	if tcpLn != nil {
+		fmt.Fprintf(os.Stderr, "NetworkHelper-Core listening on http://%s (protocol v%s)\n", tcpLn.Addr().String(), buildinfo.ProtocolVersion)
+	}
+	if ipcLn != nil {
+		fmt.Fprintf(os.Stderr, "NetworkHelper-Core IPC listening on %s\n", ipcAddr)
+	}
+
+	ctrlSrv := control.NewServer(control.Options{
+		Daemon:        d,
+		Secret:        secret,
+		AllowExternal: cfg.Control.AllowExternal,
+	})
+
+	serveErr := control.ServeListeners(ctx, tcpLn, ipcLn, ctrlSrv)
+	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = d.Close(shutCtx)
+
+	if serveErr != nil {
+		fmt.Fprintf(os.Stderr, "control server error: %v\n", serveErr)
+		return 1
+	}
+	return 0
+}
+
+func runDoctor(args []string) int {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	dataDir := fs.String("data-dir", defaultDataDir(), "runtime data directory")
+	asJSON := fs.Bool("json", false, "output JSON report")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	d, err := coreruntime.NewDaemon(coreruntime.DaemonOptions{DataDir: *dataDir, Mode: "doctor"})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "init doctor: %v\n", err)
+		return 1
+	}
+	rep := d.RunDoctor(context.Background())
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(rep)
+	} else {
+		for _, item := range rep.Items {
+			fmt.Printf("[%s] %-22s %s\n", strings.ToUpper(item.Status), item.Name, item.Detail)
+			if item.Hint != "" {
+				fmt.Printf("       -> %s\n", item.Hint)
+			}
+		}
+	}
+	if rep.Problems > 0 {
+		return 1
+	}
+	return 0
+}
+
+func runConfigCheck(args []string) int {
+	fs := flag.NewFlagSet("config-check", flag.ContinueOnError)
+	dataDir := fs.String("data-dir", defaultDataDir(), "runtime data directory")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	cfgPath := filepath.Join(*dataDir, "config.yaml")
+	if _, err := config.LoadFile(cfgPath); err != nil {
+		fmt.Fprintf(os.Stderr, "config invalid (%s): %v\n", cfgPath, err)
+		return 1
+	}
+	fmt.Printf("config OK (%s)\n", cfgPath)
+	return 0
+}
