@@ -55,7 +55,7 @@ All `4xx` / `5xx` responses return:
 |---|---|---|
 | `GET` | `/api/v1/healthz` | Minimal liveness check (`{"status":"ok"}`) |
 | `GET` | `/api/v1/info` | Core version, build metadata, protocol version, instance ID, capabilities, resolved paths |
-| `GET` | `/api/v1/snapshot` | Full atomic operational snapshot (active operating modes `hostsOptimize`/`sniGuard`/`effectiveMode`, versions, config, rules, groups, hosts, proxy, CA, redirect, scheduler, cloudflare, active job, last results, event cursor) |
+| `GET` | `/api/v1/snapshot` | Full atomic operational snapshot (active operating modes `hostsOptimize`/`sniGuard`/`effectiveMode`, versions, config, rules, groups, subscriptions, hosts, proxy, CA, redirect, scheduler, ipAutoUpdate, cloudflare, active job, last results, event cursor) |
 | `GET` | `/api/v1/events` | SSE event stream (`?cursor=N` or `Last-Event-ID`). Emits `resync_required` if cursor fell behind ring buffer |
 | `GET` | `/api/v1/jobs` | List recent async jobs |
 | `GET` | `/api/v1/jobs/{id}` | Get specific job snapshot and terminal report |
@@ -93,6 +93,16 @@ All `4xx` / `5xx` responses return:
 | `POST` | `/api/v1/scheduler/stop` | Stop scheduler |
 | `GET` | `/api/v1/cloudflare/status` | Inspect Cloudflare anycast pool metadata & sample IPs |
 | `POST` | `/api/v1/cloudflare/refresh` | Force-refresh Cloudflare edge CIDR pool |
+| `GET` | `/api/v1/subscriptions` | List configured remote cloud subscription sources |
+| `POST` | `/api/v1/subscriptions` | Create or update a cloud subscription acceleration source |
+| `PATCH` | `/api/v1/subscriptions/{id}` | Partially update a subscription (URL, interval, autoApply, groupPrefix, enabled) |
+| `DELETE` | `/api/v1/subscriptions/{id}` | Delete a subscription (`?removeRules=false` to keep its imported rules) |
+| `POST` | `/api/v1/subscriptions/{id}/sync` | Pull cloud configuration from a subscription URL (ETag + SHA-256) and optionally apply locally |
+| `POST` | `/api/v1/subscriptions/sync-all` | Pull all enabled subscriptions |
+| `GET` | `/api/v1/ip-update/status` | Inspect scheduled IP-list auto-update status, interval, attempts per interval, spacing, and recent events |
+| `POST` | `/api/v1/ip-update/start` | Start scheduled IP-list auto-update background loop |
+| `POST` | `/api/v1/ip-update/stop` | Stop scheduled IP-list auto-update background loop |
+| `POST` | `/api/v1/ip-update/run` | Execute an immediate IP-list refresh and configured probe/apply attempt |
 | `GET` | `/api/v1/doctor` | Execute read-only system diagnostics |
 | `GET` | `/api/v1/logs` | Query structured log ring buffer (`?level=&limit=&sinceSeq=`) |
 | `POST` | `/api/v1/shutdown` | Initiate graceful daemon shutdown |

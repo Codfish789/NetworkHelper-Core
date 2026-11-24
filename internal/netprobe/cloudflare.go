@@ -85,15 +85,18 @@ func IsCloudflareIP(ip string) bool {
 	return false
 }
 
-// CloudflarePool manages remote fetch, disk caching, built-in fallback, and custom IP merging.
+// CloudflarePool manages remote fetch, disk caching, built-in fallback, extra feed URLs,
+// cloud subscription IPs, and custom IP merging.
 type CloudflarePool struct {
-	mu         sync.Mutex
-	cachePath  string
-	baseIPs    []string
-	origin     string
-	updatedAt  time.Time
-	memExpires time.Time
-	lastError  string
+	mu           sync.Mutex
+	cachePath    string
+	baseIPs      []string
+	extraFeedIPs []string
+	subIPs       map[string][]string
+	origin       string
+	updatedAt    time.Time
+	memExpires   time.Time
+	lastError    string
 }
 
 // NewCloudflarePool constructs a Cloudflare edge optimizer pool backed by cachePath.
@@ -102,7 +105,86 @@ func NewCloudflarePool(cachePath string) *CloudflarePool {
 		cachePath: cachePath,
 		origin:    "builtin",
 		baseIPs:   append([]string(nil), builtinCloudflarePool...),
+		subIPs:    make(map[string][]string),
 	}
+}
+
+// SetSubscriptionIPs registers or clears custom acceleration edge IPs owned by a cloud subscription.
+func (p *CloudflarePool) SetSubscriptionIPs(subID string, raw []string) {
+	subID = strings.TrimSpace(subID)
+	if subID == "" {
+		return
+	}
+	cleaned := SanitizeCustomIPs(raw)
+	p.mu.Lock()
+	if p.subIPs == nil {
+		p.subIPs = make(map[string][]string)
+	}
+	if len(cleaned) == 0 {
+		delete(p.subIPs, subID)
+	} else {
+		p.subIPs[subID] = cleaned
+	}
+	p.mu.Unlock()
+}
+
+// RefreshWithFeeds updates the primary Cloudflare pool (when refreshMain=true) and pulls any
+// configured extra IP/CIDR feed URLs, merging them into the active acceleration pool.
+func (p *CloudflarePool) RefreshWithFeeds(ctx context.Context, cfg v1.ProbeConfig, extraFeedURLs []string, refreshMain bool) (poolSize int, warnings []string, err error) {
+	var mainErr error
+	if refreshMain {
+		_ = p.resolveBasePool(ctx, cfg, true)
+		p.mu.Lock()
+		if p.lastError != "" {
+			mainErr = fmt.Errorf("primary pool refresh: %s", p.lastError)
+		}
+		p.mu.Unlock()
+	}
+
+	var fetchedExtra []string
+	var feedErrors []string
+	feedOK := 0
+	for _, rawURL := range extraFeedURLs {
+		u := strings.TrimSpace(rawURL)
+		if u == "" {
+			continue
+		}
+		body, ferr := fetchBoundedText(ctx, u, maxCloudflareListBytes)
+		if ferr != nil {
+			feedErrors = append(feedErrors, fmt.Sprintf("%s: %v", u, ferr))
+			continue
+		}
+		parsed := sampleCIDRList(body, 64)
+		if len(parsed) == 0 {
+			feedErrors = append(feedErrors, fmt.Sprintf("%s: no valid IPs or CIDRs", u))
+			continue
+		}
+		feedOK++
+		fetchedExtra = append(fetchedExtra, parsed...)
+	}
+
+	p.mu.Lock()
+	if len(extraFeedURLs) == 0 {
+		p.extraFeedIPs = nil
+	} else if len(fetchedExtra) > 0 {
+		p.extraFeedIPs = SanitizeCustomIPs(fetchedExtra)
+		p.updatedAt = time.Now().UTC()
+	}
+	p.mu.Unlock()
+
+	st := p.Status(cfg)
+	warnings = append(warnings, feedErrors...)
+	if mainErr != nil {
+		warnings = append([]string{mainErr.Error()}, warnings...)
+	}
+	// Report a hard error only when every requested remote source failed.
+	if (refreshMain && mainErr != nil) && (len(extraFeedURLs) == 0 || feedOK == 0) {
+		return st.PoolSize, warnings, mainErr
+	}
+	if !refreshMain && len(extraFeedURLs) > 0 && feedOK == 0 && len(feedErrors) > 0 {
+		return st.PoolSize, warnings, fmt.Errorf("all %d custom IP feeds failed: %s", len(extraFeedURLs), strings.Join(feedErrors, "; "))
+	}
+	return st.PoolSize, warnings, nil
 }
 
 // SanitizeCustomIPs normalizes user-supplied IP / ip:port strings (IPv4 & IPv6) and deduplicates them.
@@ -131,44 +213,62 @@ func SanitizeCustomIPs(raw []string) []string {
 	return out
 }
 
-// Candidates returns merged Cloudflare edge candidates: custom IPs first, then sampled base pool.
+// Candidates returns merged edge candidates: custom IPs, cloud subscription IPs, custom feed IPs, then sampled base pool.
 func (p *CloudflarePool) Candidates(ctx context.Context, cfg v1.ProbeConfig, forceRefresh bool) []string {
 	custom := SanitizeCustomIPs(cfg.CloudflareCustomIPs)
 	base := p.resolveBasePool(ctx, cfg, forceRefresh)
+	extra, sub := p.snapshotDynamicIPs()
 
-	seen := make(map[string]bool, len(custom)+len(base))
-	out := make([]string, 0, len(custom)+len(base))
-	for _, ip := range custom {
-		if !seen[ip] {
-			seen[ip] = true
-			out = append(out, ip)
+	seen := make(map[string]bool, len(custom)+len(sub)+len(extra)+len(base))
+	out := make([]string, 0, len(custom)+len(sub)+len(extra)+len(base))
+	addAll := func(list []string) {
+		for _, ip := range list {
+			if !seen[ip] {
+				seen[ip] = true
+				out = append(out, ip)
+			}
 		}
 	}
-	for _, ip := range base {
-		if !seen[ip] {
-			seen[ip] = true
-			out = append(out, ip)
-		}
-	}
+	addAll(custom)
+	addAll(sub)
+	addAll(extra)
+	addAll(base)
 	return out
+}
+
+func (p *CloudflarePool) snapshotDynamicIPs() (extra []string, sub []string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	extra = append([]string(nil), p.extraFeedIPs...)
+	for _, list := range p.subIPs {
+		sub = append(sub, list...)
+	}
+	return extra, sub
 }
 
 // Status returns an observability snapshot of the Cloudflare pool.
 func (p *CloudflarePool) Status(cfg v1.ProbeConfig) v1.CloudflarePoolStatus {
 	p.mu.Lock()
 	base := append([]string(nil), p.baseIPs...)
+	extra := append([]string(nil), p.extraFeedIPs...)
+	var sub []string
+	for _, list := range p.subIPs {
+		sub = append(sub, list...)
+	}
 	origin := p.origin
 	updated := p.updatedAt
 	lastErr := p.lastError
 	p.mu.Unlock()
 
 	custom := SanitizeCustomIPs(cfg.CloudflareCustomIPs)
-	merged := make([]string, 0, len(custom)+len(base))
+	merged := make([]string, 0, len(custom)+len(sub)+len(extra)+len(base))
 	seen := map[string]bool{}
-	for _, ip := range append(custom, base...) {
-		if !seen[ip] {
-			seen[ip] = true
-			merged = append(merged, ip)
+	for _, list := range [][]string{custom, sub, extra, base} {
+		for _, ip := range list {
+			if !seen[ip] {
+				seen[ip] = true
+				merged = append(merged, ip)
+			}
 		}
 	}
 	sample := merged
@@ -304,6 +404,9 @@ func sampleCIDRList(text string, maxCount int) []string {
 		}
 		if idx := strings.IndexByte(line, '#'); idx >= 0 {
 			line = strings.TrimSpace(line[:idx])
+		}
+		if host, _, err := net.SplitHostPort(line); err == nil {
+			line = strings.Trim(host, "[]")
 		}
 		if addr, err := netip.ParseAddr(line); err == nil {
 			buckets = append(buckets, []string{addr.Unmap().String()})

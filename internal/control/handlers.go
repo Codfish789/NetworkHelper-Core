@@ -321,6 +321,86 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, http.StatusOK, s.daemon.CloudflareRefresh(r.Context()))
 	})
 
+	// Cloud Subscriptions
+	m.HandleFunc("GET /api/v1/subscriptions", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.daemon.Subscriptions().List())
+	})
+	m.HandleFunc("POST /api/v1/subscriptions", func(w http.ResponseWriter, r *http.Request) {
+		var sub v1.Subscription
+		if err := decodeJSON(r, &sub, 256*1024); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		resp, err := s.daemon.Subscriptions().Upsert(r.Context(), sub)
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+	})
+	m.HandleFunc("PATCH /api/v1/subscriptions/{id}", func(w http.ResponseWriter, r *http.Request) {
+		var patch v1.SubscriptionPatch
+		if err := decodeJSON(r, &patch, 256*1024); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		resp, err := s.daemon.Subscriptions().Patch(r.Context(), r.PathValue("id"), patch)
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+	})
+	m.HandleFunc("DELETE /api/v1/subscriptions/{id}", func(w http.ResponseWriter, r *http.Request) {
+		removeRules := !strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("removeRules")), "false")
+		resp, err := s.daemon.Subscriptions().Delete(r.Context(), r.PathValue("id"), removeRules)
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+	})
+	m.HandleFunc("POST /api/v1/subscriptions/{id}/sync", func(w http.ResponseWriter, r *http.Request) {
+		var req v1.SubscriptionSyncRequest
+		if err := decodeJSON(r, &req, 64*1024); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		res, err := s.daemon.Subscriptions().SyncOne(r.Context(), r.PathValue("id"), req)
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+	m.HandleFunc("POST /api/v1/subscriptions/sync-all", func(w http.ResponseWriter, r *http.Request) {
+		var req v1.SubscriptionSyncRequest
+		if err := decodeJSON(r, &req, 64*1024); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		results, err := s.daemon.Subscriptions().SyncAll(r.Context(), req)
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, results)
+	})
+
+	// Scheduled IP-List Auto-Update
+	m.HandleFunc("GET /api/v1/ip-update/status", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.daemon.IPUpdater().Status())
+	})
+	m.HandleFunc("POST /api/v1/ip-update/start", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.daemon.IPUpdater().Start())
+	})
+	m.HandleFunc("POST /api/v1/ip-update/stop", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.daemon.IPUpdater().Stop())
+	})
+	m.HandleFunc("POST /api/v1/ip-update/run", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.daemon.IPUpdater().RunNow(r.Context()))
+	})
+
 	// Doctor, Logs, Shutdown
 	m.HandleFunc("GET /api/v1/doctor", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, s.daemon.RunDoctor(r.Context()))

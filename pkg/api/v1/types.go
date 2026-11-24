@@ -130,6 +130,103 @@ type SchedulerConfig struct {
 	AutoStart          bool `yaml:"autoStart" json:"autoStart"`
 }
 
+// IPAutoUpdateConfig configures scheduled updates and test attempts for the acceleration IP list
+// distributed within a configurable time interval.
+type IPAutoUpdateConfig struct {
+	Enabled               bool     `yaml:"enabled" json:"enabled"`
+	IntervalSec           int      `yaml:"intervalSec" json:"intervalSec"`                     // Time window in seconds (e.g. 3600 = 1h)
+	AttemptsPerInterval   int      `yaml:"attemptsPerInterval" json:"attemptsPerInterval"`     // Number of scheduled fetch/probe attempts within each interval
+	RetryBackoffSec       int      `yaml:"retryBackoffSec" json:"retryBackoffSec"`             // Retry delay when an attempt encounters transient failure
+	RefreshCloudflarePool bool     `yaml:"refreshCloudflarePool" json:"refreshCloudflarePool"` // Refresh remote Cloudflare CIDR/IP list
+	ProbeOnUpdate         bool     `yaml:"probeOnUpdate" json:"probeOnUpdate"`                 // Run fresh latency/TLS probe on each scheduled attempt
+	ApplyOnUpdate         bool     `yaml:"applyOnUpdate" json:"applyOnUpdate"`                 // Automatically apply optimal IPs to local hosts/upstream table
+	CustomFeedURLs        []string `yaml:"customFeedUrls,omitempty" json:"customFeedUrls,omitempty"`
+}
+
+// Subscription defines a remote cloud acceleration source pulled periodically via HTTP(S).
+type Subscription struct {
+	ID                string    `yaml:"id" json:"id"`
+	Name              string    `yaml:"name" json:"name"`
+	URL               string    `yaml:"url" json:"url"`
+	Enabled           bool      `yaml:"enabled" json:"enabled"`
+	UpdateIntervalSec int       `yaml:"updateIntervalSec" json:"updateIntervalSec"` // 0 = manual only
+	AutoApply         bool      `yaml:"autoApply" json:"autoApply"`                 // automatically apply local hosts/upstream changes after pull
+	GroupPrefix       string    `yaml:"groupPrefix,omitempty" json:"groupPrefix,omitempty"`
+	LastSyncAt        time.Time `yaml:"lastSyncAt,omitempty" json:"lastSyncAt,omitempty"`
+	LastSuccessAt     time.Time `yaml:"lastSuccessAt,omitempty" json:"lastSuccessAt,omitempty"`
+	NextSyncAt        time.Time `yaml:"nextSyncAt,omitempty" json:"nextSyncAt,omitempty"`
+	LastAppliedAt     time.Time `yaml:"lastAppliedAt,omitempty" json:"lastAppliedAt,omitempty"`
+	LastETag          string    `yaml:"lastEtag,omitempty" json:"lastEtag,omitempty"`
+	LastHash          string    `yaml:"lastHash,omitempty" json:"lastHash,omitempty"`
+	RuleCount         int       `yaml:"ruleCount,omitempty" json:"ruleCount,omitempty"`
+	LastError         string    `yaml:"lastError,omitempty" json:"lastError,omitempty"`
+}
+
+// SubscriptionPatch updates selected fields of an existing subscription.
+type SubscriptionPatch struct {
+	Name              *string `json:"name,omitempty"`
+	URL               *string `json:"url,omitempty"`
+	Enabled           *bool   `json:"enabled,omitempty"`
+	UpdateIntervalSec *int    `json:"updateIntervalSec,omitempty"`
+	AutoApply         *bool   `json:"autoApply,omitempty"`
+	GroupPrefix       *string `json:"groupPrefix,omitempty"`
+}
+
+// SubscriptionsResponse lists configured subscriptions and current store version.
+type SubscriptionsResponse struct {
+	Version       int64          `json:"version"`
+	Subscriptions []Subscription `json:"subscriptions"`
+}
+
+// SubscriptionSyncRequest triggers an immediate cloud pull for a subscription.
+type SubscriptionSyncRequest struct {
+	Force bool `json:"force,omitempty"`
+	Apply bool `json:"apply,omitempty"`
+}
+
+// SubscriptionSyncResult summarizes the outcome of pulling a cloud subscription.
+type SubscriptionSyncResult struct {
+	SubscriptionID string        `json:"subscriptionId"`
+	Changed        bool          `json:"changed"`
+	NotModified    bool          `json:"notModified,omitempty"`
+	RuleCount      int           `json:"ruleCount"`
+	Applied        bool          `json:"applied"`
+	ApplyOutcome   *ApplyOutcome `json:"applyOutcome,omitempty"`
+	SyncedAt       time.Time     `json:"syncedAt"`
+	Error          string        `json:"error,omitempty"`
+}
+
+// IPAutoUpdateEvent records one scheduled IP-list update/probe attempt.
+type IPAutoUpdateEvent struct {
+	Timestamp  time.Time `json:"timestamp"`
+	Kind       string    `json:"kind"` // started | stopped | attempt | updated | error
+	AttemptNum int       `json:"attemptNum,omitempty"`
+	PoolSize   int       `json:"poolSize,omitempty"`
+	Message    string    `json:"message"`
+}
+
+// IPAutoUpdateStatus reports live scheduling & telemetry for automatic IP-list updates.
+type IPAutoUpdateStatus struct {
+	Running               bool                `json:"running"`
+	Enabled               bool                `json:"enabled"`
+	IntervalSec           int                 `json:"intervalSec"`
+	AttemptsPerInterval   int                 `json:"attemptsPerInterval"`
+	AttemptSpacingSec     int                 `json:"attemptSpacingSec"`
+	RetryBackoffSec       int                 `json:"retryBackoffSec"`
+	RefreshCloudflarePool bool                `json:"refreshCloudflarePool"`
+	ProbeOnUpdate         bool                `json:"probeOnUpdate"`
+	ApplyOnUpdate         bool                `json:"applyOnUpdate"`
+	CustomFeedURLs        []string            `json:"customFeedUrls,omitempty"`
+	AttemptsInWindow      int                 `json:"attemptsInWindow"`
+	TotalAttempts         int64               `json:"totalAttempts"`
+	LastAttemptAt         time.Time           `json:"lastAttemptAt,omitempty"`
+	NextAttemptAt         time.Time           `json:"nextAttemptAt,omitempty"`
+	LastSuccessAt         time.Time           `json:"lastSuccessAt,omitempty"`
+	LastPoolSize          int                 `json:"lastPoolSize,omitempty"`
+	LastError             string              `json:"lastError,omitempty"`
+	RecentEvents          []IPAutoUpdateEvent `json:"recentEvents,omitempty"`
+}
+
 // ModeConfig selects which NetworkHelper capabilities are active.
 //   - HostsOptimize only: writes fastest verified IPs directly to hosts (acceleration only).
 //   - SNIGuard only: routes enabled domains via local anti-SNI proxy without latency optimization.
@@ -148,17 +245,18 @@ type ModeStatus struct {
 
 // Config is the complete top-level NetworkHelper-Core configuration.
 type Config struct {
-	Language         string           `yaml:"language" json:"language"`
-	Modes            ModeConfig       `yaml:"modes" json:"modes"`
-	Control          ControlConfig    `yaml:"control" json:"control"`
-	Probe            ProbeConfig      `yaml:"probe" json:"probe"`
-	Speed            SpeedConfig      `yaml:"speed" json:"speed"`
-	Score            ScoreConfig      `yaml:"score" json:"score"`
-	Hosts            HostsConfig      `yaml:"hosts" json:"hosts"`
-	Proxy            ProxyConfig      `yaml:"proxy" json:"proxy"`
-	Scheduler        SchedulerConfig  `yaml:"scheduler" json:"scheduler"`
-	Resolvers        []ResolverConfig `yaml:"resolvers" json:"resolvers"`
-	FallbackToSystem bool             `yaml:"fallbackToSystem" json:"fallbackToSystem"`
+	Language         string             `yaml:"language" json:"language"`
+	Modes            ModeConfig         `yaml:"modes" json:"modes"`
+	Control          ControlConfig      `yaml:"control" json:"control"`
+	Probe            ProbeConfig        `yaml:"probe" json:"probe"`
+	Speed            SpeedConfig        `yaml:"speed" json:"speed"`
+	Score            ScoreConfig        `yaml:"score" json:"score"`
+	Hosts            HostsConfig        `yaml:"hosts" json:"hosts"`
+	Proxy            ProxyConfig        `yaml:"proxy" json:"proxy"`
+	Scheduler        SchedulerConfig    `yaml:"scheduler" json:"scheduler"`
+	IPAutoUpdate     IPAutoUpdateConfig `yaml:"ipAutoUpdate" json:"ipAutoUpdate"`
+	Resolvers        []ResolverConfig   `yaml:"resolvers" json:"resolvers"`
+	FallbackToSystem bool               `yaml:"fallbackToSystem" json:"fallbackToSystem"`
 }
 
 // ConfigResponse wraps Config with its optimistic concurrency version.
@@ -169,27 +267,28 @@ type ConfigResponse struct {
 
 // ConfigPatchRequest applies partial or full updates to Core's configuration.
 type ConfigPatchRequest struct {
-	ExpectedVersion *int64    `json:"expectedVersion,omitempty"`
-	Config          *Config   `json:"config,omitempty"`
-	Language        *string   `json:"language,omitempty"`
-	HostsOptimize   *bool     `json:"hostsOptimize,omitempty"`
-	SNIGuard        *bool     `json:"sniGuard,omitempty"`
-	HostsMode       *string   `json:"hostsMode,omitempty"`
-	LoopbackIP      *string   `json:"loopbackIP,omitempty"`
-	RefreshSec      *int      `json:"refreshIntervalSec,omitempty"`
-	HealthSec       *int      `json:"healthCheckSec,omitempty"`
-	RefreshStartup  *bool     `json:"refreshOnStartup,omitempty"`
-	AutoStart       *bool     `json:"autoStart,omitempty"`
-	ProxyEnabled    *bool     `json:"proxyEnabled,omitempty"`
-	ProxyListen     *string   `json:"proxyListen,omitempty"`
-	ProxyHTTPListen *string   `json:"proxyHttpListen,omitempty"`
-	ProxySNIMode    *string   `json:"proxySniMode,omitempty"`
-	ProxyAllowAll   *bool     `json:"proxyAllowAll,omitempty"`
-	ProxyAllowed    *[]string `json:"proxyAllowedDomains,omitempty"`
-	CFOptimize      *bool     `json:"cloudflareOptimize,omitempty"`
-	CFCustomIPs     *[]string `json:"cloudflareCustomIPs,omitempty"`
-	SpeedEnabled    *bool     `json:"speedEnabled,omitempty"`
-	PreferFamily    *string   `json:"preferFamily,omitempty"`
+	ExpectedVersion *int64              `json:"expectedVersion,omitempty"`
+	Config          *Config             `json:"config,omitempty"`
+	Language        *string             `json:"language,omitempty"`
+	HostsOptimize   *bool               `json:"hostsOptimize,omitempty"`
+	SNIGuard        *bool               `json:"sniGuard,omitempty"`
+	HostsMode       *string             `json:"hostsMode,omitempty"`
+	LoopbackIP      *string             `json:"loopbackIP,omitempty"`
+	RefreshSec      *int                `json:"refreshIntervalSec,omitempty"`
+	HealthSec       *int                `json:"healthCheckSec,omitempty"`
+	RefreshStartup  *bool               `json:"refreshOnStartup,omitempty"`
+	AutoStart       *bool               `json:"autoStart,omitempty"`
+	ProxyEnabled    *bool               `json:"proxyEnabled,omitempty"`
+	ProxyListen     *string             `json:"proxyListen,omitempty"`
+	ProxyHTTPListen *string             `json:"proxyHttpListen,omitempty"`
+	ProxySNIMode    *string             `json:"proxySniMode,omitempty"`
+	ProxyAllowAll   *bool               `json:"proxyAllowAll,omitempty"`
+	ProxyAllowed    *[]string           `json:"proxyAllowedDomains,omitempty"`
+	CFOptimize      *bool               `json:"cloudflareOptimize,omitempty"`
+	CFCustomIPs     *[]string           `json:"cloudflareCustomIPs,omitempty"`
+	SpeedEnabled    *bool               `json:"speedEnabled,omitempty"`
+	PreferFamily    *string             `json:"preferFamily,omitempty"`
+	IPAutoUpdate    *IPAutoUpdateConfig `json:"ipAutoUpdate,omitempty"`
 }
 
 // Rule defines an acceleration rule targeting one or more exact domains.
@@ -205,6 +304,7 @@ type Rule struct {
 	ProbeURL        string   `yaml:"probeUrl,omitempty" json:"probeUrl,omitempty"`
 	ForceCloudflare bool     `yaml:"forceCloudflare,omitempty" json:"forceCloudflare,omitempty"`
 	Note            string   `yaml:"note,omitempty" json:"note,omitempty"`
+	SubscriptionID  string   `yaml:"subscriptionId,omitempty" json:"subscriptionId,omitempty"`
 	Builtin         bool     `yaml:"-" json:"builtin,omitempty"`
 }
 
@@ -627,6 +727,8 @@ type Snapshot struct {
 	CA            CAStatus             `json:"ca"`
 	Redirect      RedirectStatus       `json:"redirect"`
 	Scheduler     SchedulerStatus      `json:"scheduler"`
+	IPAutoUpdate  IPAutoUpdateStatus   `json:"ipAutoUpdate"`
+	Subscriptions []Subscription       `json:"subscriptions,omitempty"`
 	Cloudflare    CloudflarePoolStatus `json:"cloudflare"`
 	ActiveJob     *JobSnapshot         `json:"activeJob,omitempty"`
 	LastJob       *JobSnapshot         `json:"lastJob,omitempty"`

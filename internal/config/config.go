@@ -134,6 +134,15 @@ func Default() v1.Config {
 			RefreshOnStartup:   false,
 			AutoStart:          false,
 		},
+		IPAutoUpdate: v1.IPAutoUpdateConfig{
+			Enabled:               true,
+			IntervalSec:           3600,
+			AttemptsPerInterval:   3,
+			RetryBackoffSec:       30,
+			RefreshCloudflarePool: true,
+			ProbeOnUpdate:         true,
+			ApplyOnUpdate:         false,
+		},
 		Resolvers:        DefaultResolvers(),
 		FallbackToSystem: true,
 	}
@@ -143,6 +152,7 @@ func Default() v1.Config {
 func Clone(c v1.Config) v1.Config {
 	c.Probe.CloudflareCustomIPs = append([]string(nil), c.Probe.CloudflareCustomIPs...)
 	c.Proxy.AllowedDomains = append([]string(nil), c.Proxy.AllowedDomains...)
+	c.IPAutoUpdate.CustomFeedURLs = append([]string(nil), c.IPAutoUpdate.CustomFeedURLs...)
 	c.Resolvers = append([]v1.ResolverConfig(nil), c.Resolvers...)
 	for i := range c.Resolvers {
 		if c.Resolvers[i].Enabled != nil {
@@ -201,6 +211,21 @@ func validateRaw(c v1.Config) error {
 	}
 	if c.Scheduler.RefreshIntervalSec < 0 || c.Scheduler.HealthCheckSec < 0 {
 		return fmt.Errorf("scheduler intervals must not be negative")
+	}
+	if c.IPAutoUpdate.IntervalSec < 0 || c.IPAutoUpdate.AttemptsPerInterval < 0 || c.IPAutoUpdate.RetryBackoffSec < 0 {
+		return fmt.Errorf("ipAutoUpdate intervals and attempt counts must not be negative")
+	}
+	if c.IPAutoUpdate.AttemptsPerInterval > 120 {
+		return fmt.Errorf("ipAutoUpdate.attemptsPerInterval %d exceeds maximum of 120", c.IPAutoUpdate.AttemptsPerInterval)
+	}
+	for _, rawURL := range c.IPAutoUpdate.CustomFeedURLs {
+		u := strings.TrimSpace(rawURL)
+		if u == "" {
+			continue
+		}
+		if !strings.HasPrefix(u, "https://") && !strings.HasPrefix(u, "http://") {
+			return fmt.Errorf("invalid ipAutoUpdate.customFeedUrls entry %q: must use http:// or https://", rawURL)
+		}
 	}
 	return nil
 }
@@ -335,6 +360,29 @@ func normalize(c *v1.Config) {
 	}
 	if c.Score.LatencyWeight == 0 && c.Score.SpeedWeight == 0 {
 		c.Score = d.Score
+	}
+
+	if c.IPAutoUpdate.IntervalSec <= 0 {
+		c.IPAutoUpdate.IntervalSec = d.IPAutoUpdate.IntervalSec
+	}
+	if c.IPAutoUpdate.AttemptsPerInterval <= 0 {
+		c.IPAutoUpdate.AttemptsPerInterval = d.IPAutoUpdate.AttemptsPerInterval
+	}
+	if c.IPAutoUpdate.RetryBackoffSec <= 0 {
+		c.IPAutoUpdate.RetryBackoffSec = d.IPAutoUpdate.RetryBackoffSec
+	}
+	if len(c.IPAutoUpdate.CustomFeedURLs) > 0 {
+		seenFeed := map[string]bool{}
+		var cleanFeeds []string
+		for _, u := range c.IPAutoUpdate.CustomFeedURLs {
+			u = strings.TrimSpace(u)
+			if u == "" || seenFeed[u] {
+				continue
+			}
+			seenFeed[u] = true
+			cleanFeeds = append(cleanFeeds, u)
+		}
+		c.IPAutoUpdate.CustomFeedURLs = cleanFeeds
 	}
 
 	if len(c.Resolvers) == 0 {

@@ -43,6 +43,7 @@ type Daemon struct {
 
 	cfgStore   *config.Store
 	ruleStore  *catalog.Store
+	subStore   *catalog.SubscriptionStore
 	stateStore *state.Store
 	hostsMgr   *hosts.Manager
 	cfPool     *netprobe.CloudflarePool
@@ -52,6 +53,8 @@ type Daemon struct {
 	planner    *PlanRegistry
 	proxySrv   *proxy.Server
 	scheduler  *Scheduler
+	subMgr     *SubscriptionManager
+	ipUpdater  *IPUpdater
 
 	snapMu             sync.RWMutex
 	dnsCascade         *resolver.Cascade
@@ -84,6 +87,11 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 		return nil, err
 	}
 
+	subStore, err := catalog.OpenSubscriptionStore(filepath.Join(opts.DataDir, "subscriptions.yaml"))
+	if err != nil {
+		return nil, err
+	}
+
 	stateStore := state.NewStore(filepath.Join(opts.DataDir, "state.json"))
 	stateDoc, corrupt, serr := stateStore.Load()
 
@@ -103,6 +111,7 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 		onShutdown:         opts.OnShutdown,
 		cfgStore:           cfgStore,
 		ruleStore:          ruleStore,
+		subStore:           subStore,
 		stateStore:         stateStore,
 		hostsMgr:           hosts.NewManager(opts.HostsPath, opts.DataDir),
 		cfPool:             netprobe.NewCloudflarePool(filepath.Join(opts.DataDir, "cloudflare-ip.txt")),
@@ -117,6 +126,8 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 
 	d.proxySrv = proxy.NewServer(proxy.ServerOptions{UpstreamResolver: d})
 	d.scheduler = NewScheduler(d)
+	d.subMgr = NewSubscriptionManager(d)
+	d.ipUpdater = NewIPUpdater(d)
 	d.rebuildRuntimeSnapshot()
 
 	cfg, _ := cfgStore.Snapshot()
@@ -130,14 +141,20 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 			logs.Warn("scheduler", fmt.Sprintf("Auto-start scheduler failed: %v", scErr), nil)
 		}
 	}
+	d.subMgr.Start()
+	if cfg.IPAutoUpdate.Enabled {
+		d.ipUpdater.Start()
+	}
 
 	logs.Info("daemon", fmt.Sprintf("NetworkHelper-Core %s initialized (instance=%s, dataDir=%s)", buildinfo.Version, bus.InstanceID(), opts.DataDir), nil)
 	return d, nil
 }
 
-// Close gracefully shuts down scheduler, drains jobs, stops proxy (restoring loopback hosts if active).
+// Close gracefully shuts down schedulers, drains jobs, stops proxy (restoring loopback hosts if active).
 func (d *Daemon) Close(ctx context.Context) error {
 	d.logs.Info("daemon", "Shutting down NetworkHelper-Core", nil)
+	d.ipUpdater.Stop()
+	d.subMgr.Stop()
 	d.scheduler.Stop()
 	d.jobs.WaitAll(5 * time.Second)
 	if d.proxySrv.Status().Running {
@@ -250,13 +267,15 @@ func (d *Daemon) currentLimiter() *netprobe.Limiter {
 }
 
 // Accessors for Control Plane handlers
-func (d *Daemon) Bus() *EventBus             { return d.bus }
-func (d *Daemon) Logs() *LogRing             { return d.logs }
-func (d *Daemon) Jobs() *JobManager          { return d.jobs }
-func (d *Daemon) Planner() *PlanRegistry     { return d.planner }
-func (d *Daemon) Scheduler() *Scheduler      { return d.scheduler }
-func (d *Daemon) ConfigStore() *config.Store { return d.cfgStore }
-func (d *Daemon) RuleStore() *catalog.Store  { return d.ruleStore }
+func (d *Daemon) Bus() *EventBus                      { return d.bus }
+func (d *Daemon) Logs() *LogRing                      { return d.logs }
+func (d *Daemon) Jobs() *JobManager                   { return d.jobs }
+func (d *Daemon) Planner() *PlanRegistry              { return d.planner }
+func (d *Daemon) Scheduler() *Scheduler               { return d.scheduler }
+func (d *Daemon) Subscriptions() *SubscriptionManager { return d.subMgr }
+func (d *Daemon) IPUpdater() *IPUpdater               { return d.ipUpdater }
+func (d *Daemon) ConfigStore() *config.Store          { return d.cfgStore }
+func (d *Daemon) RuleStore() *catalog.Store           { return d.ruleStore }
 
 // Info returns Core metadata and host capabilities.
 func (d *Daemon) Info() v1.CoreInfo {
@@ -297,6 +316,7 @@ func (d *Daemon) Info() v1.CoreInfo {
 func (d *Daemon) Snapshot(ctx context.Context) v1.Snapshot {
 	cfg, cfgVer := d.cfgStore.Snapshot()
 	rules, groups, rulesVer := d.ruleStore.Snapshot()
+	subs, _ := d.subStore.Snapshot()
 	activeJob, lastJob := d.jobs.CurrentState()
 
 	d.snapMu.RLock()
@@ -319,6 +339,8 @@ func (d *Daemon) Snapshot(ctx context.Context) v1.Snapshot {
 		CA:            proxy.InspectCA(ctx, caDir, cfg.Proxy),
 		Redirect:      redirect.Status(ctx, cfg),
 		Scheduler:     d.scheduler.Status(),
+		IPAutoUpdate:  d.ipUpdater.Status(),
+		Subscriptions: subs,
 		Cloudflare:    d.cfPool.Status(cfg.Probe),
 		ActiveJob:     activeJob,
 		LastJob:       lastJob,
@@ -393,6 +415,11 @@ func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v
 		if req.PreferFamily != nil {
 			c.Probe.PreferFamily = *req.PreferFamily
 		}
+		if req.IPAutoUpdate != nil {
+			cp := *req.IPAutoUpdate
+			cp.CustomFeedURLs = append([]string(nil), req.IPAutoUpdate.CustomFeedURLs...)
+			c.IPAutoUpdate = cp
+		}
 		return nil
 	})
 	if err != nil {
@@ -406,6 +433,9 @@ func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v
 	d.planner.InvalidateAll()
 	if proxyConfigChanged(before.Proxy, updated.Proxy) {
 		d.proxySrv.MarkRestartRequired()
+	}
+	if ipAutoUpdateConfigChanged(before.IPAutoUpdate, updated.IPAutoUpdate) {
+		d.ipUpdater.Reconfigure(updated.IPAutoUpdate)
 	}
 	resp := v1.ConfigResponse{Version: ver, Config: updated}
 	d.bus.Publish("config.updated", "", resp)
@@ -608,6 +638,21 @@ func proxyConfigChanged(a, b v1.ProxyConfig) bool {
 	}
 	for i := range a.AllowedDomains {
 		if a.AllowedDomains[i] != b.AllowedDomains[i] {
+			return true
+		}
+	}
+	return false
+}
+
+func ipAutoUpdateConfigChanged(a, b v1.IPAutoUpdateConfig) bool {
+	if a.Enabled != b.Enabled || a.IntervalSec != b.IntervalSec ||
+		a.AttemptsPerInterval != b.AttemptsPerInterval || a.RetryBackoffSec != b.RetryBackoffSec ||
+		a.RefreshCloudflarePool != b.RefreshCloudflarePool || a.ProbeOnUpdate != b.ProbeOnUpdate ||
+		a.ApplyOnUpdate != b.ApplyOnUpdate || len(a.CustomFeedURLs) != len(b.CustomFeedURLs) {
+		return true
+	}
+	for i := range a.CustomFeedURLs {
+		if a.CustomFeedURLs[i] != b.CustomFeedURLs[i] {
 			return true
 		}
 	}

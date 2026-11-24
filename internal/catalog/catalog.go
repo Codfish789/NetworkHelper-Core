@@ -43,6 +43,7 @@ type OverlayRecord struct {
 	ProbeURL        *string   `yaml:"probeUrl,omitempty" json:"probeUrl,omitempty"`
 	ForceCloudflare *bool     `yaml:"forceCloudflare,omitempty" json:"forceCloudflare,omitempty"`
 	Note            *string   `yaml:"note,omitempty" json:"note,omitempty"`
+	SubscriptionID  *string   `yaml:"subscriptionId,omitempty" json:"subscriptionId,omitempty"`
 }
 
 // Builtins parses and returns a fresh copy of the embedded declarative built-in rules.
@@ -183,6 +184,7 @@ func normalizeRule(r *v1.Rule) {
 	r.StaticIPs = dedupeTrim(r.StaticIPs)
 	r.ProbeURL = strings.TrimSpace(r.ProbeURL)
 	r.Note = strings.TrimSpace(r.Note)
+	r.SubscriptionID = strings.TrimSpace(r.SubscriptionID)
 }
 
 func dedupeLower(in []string) []string {
@@ -437,6 +439,64 @@ func (s *Store) ImportRules(ctx context.Context, imported []v1.Rule) (int, int, 
 	return len(imported), len(merged), ver, err
 }
 
+// ReplaceSubscriptionRules atomically replaces all overlay rules previously owned by subID
+// with the new validated rule set tagged with subID, leaving user custom rules and built-ins intact.
+func (s *Store) ReplaceSubscriptionRules(ctx context.Context, subID string, incoming []v1.Rule) ([]v1.Rule, []v1.RuleGroup, int64, error) {
+	subID = strings.TrimSpace(subID)
+	if subID == "" {
+		return nil, nil, 0, fmt.Errorf("subscription id is required")
+	}
+	prepared := make([]v1.Rule, len(incoming))
+	for i := range incoming {
+		r := incoming[i]
+		r.SubscriptionID = subID
+		normalizeRule(&r)
+		if err := ValidateRule(r); err != nil {
+			return nil, nil, 0, fmt.Errorf("rule[%d]: %w", i, err)
+		}
+		prepared[i] = r
+	}
+	return s.transact(ctx, func(ov []OverlayRecord) ([]OverlayRecord, error) {
+		kept := make([]OverlayRecord, 0, len(ov)+len(prepared))
+		idx := make(map[string]int, len(ov)+len(prepared))
+		for _, rec := range ov {
+			if rec.SubscriptionID != nil && strings.TrimSpace(*rec.SubscriptionID) == subID {
+				continue
+			}
+			idx[rec.ID] = len(kept)
+			kept = append(kept, rec)
+		}
+		for _, r := range prepared {
+			rec := fullOverlayFromRule(r)
+			if pos, ok := idx[r.ID]; ok {
+				kept[pos] = rec
+			} else {
+				idx[r.ID] = len(kept)
+				kept = append(kept, rec)
+			}
+		}
+		return kept, nil
+	})
+}
+
+// DeleteSubscriptionRules removes all overlay rules owned by subID.
+func (s *Store) DeleteSubscriptionRules(ctx context.Context, subID string) ([]v1.Rule, []v1.RuleGroup, int64, error) {
+	subID = strings.TrimSpace(subID)
+	if subID == "" {
+		return nil, nil, 0, fmt.Errorf("subscription id is required")
+	}
+	return s.transact(ctx, func(ov []OverlayRecord) ([]OverlayRecord, error) {
+		kept := make([]OverlayRecord, 0, len(ov))
+		for _, rec := range ov {
+			if rec.SubscriptionID != nil && strings.TrimSpace(*rec.SubscriptionID) == subID {
+				continue
+			}
+			kept = append(kept, rec)
+		}
+		return kept, nil
+	})
+}
+
 // ExportYAML serializes the active effective merged catalog as clean YAML.
 func (s *Store) ExportYAML() ([]byte, error) {
 	rules, _, _ := s.Snapshot()
@@ -586,6 +646,9 @@ func applyOverlay(r *v1.Rule, ov OverlayRecord) {
 	if ov.Note != nil {
 		r.Note = *ov.Note
 	}
+	if ov.SubscriptionID != nil {
+		r.SubscriptionID = *ov.SubscriptionID
+	}
 }
 
 func applyRulePatch(r *v1.Rule, p v1.RulePatch) {
@@ -632,6 +695,11 @@ func fullOverlayFromRule(r v1.Rule) OverlayRecord {
 	probeURL := r.ProbeURL
 	forceCF := r.ForceCloudflare
 	note := r.Note
+	var subPtr *string
+	if strings.TrimSpace(r.SubscriptionID) != "" {
+		subID := strings.TrimSpace(r.SubscriptionID)
+		subPtr = &subID
+	}
 	return OverlayRecord{
 		ID:              r.ID,
 		Name:            &name,
@@ -644,6 +712,7 @@ func fullOverlayFromRule(r v1.Rule) OverlayRecord {
 		ProbeURL:        &probeURL,
 		ForceCloudflare: &forceCF,
 		Note:            &note,
+		SubscriptionID:  subPtr,
 	}
 }
 

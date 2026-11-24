@@ -161,5 +161,41 @@ func (d *Daemon) RunDoctor(ctx context.Context) v1.DoctorReport {
 		add("dns-config", "DNS Resolvers", "ok", fmt.Sprintf("%d enabled upstream resolvers (fallbackToSystem=%v)", enabledResolvers, cfg.FallbackToSystem), "")
 	}
 
+	// 7. Cloud Subscriptions
+	subs, _ := d.subStore.Snapshot()
+	enabledSubs := 0
+	subErrors := 0
+	for _, s := range subs {
+		if s.Enabled {
+			enabledSubs++
+		}
+		if s.LastError != "" {
+			subErrors++
+		}
+	}
+	if len(subs) == 0 {
+		add("subscriptions", "Cloud Subscriptions", "ok", "No remote subscriptions configured", "")
+	} else if subErrors > 0 {
+		add("subscriptions", "Cloud Subscriptions", "warn",
+			fmt.Sprintf("%d/%d enabled (%d with last sync error)", enabledSubs, len(subs), subErrors),
+			"Inspect subscription URLs or trigger a manual sync.")
+	} else {
+		add("subscriptions", "Cloud Subscriptions", "ok",
+			fmt.Sprintf("%d/%d enabled subscriptions healthy", enabledSubs, len(subs)), "")
+	}
+
+	// 8. IP-List Auto-Update
+	ipSt := d.ipUpdater.Status()
+	if !ipSt.Enabled {
+		add("ip-auto-update", "IP-List Auto-Update", "ok", "Disabled by configuration", "")
+	} else if ipSt.LastError != "" {
+		add("ip-auto-update", "IP-List Auto-Update", "warn",
+			fmt.Sprintf("running=%v (%d attempts/%ds, spacing=%ds, lastError=%s)", ipSt.Running, ipSt.AttemptsPerInterval, ipSt.IntervalSec, ipSt.AttemptSpacingSec, ipSt.LastError),
+			"Check network reachability to Cloudflare pool source and custom IP feed URLs.")
+	} else {
+		add("ip-auto-update", "IP-List Auto-Update", "ok",
+			fmt.Sprintf("running=%v (%d attempts/%ds, spacing=%ds, total=%d)", ipSt.Running, ipSt.AttemptsPerInterval, ipSt.IntervalSec, ipSt.AttemptSpacingSec, ipSt.TotalAttempts), "")
+	}
+
 	return rep
 }

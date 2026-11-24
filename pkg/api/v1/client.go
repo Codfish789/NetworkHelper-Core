@@ -376,6 +376,70 @@ func (c *Client) CloudflareRefresh(ctx context.Context) (CloudflarePoolStatus, e
 	return out, err
 }
 
+func (c *Client) ListSubscriptions(ctx context.Context) (SubscriptionsResponse, error) {
+	var out SubscriptionsResponse
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/subscriptions", nil, &out)
+	return out, err
+}
+
+func (c *Client) UpsertSubscription(ctx context.Context, sub Subscription) (SubscriptionsResponse, error) {
+	var out SubscriptionsResponse
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/subscriptions", sub, &out)
+	return out, err
+}
+
+func (c *Client) PatchSubscription(ctx context.Context, id string, patch SubscriptionPatch) (SubscriptionsResponse, error) {
+	var out SubscriptionsResponse
+	err := c.doJSON(ctx, http.MethodPatch, "/api/v1/subscriptions/"+url.PathEscape(id), patch, &out)
+	return out, err
+}
+
+func (c *Client) DeleteSubscription(ctx context.Context, id string, removeRules bool) (SubscriptionsResponse, error) {
+	path := "/api/v1/subscriptions/" + url.PathEscape(id)
+	if !removeRules {
+		path += "?removeRules=false"
+	}
+	var out SubscriptionsResponse
+	err := c.doJSON(ctx, http.MethodDelete, path, nil, &out)
+	return out, err
+}
+
+func (c *Client) SyncSubscription(ctx context.Context, id string, req SubscriptionSyncRequest) (SubscriptionSyncResult, error) {
+	var out SubscriptionSyncResult
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/subscriptions/"+url.PathEscape(id)+"/sync", req, &out)
+	return out, err
+}
+
+func (c *Client) SyncAllSubscriptions(ctx context.Context, req SubscriptionSyncRequest) ([]SubscriptionSyncResult, error) {
+	var out []SubscriptionSyncResult
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/subscriptions/sync-all", req, &out)
+	return out, err
+}
+
+func (c *Client) IPAutoUpdateStatus(ctx context.Context) (IPAutoUpdateStatus, error) {
+	var out IPAutoUpdateStatus
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/ip-update/status", nil, &out)
+	return out, err
+}
+
+func (c *Client) IPAutoUpdateStart(ctx context.Context) (IPAutoUpdateStatus, error) {
+	var out IPAutoUpdateStatus
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/ip-update/start", map[string]any{}, &out)
+	return out, err
+}
+
+func (c *Client) IPAutoUpdateStop(ctx context.Context) (IPAutoUpdateStatus, error) {
+	var out IPAutoUpdateStatus
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/ip-update/stop", map[string]any{}, &out)
+	return out, err
+}
+
+func (c *Client) IPAutoUpdateRunNow(ctx context.Context) (IPAutoUpdateStatus, error) {
+	var out IPAutoUpdateStatus
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/ip-update/run", map[string]any{}, &out)
+	return out, err
+}
+
 func (c *Client) Doctor(ctx context.Context) (DoctorReport, error) {
 	var out DoctorReport
 	err := c.doJSON(ctx, http.MethodGet, "/api/v1/doctor", nil, &out)

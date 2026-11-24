@@ -13,3 +13,5 @@ All notable changes to `NetworkHelper-Core` follow [Keep a Changelog](https://ke
 - Transactional hosts file manager with OS file locking, atomic replacement, backup/restore, and multi-OS DNS cache flushing.
 - Fail-closed local TLS reverse proxy with adaptive SNI evasion (`auto`/`real`/`random`/`empty`), LRU leaf cert cache, HTTP/2 upstream pooling, strict header budgets, and cross-platform CA/OS/NSS trust management.
 - Preview-then-Commit single-use apply plan engine, idempotent async job orchestrator, dual-cycle scheduler, ring-buffered event bus, and read-only diagnostics (`doctor`).
+- Subscription-based cloud acceleration sources (`subscriptions.yaml` + `/api/v1/subscriptions*`) with periodic HTTP(S) pulling, ETag/SHA-256 deduplication, atomic per-subscription rule reconciliation, and automatic local apply.
+- Configurable scheduled IP-list auto-update engine (`ipAutoUpdate` + `/api/v1/ip-update*`) distributing `attemptsPerInterval` refresh/probe attempts across `intervalSec` with custom IP/CIDR feed URLs and retry backoff.

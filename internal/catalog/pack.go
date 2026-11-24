@@ -3,6 +3,8 @@ package catalog
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -23,101 +25,143 @@ const (
 	packFetchTimeout = 15 * time.Second
 )
 
-// ParsePack parses a YAML or JSON rule pack (either a bare rule array or an object with a `rules` field)
-// while enforcing strict payload size, nesting depth, alias expansion, and rule count budgets.
-func ParsePack(raw []byte) ([]v1.Rule, error) {
+// CloudPack represents a remote or inline acceleration source payload.
+// It supports either a bare rule array or an object containing rules plus optional IP pool hints.
+type CloudPack struct {
+	Name                string    `yaml:"name,omitempty" json:"name,omitempty"`
+	Rules               []v1.Rule `yaml:"rules" json:"rules"`
+	CloudflareCustomIPs []string  `yaml:"cloudflareCustomIPs,omitempty" json:"cloudflareCustomIPs,omitempty"`
+	IPFeeds             []string  `yaml:"ipFeeds,omitempty" json:"ipFeeds,omitempty"`
+}
+
+// ParseCloudPack parses a YAML or JSON cloud subscription / rule pack while enforcing strict
+// payload size, nesting depth, alias expansion, and rule count budgets.
+func ParseCloudPack(raw []byte) (CloudPack, error) {
 	if len(raw) > MaxPackBytes {
-		return nil, fmt.Errorf("rule pack exceeds maximum size of %d bytes", MaxPackBytes)
+		return CloudPack{}, fmt.Errorf("rule pack exceeds maximum size of %d bytes", MaxPackBytes)
 	}
 	if len(bytes.TrimSpace(raw)) == 0 {
-		return nil, fmt.Errorf("empty rule pack")
+		return CloudPack{}, fmt.Errorf("empty rule pack")
 	}
 
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	var doc yaml.Node
 	if err := dec.Decode(&doc); err != nil {
-		return nil, fmt.Errorf("decode rule pack YAML: %w", err)
+		return CloudPack{}, fmt.Errorf("decode rule pack YAML: %w", err)
 	}
 	// Reject multi-document streams or trailing garbage.
 	var extra yaml.Node
 	if err := dec.Decode(&extra); err != nil && !errors.Is(err, io.EOF) {
-		return nil, fmt.Errorf("invalid trailing content in rule pack: %w", err)
+		return CloudPack{}, fmt.Errorf("invalid trailing content in rule pack: %w", err)
 	} else if err == nil {
-		return nil, fmt.Errorf("rule pack must contain a single YAML document")
+		return CloudPack{}, fmt.Errorf("rule pack must contain a single YAML document")
 	}
 
 	visitedNodes := 0
 	if err := enforceNodeBudget(&doc, 0, &visitedNodes); err != nil {
-		return nil, err
+		return CloudPack{}, err
 	}
 
 	if doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 {
-		return nil, fmt.Errorf("malformed YAML document")
+		return CloudPack{}, fmt.Errorf("malformed YAML document")
 	}
 	root := doc.Content[0]
 
-	var rules []v1.Rule
+	var pack CloudPack
 	switch root.Kind {
 	case yaml.SequenceNode:
-		if err := root.Decode(&rules); err != nil {
-			return nil, fmt.Errorf("decode rule array: %w", err)
+		if err := root.Decode(&pack.Rules); err != nil {
+			return CloudPack{}, fmt.Errorf("decode rule array: %w", err)
 		}
 	case yaml.MappingNode:
-		var wrapper struct {
-			Rules []v1.Rule `yaml:"rules"`
+		if err := root.Decode(&pack); err != nil {
+			return CloudPack{}, fmt.Errorf("decode rule pack object: %w", err)
 		}
-		if err := root.Decode(&wrapper); err != nil {
-			return nil, fmt.Errorf("decode rule pack object: %w", err)
-		}
-		rules = wrapper.Rules
 	default:
-		return nil, fmt.Errorf("rule pack root must be a sequence or mapping")
+		return CloudPack{}, fmt.Errorf("rule pack root must be a sequence or mapping")
 	}
 
-	if len(rules) == 0 {
-		return nil, fmt.Errorf("rule pack contains zero rules")
+	if len(pack.Rules) == 0 {
+		return CloudPack{}, fmt.Errorf("rule pack contains zero rules")
 	}
-	if len(rules) > MaxPackRules {
-		return nil, fmt.Errorf("rule pack contains %d rules (limit %d)", len(rules), MaxPackRules)
+	if len(pack.Rules) > MaxPackRules {
+		return CloudPack{}, fmt.Errorf("rule pack contains %d rules (limit %d)", len(pack.Rules), MaxPackRules)
 	}
-	for i := range rules {
-		normalizeRule(&rules[i])
-		if err := ValidateRule(rules[i]); err != nil {
-			return nil, fmt.Errorf("rule[%d]: %w", i, err)
+	for i := range pack.Rules {
+		normalizeRule(&pack.Rules[i])
+		if err := ValidateRule(pack.Rules[i]); err != nil {
+			return CloudPack{}, fmt.Errorf("rule[%d]: %w", i, err)
 		}
 	}
-	return rules, nil
+	pack.Name = strings.TrimSpace(pack.Name)
+	pack.CloudflareCustomIPs = dedupeTrim(pack.CloudflareCustomIPs)
+	pack.IPFeeds = dedupeTrim(pack.IPFeeds)
+	return pack, nil
 }
 
-// FetchPackURL downloads and parses an HTTP(S) rule pack with bounded uncompressed body reading.
-func FetchPackURL(ctx context.Context, rawURL string) ([]v1.Rule, error) {
-	rawURL = strings.TrimSpace(rawURL)
-	if !strings.HasPrefix(rawURL, "https://") && !strings.HasPrefix(rawURL, "http://") {
-		return nil, fmt.Errorf("rule pack URL must use http:// or https://")
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+// ParsePack parses a YAML or JSON rule pack (either a bare rule array or an object with a `rules` field).
+func ParsePack(raw []byte) ([]v1.Rule, error) {
+	pack, err := ParseCloudPack(raw)
 	if err != nil {
 		return nil, err
 	}
+	return pack.Rules, nil
+}
+
+// FetchCloudPackURL downloads and parses an HTTP(S) cloud subscription pack with conditional ETag support,
+// SHA-256 content digesting, and bounded uncompressed body reading.
+func FetchCloudPackURL(ctx context.Context, rawURL, ifNoneMatch string) (pack CloudPack, etag, hashHex string, notModified bool, err error) {
+	rawURL = strings.TrimSpace(rawURL)
+	if !strings.HasPrefix(rawURL, "https://") && !strings.HasPrefix(rawURL, "http://") {
+		return CloudPack{}, "", "", false, fmt.Errorf("rule pack URL must use http:// or https://")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return CloudPack{}, "", "", false, err
+	}
 	req.Header.Set("User-Agent", "NetworkHelper-Core/1.0")
+	if strings.TrimSpace(ifNoneMatch) != "" {
+		req.Header.Set("If-None-Match", strings.TrimSpace(ifNoneMatch))
+	}
 	client := &http.Client{Timeout: packFetchTimeout}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("fetch rule pack: %w", err)
+		return CloudPack{}, "", "", false, fmt.Errorf("fetch cloud subscription: %w", err)
 	}
 	defer resp.Body.Close()
+
+	etag = strings.TrimSpace(resp.Header.Get("ETag"))
+	if resp.StatusCode == http.StatusNotModified {
+		return CloudPack{}, etag, "", true, nil
+	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("fetch rule pack returned HTTP %d", resp.StatusCode)
+		return CloudPack{}, etag, "", false, fmt.Errorf("fetch cloud subscription returned HTTP %d", resp.StatusCode)
 	}
 	limited := io.LimitReader(resp.Body, MaxPackBytes+1)
 	body, err := io.ReadAll(limited)
 	if err != nil {
-		return nil, fmt.Errorf("read rule pack body: %w", err)
+		return CloudPack{}, etag, "", false, fmt.Errorf("read cloud subscription body: %w", err)
 	}
 	if len(body) > MaxPackBytes {
-		return nil, fmt.Errorf("remote rule pack exceeds maximum size of %d bytes", MaxPackBytes)
+		return CloudPack{}, etag, "", false, fmt.Errorf("remote cloud subscription exceeds maximum size of %d bytes", MaxPackBytes)
 	}
-	return ParsePack(body)
+	sum := sha256.Sum256(body)
+	hashHex = hex.EncodeToString(sum[:])
+
+	pack, err = ParseCloudPack(body)
+	if err != nil {
+		return CloudPack{}, etag, hashHex, false, err
+	}
+	return pack, etag, hashHex, false, nil
+}
+
+// FetchPackURL downloads and parses an HTTP(S) rule pack with bounded uncompressed body reading.
+func FetchPackURL(ctx context.Context, rawURL string) ([]v1.Rule, error) {
+	pack, _, _, _, err := FetchCloudPackURL(ctx, rawURL, "")
+	if err != nil {
+		return nil, err
+	}
+	return pack.Rules, nil
 }
 
 func enforceNodeBudget(n *yaml.Node, depth int, count *int) error {

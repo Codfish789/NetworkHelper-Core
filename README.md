@@ -23,6 +23,8 @@ Two composable modes can be enabled individually or together via `modes.hostsOpt
 - **Tiered DNS Cascade**: RFC 8484 DoH + RFC 7858 DoT (encrypted tier with early-exit quorum) -> Public UDP -> System fallback, powered by a pure-Go RFC 1035 wire codec with singleflight deduplication and TTL caching.
 - **Transactional Hosts & Safe Rollback**: OS-locked (`flock`/`LockFileEx`), atomic file replacement preserving platform metadata, marker-block scoping (`#networkhelper-start` / `#networkhelper-end`), Preview-then-Commit single-use plans (5m TTL), backups, and multi-OS DNS cache flushing.
 - **Fail-Closed Local TLS Proxy**: Loopback-only HTTPS/HTTP reverse proxy with default domain allowlist (raw TCP tunnel passthrough for non-matching SNI), adaptive SNI evasion (`auto`/`real`/`random`/`empty`) with real-domain certificate validation, upstream HTTP/2 connection pooling, HTTP 431 header budgets, LRU leaf cert cache, and OS/NSS root CA trust management.
+- **Cloud Subscription Sources**: Periodically pull remote YAML/JSON acceleration rule packs and edge IP pools over HTTP(S) with ETag + SHA-256 change detection, atomic per-subscription rule reconciliation, and optional automatic local apply.
+- **Scheduled IP-List Auto-Update**: Configurable time window (`intervalSec`) and number of scheduled refresh/probe attempts within each interval (`attemptsPerInterval`), custom IP/CIDR feed URLs, retry backoff, and optional automatic local apply.
 
 ## Quick Start
 
