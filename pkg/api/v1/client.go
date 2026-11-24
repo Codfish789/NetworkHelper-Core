@@ -1,0 +1,463 @@
+package v1
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Client is a typed Go client for NetworkHelper-Core Control API v1.
+// It supports loopback HTTP, Unix Domain Sockets, and custom DialContext transports.
+type Client struct {
+	baseURL    string
+	secret     string
+	httpClient *http.Client
+	sseClient  *http.Client
+}
+
+// ClientOption configures a v1 Client.
+type ClientOption func(*clientOptions)
+
+type clientOptions struct {
+	secret      string
+	timeout     time.Duration
+	dialContext func(ctx context.Context, network, addr string) (net.Conn, error)
+}
+
+// WithSecret sets the Bearer authentication secret.
+func WithSecret(secret string) ClientOption {
+	return func(o *clientOptions) { o.secret = secret }
+}
+
+// WithTimeout configures the default non-streaming request timeout.
+func WithTimeout(d time.Duration) ClientOption {
+	return func(o *clientOptions) { o.timeout = d }
+}
+
+// WithDialContext injects a custom transport dialer (e.g. Unix Domain Socket or Windows Named Pipe).
+func WithDialContext(fn func(ctx context.Context, network, addr string) (net.Conn, error)) ClientOption {
+	return func(o *clientOptions) { o.dialContext = fn }
+}
+
+// NewClient constructs a Control API v1 client targeting baseURL (e.g. "http://127.0.0.1:35566").
+func NewClient(baseURL string, opts ...ClientOption) *Client {
+	cfg := clientOptions{timeout: 30 * time.Second}
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if baseURL == "" {
+		baseURL = "http://127.0.0.1:35566"
+	}
+	tr := &http.Transport{
+		MaxIdleConns:       16,
+		IdleConnTimeout:    60 * time.Second,
+		DisableCompression: false,
+		DialContext:        cfg.dialContext,
+	}
+	sseTr := tr.Clone()
+	return &Client{
+		baseURL: baseURL,
+		secret:  cfg.secret,
+		httpClient: &http.Client{
+			Transport: tr,
+			Timeout:   cfg.timeout,
+		},
+		sseClient: &http.Client{
+			Transport: sseTr,
+		},
+	}
+}
+
+func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, dst any) error {
+	var bodyReader io.Reader
+	if reqBody != nil {
+		raw, err := json.Marshal(reqBody)
+		if err != nil {
+			return fmt.Errorf("marshal request: %w", err)
+		}
+		bodyReader = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, bodyReader)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "application/json")
+	if reqBody != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if method != http.MethodGet && method != http.MethodHead {
+		req.Header.Set("X-NH-Control", "1")
+	}
+	if c.secret != "" {
+		req.Header.Set("Authorization", "Bearer "+c.secret)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if err != nil {
+		return fmt.Errorf("read response: %w", err)
+	}
+	if resp.StatusCode >= 400 {
+		var env ErrorEnvelope
+		if json.Unmarshal(raw, &env) == nil && env.Error.Code != "" {
+			env.Error.Status = resp.StatusCode
+			return &env.Error
+		}
+		return &APIError{
+			Code:    ErrCodeInternalError,
+			Message: strings.TrimSpace(string(raw)),
+			Status:  resp.StatusCode,
+		}
+	}
+	if dst != nil && len(raw) > 0 {
+		if err := json.Unmarshal(raw, dst); err != nil {
+			return fmt.Errorf("decode response: %w", err)
+		}
+	}
+	return nil
+}
+
+func (c *Client) Healthz(ctx context.Context) error {
+	return c.doJSON(ctx, http.MethodGet, "/api/v1/healthz", nil, nil)
+}
+
+func (c *Client) Info(ctx context.Context) (CoreInfo, error) {
+	var out CoreInfo
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/info", nil, &out)
+	return out, err
+}
+
+func (c *Client) Snapshot(ctx context.Context) (Snapshot, error) {
+	var out Snapshot
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/snapshot", nil, &out)
+	return out, err
+}
+
+func (c *Client) ListJobs(ctx context.Context) ([]JobSnapshot, error) {
+	var out []JobSnapshot
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/jobs", nil, &out)
+	return out, err
+}
+
+func (c *Client) GetJob(ctx context.Context, id string) (JobSnapshot, error) {
+	var out JobSnapshot
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/jobs/"+url.PathEscape(id), nil, &out)
+	return out, err
+}
+
+func (c *Client) StartProbe(ctx context.Context, req ProbeJobRequest) (JobSnapshot, error) {
+	var out JobSnapshot
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/jobs/probe", req, &out)
+	return out, err
+}
+
+func (c *Client) StartPreview(ctx context.Context, req ProbeJobRequest) (JobSnapshot, error) {
+	var out JobSnapshot
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/apply/previews", req, &out)
+	return out, err
+}
+
+func (c *Client) GetPreview(ctx context.Context, planID string) (ApplyPlan, error) {
+	var out ApplyPlan
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/apply/previews/"+url.PathEscape(planID), nil, &out)
+	return out, err
+}
+
+func (c *Client) CommitPreview(ctx context.Context, planID string) (ApplyOutcome, error) {
+	var out ApplyOutcome
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/apply/previews/"+url.PathEscape(planID)+"/commit", map[string]any{}, &out)
+	return out, err
+}
+
+func (c *Client) StartApply(ctx context.Context, req ProbeJobRequest) (JobSnapshot, error) {
+	var out JobSnapshot
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/hosts/apply", req, &out)
+	return out, err
+}
+
+func (c *Client) RestoreHosts(ctx context.Context, fromBackup bool) (ApplyOutcome, error) {
+	var out ApplyOutcome
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/hosts/restore", RestoreRequest{FromBackup: fromBackup}, &out)
+	return out, err
+}
+
+func (c *Client) StartHealthCheck(ctx context.Context, reqID string) (JobSnapshot, error) {
+	var out JobSnapshot
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/jobs/health", map[string]string{"requestId": reqID}, &out)
+	return out, err
+}
+
+func (c *Client) StartResolverBench(ctx context.Context, req ResolverBenchRequest) (JobSnapshot, error) {
+	var out JobSnapshot
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/jobs/resolvers", req, &out)
+	return out, err
+}
+
+func (c *Client) CancelJob(ctx context.Context, id string) (JobSnapshot, error) {
+	var out JobSnapshot
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/jobs/"+url.PathEscape(id)+"/cancel", map[string]any{}, &out)
+	return out, err
+}
+
+func (c *Client) ListRules(ctx context.Context) (RulesResponse, error) {
+	var out RulesResponse
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/rules", nil, &out)
+	return out, err
+}
+
+func (c *Client) UpsertRule(ctx context.Context, r Rule) (RulesResponse, error) {
+	var out RulesResponse
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/rules", r, &out)
+	return out, err
+}
+
+func (c *Client) PatchRule(ctx context.Context, id string, patch RulePatch) (RulesResponse, error) {
+	var out RulesResponse
+	err := c.doJSON(ctx, http.MethodPatch, "/api/v1/rules/"+url.PathEscape(id), patch, &out)
+	return out, err
+}
+
+func (c *Client) DeleteRule(ctx context.Context, id string) (RulesResponse, error) {
+	var out RulesResponse
+	err := c.doJSON(ctx, http.MethodDelete, "/api/v1/rules/"+url.PathEscape(id), nil, &out)
+	return out, err
+}
+
+func (c *Client) ToggleGroup(ctx context.Context, group string, enabled bool) (GroupToggleResponse, error) {
+	var out GroupToggleResponse
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/rules/group-toggle", GroupToggleRequest{Group: group, Enabled: enabled}, &out)
+	return out, err
+}
+
+func (c *Client) ImportRules(ctx context.Context, req RuleImportRequest) (RuleImportResponse, error) {
+	var out RuleImportResponse
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/rules/import", req, &out)
+	return out, err
+}
+
+func (c *Client) ExportRulesYAML(ctx context.Context) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/v1/rules/export", nil)
+	if err != nil {
+		return nil, err
+	}
+	if c.secret != "" {
+		req.Header.Set("Authorization", "Bearer "+c.secret)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("export rules failed with HTTP %d", resp.StatusCode)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+}
+
+func (c *Client) GetConfig(ctx context.Context) (ConfigResponse, error) {
+	var out ConfigResponse
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/config", nil, &out)
+	return out, err
+}
+
+func (c *Client) PatchConfig(ctx context.Context, req ConfigPatchRequest) (ConfigResponse, error) {
+	var out ConfigResponse
+	err := c.doJSON(ctx, http.MethodPatch, "/api/v1/config", req, &out)
+	return out, err
+}
+
+func (c *Client) ProxyStatus(ctx context.Context) (ProxyStatus, error) {
+	var out ProxyStatus
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/proxy/status", nil, &out)
+	return out, err
+}
+
+func (c *Client) ProxyStart(ctx context.Context) (ProxyStatus, error) {
+	var out ProxyStatus
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/proxy/start", map[string]any{}, &out)
+	return out, err
+}
+
+func (c *Client) ProxyStop(ctx context.Context) (ProxyStatus, error) {
+	var out ProxyStatus
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/proxy/stop", map[string]any{}, &out)
+	return out, err
+}
+
+func (c *Client) ProxyRestart(ctx context.Context) (ProxyStatus, error) {
+	var out ProxyStatus
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/proxy/restart", map[string]any{}, &out)
+	return out, err
+}
+
+func (c *Client) CAStatus(ctx context.Context) (CAStatus, error) {
+	var out CAStatus
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/ca/status", nil, &out)
+	return out, err
+}
+
+func (c *Client) CAInit(ctx context.Context) (CAStatus, error) {
+	var out CAStatus
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/ca/init", map[string]any{}, &out)
+	return out, err
+}
+
+func (c *Client) CAInstall(ctx context.Context) (CAStatus, error) {
+	var out CAStatus
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/ca/install", map[string]any{}, &out)
+	return out, err
+}
+
+func (c *Client) CARemove(ctx context.Context) (CAStatus, error) {
+	var out CAStatus
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/ca/remove", map[string]any{}, &out)
+	return out, err
+}
+
+func (c *Client) RedirectStatus(ctx context.Context) (RedirectStatus, error) {
+	var out RedirectStatus
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/redirect/status", nil, &out)
+	return out, err
+}
+
+func (c *Client) RedirectInstall(ctx context.Context) (RedirectStatus, error) {
+	var out RedirectStatus
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/redirect/install", map[string]any{}, &out)
+	return out, err
+}
+
+func (c *Client) RedirectRemove(ctx context.Context) (RedirectStatus, error) {
+	var out RedirectStatus
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/redirect/remove", map[string]any{}, &out)
+	return out, err
+}
+
+func (c *Client) SchedulerStatus(ctx context.Context) (SchedulerStatus, error) {
+	var out SchedulerStatus
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/scheduler/status", nil, &out)
+	return out, err
+}
+
+func (c *Client) SchedulerStart(ctx context.Context, req SchedulerStartRequest) (SchedulerStatus, error) {
+	var out SchedulerStatus
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/scheduler/start", req, &out)
+	return out, err
+}
+
+func (c *Client) SchedulerStop(ctx context.Context) (SchedulerStatus, error) {
+	var out SchedulerStatus
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/scheduler/stop", map[string]any{}, &out)
+	return out, err
+}
+
+func (c *Client) CloudflareStatus(ctx context.Context) (CloudflarePoolStatus, error) {
+	var out CloudflarePoolStatus
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/cloudflare/status", nil, &out)
+	return out, err
+}
+
+func (c *Client) CloudflareRefresh(ctx context.Context) (CloudflarePoolStatus, error) {
+	var out CloudflarePoolStatus
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/cloudflare/refresh", map[string]any{}, &out)
+	return out, err
+}
+
+func (c *Client) Doctor(ctx context.Context) (DoctorReport, error) {
+	var out DoctorReport
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/doctor", nil, &out)
+	return out, err
+}
+
+func (c *Client) Logs(ctx context.Context, level string, limit int, sinceSeq int64) ([]LogEntry, error) {
+	q := url.Values{}
+	if level != "" {
+		q.Set("level", level)
+	}
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	if sinceSeq > 0 {
+		q.Set("sinceSeq", strconv.FormatInt(sinceSeq, 10))
+	}
+	path := "/api/v1/logs"
+	if len(q) > 0 {
+		path += "?" + q.Encode()
+	}
+	var out []LogEntry
+	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
+	return out, err
+}
+
+func (c *Client) Shutdown(ctx context.Context) error {
+	return c.doJSON(ctx, http.MethodPost, "/api/v1/shutdown", map[string]any{}, nil)
+}
+
+// StreamEvents subscribes to GET /api/v1/events starting after cursor and invokes handler for each event.
+func (c *Client) StreamEvents(ctx context.Context, cursor int64, handler func(EventEnvelope) error) error {
+	path := "/api/v1/events"
+	if cursor > 0 {
+		path += "?cursor=" + strconv.FormatInt(cursor, 10)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "text/event-stream")
+	if cursor > 0 {
+		req.Header.Set("Last-Event-ID", strconv.FormatInt(cursor, 10))
+	}
+	if c.secret != "" {
+		req.Header.Set("Authorization", "Bearer "+c.secret)
+	}
+	resp, err := c.sseClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("SSE connect failed with HTTP %d", resp.StatusCode)
+	}
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	var dataBuf strings.Builder
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line == "" {
+			if dataBuf.Len() > 0 {
+				var ev EventEnvelope
+				if uerr := json.Unmarshal([]byte(dataBuf.String()), &ev); uerr == nil {
+					if herr := handler(ev); herr != nil {
+						return herr
+					}
+				}
+				dataBuf.Reset()
+			}
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		if strings.HasPrefix(line, "data:") {
+			if dataBuf.Len() > 0 {
+				dataBuf.WriteByte('\n')
+			}
+			dataBuf.WriteString(strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+		}
+	}
+	return scanner.Err()
+}
