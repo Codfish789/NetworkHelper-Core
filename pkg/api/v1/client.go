@@ -446,6 +446,12 @@ func (c *Client) Doctor(ctx context.Context) (DoctorReport, error) {
 	return out, err
 }
 
+func (c *Client) Locales(ctx context.Context) (LocalesResponse, error) {
+	var out LocalesResponse
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/locales", nil, &out)
+	return out, err
+}
+
 func (c *Client) Logs(ctx context.Context, level string, limit int, sinceSeq int64) ([]LogEntry, error) {
 	q := url.Values{}
 	if level != "" {

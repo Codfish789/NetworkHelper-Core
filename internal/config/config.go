@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/Codfish789/NetworkHelper-Core/internal/i18n"
 	"github.com/Codfish789/NetworkHelper-Core/internal/storage/atomic"
 	"github.com/Codfish789/NetworkHelper-Core/internal/storage/lock"
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
@@ -190,6 +191,9 @@ func Prepare(in v1.Config) (v1.Config, error) {
 }
 
 func validateRaw(c v1.Config) error {
+	if _, ok := i18n.NormalizeConfigTag(c.Language); !ok {
+		return fmt.Errorf("unsupported language %q: use auto, en-US, zh-CN, zh-TW, or ja-JP", c.Language)
+	}
 	for _, d := range c.Proxy.AllowedDomains {
 		s := strings.TrimSpace(d)
 		if s == "" {
@@ -232,7 +236,9 @@ func validateRaw(c v1.Config) error {
 
 func normalize(c *v1.Config) {
 	d := Default()
-	if strings.TrimSpace(c.Language) == "" {
+	if normLang, ok := i18n.NormalizeConfigTag(c.Language); ok {
+		c.Language = normLang
+	} else {
 		c.Language = d.Language
 	}
 	if strings.TrimSpace(c.Control.Listen) == "" {

@@ -16,6 +16,7 @@ import (
 	"github.com/Codfish789/NetworkHelper-Core/internal/config"
 	"github.com/Codfish789/NetworkHelper-Core/internal/dns/resolver"
 	"github.com/Codfish789/NetworkHelper-Core/internal/hosts"
+	"github.com/Codfish789/NetworkHelper-Core/internal/i18n"
 	"github.com/Codfish789/NetworkHelper-Core/internal/netprobe"
 	"github.com/Codfish789/NetworkHelper-Core/internal/proxy"
 	"github.com/Codfish789/NetworkHelper-Core/internal/redirect"
@@ -312,6 +313,18 @@ func (d *Daemon) Info() v1.CoreInfo {
 	}
 }
 
+// Locales returns the active and supported BCP-47 internationalization locales.
+func (d *Daemon) Locales(explicitLang, acceptLang string) v1.LocalesResponse {
+	cfg, _ := d.cfgStore.Snapshot()
+	active := i18n.Resolve(cfg.Language, explicitLang, acceptLang)
+	return v1.LocalesResponse{
+		Configured: cfg.Language,
+		Active:     string(active),
+		Default:    string(i18n.EnUS),
+		Supported:  i18n.Supported(),
+	}
+}
+
 // Snapshot builds the complete atomic operational projection.
 func (d *Daemon) Snapshot(ctx context.Context) v1.Snapshot {
 	cfg, cfgVer := d.cfgStore.Snapshot()
@@ -327,6 +340,7 @@ func (d *Daemon) Snapshot(ctx context.Context) v1.Snapshot {
 	caDir := config.ResolveCADir(d.dataDir, cfg)
 	return v1.Snapshot{
 		Info:          d.Info(),
+		ActiveLocale:  string(i18n.Resolve(cfg.Language, "", "")),
 		Modes:         config.ModeStatus(cfg.Modes),
 		ConfigVersion: cfgVer,
 		RulesVersion:  rulesVer,

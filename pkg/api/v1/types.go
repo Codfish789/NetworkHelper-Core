@@ -712,9 +712,25 @@ type EventEnvelope struct {
 	Payload    any       `json:"payload,omitempty"`
 }
 
+// LocaleInfo describes a supported BCP-47 UI/diagnostic locale.
+type LocaleInfo struct {
+	Code       string `json:"code"`
+	Name       string `json:"name"`
+	NativeName string `json:"nativeName"`
+}
+
+// LocalesResponse reports active and supported internationalization locales.
+type LocalesResponse struct {
+	Configured string       `json:"configured"` // auto | en-US | zh-CN | zh-TW | ja-JP
+	Active     string       `json:"active"`
+	Default    string       `json:"default"`
+	Supported  []LocaleInfo `json:"supported"`
+}
+
 // Snapshot is the atomic full-state projection returned by GET /api/v1/snapshot.
 type Snapshot struct {
 	Info          CoreInfo             `json:"info"`
+	ActiveLocale  string               `json:"activeLocale"`
 	Modes         ModeStatus           `json:"modes"`
 	ConfigVersion int64                `json:"configVersion"`
 	RulesVersion  int64                `json:"rulesVersion"`

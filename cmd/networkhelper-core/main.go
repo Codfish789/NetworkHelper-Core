@@ -17,6 +17,7 @@ import (
 	"github.com/Codfish789/NetworkHelper-Core/internal/buildinfo"
 	"github.com/Codfish789/NetworkHelper-Core/internal/config"
 	"github.com/Codfish789/NetworkHelper-Core/internal/control"
+	"github.com/Codfish789/NetworkHelper-Core/internal/i18n"
 	"github.com/Codfish789/NetworkHelper-Core/internal/platform"
 	coreruntime "github.com/Codfish789/NetworkHelper-Core/internal/runtime"
 	"github.com/Codfish789/NetworkHelper-Core/internal/storage/atomic"
@@ -45,28 +46,19 @@ func main() {
 		if strings.HasPrefix(cmd, "-") {
 			os.Exit(runServe(os.Args[1:]))
 		}
-		fmt.Fprintf(os.Stderr, "unknown command: %s\n", cmd)
-		printUsage()
+		loc := i18n.DetectSystem()
+		fmt.Fprintln(os.Stderr, i18n.T(loc, "cli.unknown_cmd", cmd))
+		printUsage(loc)
 		os.Exit(2)
 	}
 }
 
-func printUsage() {
-	fmt.Println(`NetworkHelper-Core — Cross-platform headless network acceleration core daemon
-
-Usage:
-  networkhelper-core serve [flags]         Start headless daemon & Control API v1 (default)
-  networkhelper-core doctor [flags]        Run read-only host/network diagnostics
-  networkhelper-core config-check [flags]  Validate config.yaml and exit
-  networkhelper-core version               Print version and protocol metadata
-
-Serve Flags:
-  --data-dir PATH          Directory for config.yaml, rules.yaml, state.json, ca/
-  --control-listen ADDR    Loopback HTTP Control API address (e.g. 127.0.0.1:35566, or "off")
-  --control-ipc PATH       Local IPC socket/pipe (Unix socket or \\.\pipe\...)
-  --secret TOKEN           Bearer auth secret (auto-generated into control.secret if omitted)
-  --hosts-file PATH        Override system hosts path (testing/isolation)
-  --mode user|service      Runtime ownership mode label (default "user")`)
+func printUsage(loc ...i18n.Locale) {
+	l := i18n.DetectSystem()
+	if len(loc) > 0 && loc[0] != "" {
+		l = loc[0]
+	}
+	fmt.Println(i18n.T(l, "cli.usage"))
 }
 
 func defaultDataDir() string {
@@ -221,6 +213,7 @@ func runServe(args []string) int {
 func runDoctor(args []string) int {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	dataDir := fs.String("data-dir", defaultDataDir(), "runtime data directory")
+	langFlag := fs.String("lang", "", "diagnostic language: auto | en-US | zh-CN | zh-TW | ja-JP")
 	asJSON := fs.Bool("json", false, "output JSON report")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -230,7 +223,8 @@ func runDoctor(args []string) int {
 		fmt.Fprintf(os.Stderr, "init doctor: %v\n", err)
 		return 1
 	}
-	rep := d.RunDoctor(context.Background())
+	defer d.Close(context.Background())
+	rep := d.RunDoctorLocalized(context.Background(), *langFlag, "")
 	if *asJSON {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
@@ -252,14 +246,16 @@ func runDoctor(args []string) int {
 func runConfigCheck(args []string) int {
 	fs := flag.NewFlagSet("config-check", flag.ContinueOnError)
 	dataDir := fs.String("data-dir", defaultDataDir(), "runtime data directory")
+	langFlag := fs.String("lang", "", "CLI output language: auto | en-US | zh-CN | zh-TW | ja-JP")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	loc := i18n.Resolve("", *langFlag, "")
 	cfgPath := filepath.Join(*dataDir, "config.yaml")
 	if _, err := config.LoadFile(cfgPath); err != nil {
-		fmt.Fprintf(os.Stderr, "config invalid (%s): %v\n", cfgPath, err)
+		fmt.Fprintln(os.Stderr, i18n.T(loc, "cli.config_invalid", cfgPath, err))
 		return 1
 	}
-	fmt.Printf("config OK (%s)\n", cfgPath)
+	fmt.Println(i18n.T(loc, "cli.config_ok", cfgPath))
 	return 0
 }

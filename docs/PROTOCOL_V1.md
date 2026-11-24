@@ -103,7 +103,8 @@ All `4xx` / `5xx` responses return:
 | `POST` | `/api/v1/ip-update/start` | Start scheduled IP-list auto-update background loop |
 | `POST` | `/api/v1/ip-update/stop` | Stop scheduled IP-list auto-update background loop |
 | `POST` | `/api/v1/ip-update/run` | Execute an immediate IP-list refresh and configured probe/apply attempt |
-| `GET` | `/api/v1/doctor` | Execute read-only system diagnostics |
+| `GET` | `/api/v1/locales` | Return configured/active BCP-47 locale and supported locales (`en-US`, `zh-CN`, `zh-TW`, `ja-JP`) |
+| `GET` | `/api/v1/doctor` | Execute read-only system diagnostics (honors `?lang=` and `Accept-Language`) |
 | `GET` | `/api/v1/logs` | Query structured log ring buffer (`?level=&limit=&sinceSeq=`) |
 | `POST` | `/api/v1/shutdown` | Initiate graceful daemon shutdown |
 

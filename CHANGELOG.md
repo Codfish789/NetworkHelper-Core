@@ -15,3 +15,4 @@ All notable changes to `NetworkHelper-Core` follow [Keep a Changelog](https://ke
 - Preview-then-Commit single-use apply plan engine, idempotent async job orchestrator, dual-cycle scheduler, ring-buffered event bus, and read-only diagnostics (`doctor`).
 - Subscription-based cloud acceleration sources (`subscriptions.yaml` + `/api/v1/subscriptions*`) with periodic HTTP(S) pulling, ETag/SHA-256 deduplication, atomic per-subscription rule reconciliation, and automatic local apply.
 - Configurable scheduled IP-list auto-update engine (`ipAutoUpdate` + `/api/v1/ip-update*`) distributing `attemptsPerInterval` refresh/probe attempts across `intervalSec` with custom IP/CIDR feed URLs and retry backoff.
+- Multi-locale internationalization (`internal/i18n` with embedded `en-US`, `zh-CN`, `zh-TW`, `ja-JP` catalogs), `/api/v1/locales`, `Accept-Language` / `?lang=` localized `doctor` reports, and validated BCP-47 `config.language`.

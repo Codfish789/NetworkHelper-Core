@@ -401,9 +401,12 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, http.StatusOK, s.daemon.IPUpdater().RunNow(r.Context()))
 	})
 
-	// Doctor, Logs, Shutdown
+	// Locales, Doctor, Logs, Shutdown
+	m.HandleFunc("GET /api/v1/locales", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.daemon.Locales(r.URL.Query().Get("lang"), r.Header.Get("Accept-Language")))
+	})
 	m.HandleFunc("GET /api/v1/doctor", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, s.daemon.RunDoctor(r.Context()))
+		writeJSON(w, http.StatusOK, s.daemon.RunDoctorLocalized(r.Context(), r.URL.Query().Get("lang"), r.Header.Get("Accept-Language")))
 	})
 	m.HandleFunc("GET /api/v1/logs", func(w http.ResponseWriter, r *http.Request) {
 		level := r.URL.Query().Get("level")
