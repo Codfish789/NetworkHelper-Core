@@ -76,7 +76,7 @@ func runServe(args []string) int {
 	dataDir := fs.String("data-dir", defaultDataDir(), "runtime data directory")
 	ctrlListen := fs.String("control-listen", "", "control HTTP listen address")
 	ctrlIPC := fs.String("control-ipc", "", "control IPC socket or named pipe path")
-	secretFlag := fs.String("secret", "", "control bearer auth secret")
+	secretFile := fs.String("secret-file", "", "path to private file containing control bearer secret")
 	hostsPath := fs.String("hosts-file", "", "override system hosts file path")
 	mode := fs.String("mode", "user", "runtime mode: user or service")
 	noSecret := fs.Bool("no-secret", false, "disable bearer token requirement on loopback/IPC")
@@ -123,7 +123,21 @@ func runServe(args []string) int {
 		ipcAddr = strings.TrimSpace(cfg.Control.IPCPath)
 	}
 
-	secret := strings.TrimSpace(*secretFlag)
+	var secret string
+	if sf := strings.TrimSpace(*secretFile); sf != "" {
+		if err := atomic.CheckPrivateFile(sf); err != nil {
+			fmt.Fprintf(os.Stderr, "unsafe --secret-file %s: %v\n", sf, err)
+			_ = d.Close(context.Background())
+			return 1
+		}
+		rawSec, rerr := os.ReadFile(sf)
+		if rerr != nil {
+			fmt.Fprintf(os.Stderr, "read --secret-file %s: %v\n", sf, rerr)
+			_ = d.Close(context.Background())
+			return 1
+		}
+		secret = strings.TrimSpace(string(rawSec))
+	}
 	if secret == "" {
 		secret = strings.TrimSpace(os.Getenv("NETWORKHELPER_SECRET"))
 	}

@@ -155,6 +155,22 @@ func (m *JobManager) runWorker(ctx context.Context, rec *jobRecord, worker func(
 	if len(m.history) > maxJobHistory {
 		m.history = m.history[:maxJobHistory]
 	}
+	// Prune lookup maps so completed JobSnapshots (and their Reports) never grow unboundedly.
+	keepIDs := make(map[string]bool, len(m.history)+1)
+	if m.active != nil {
+		keepIDs[m.active.snap.JobID] = true
+	}
+	for _, h := range m.history {
+		keepIDs[h.JobID] = true
+	}
+	for id, r := range m.byID {
+		if !keepIDs[id] {
+			delete(m.byID, id)
+			if r.snap.RequestID != "" {
+				delete(m.byReqID, r.snap.RequestID)
+			}
+		}
+	}
 	close(rec.doneCh)
 	m.mu.Unlock()
 

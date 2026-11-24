@@ -1,0 +1,522 @@
+openapi: 3.1.0
+info:
+  title: NetworkHelper-Core Control API
+  version: "1.0.0"
+  description: >
+    Canonical machine-readable Control API v1 contract for NetworkHelper-Core.
+    All clients (NetworkHelper-Desktop, NetworkHelper-TUI, CLI, and embedded WebUI)
+    communicate strictly through this versioned HTTP/SSE/IPC contract.
+servers:
+  - url: http://127.0.0.1:35566
+    description: Local loopback Control API listener
+security:
+  - bearerAuth: []
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  schemas:
+    APIError:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string }
+        message: { type: string }
+        retryable: { type: boolean }
+        details: { type: object, additionalProperties: true }
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error: { $ref: "#/components/schemas/APIError" }
+    ModeConfig:
+      type: object
+      required: [hostsOptimize, sniGuard]
+      properties:
+        hostsOptimize: { type: boolean }
+        sniGuard: { type: boolean }
+    ModeStatus:
+      type: object
+      required: [hostsOptimize, sniGuard, effectiveMode]
+      properties:
+        hostsOptimize: { type: boolean }
+        sniGuard: { type: boolean }
+        effectiveMode:
+          type: string
+          enum: [hosts_optimize, sni_guard, combined, disabled]
+    Rule:
+      type: object
+      required: [id, name, group, enabled, domains]
+      properties:
+        id: { type: string, minLength: 1, maxLength: 96 }
+        name: { type: string }
+        group: { type: string }
+        enabled: { type: boolean }
+        domains:
+          type: array
+          items: { type: string }
+        resolveDomains:
+          type: array
+          items: { type: string }
+        staticIPs:
+          type: array
+          items: { type: string }
+        port: { type: integer, minimum: 0, maximum: 65535 }
+        probeUrl: { type: string }
+        forceCloudflare: { type: boolean }
+        note: { type: string }
+        subscriptionId: { type: string }
+        builtin: { type: boolean }
+    Subscription:
+      type: object
+      required: [id, name, url, enabled, updateIntervalSec, autoApply]
+      properties:
+        id: { type: string, minLength: 1, maxLength: 96 }
+        name: { type: string }
+        url: { type: string, format: uri }
+        enabled: { type: boolean }
+        updateIntervalSec: { type: integer, minimum: 0 }
+        autoApply: { type: boolean }
+        groupPrefix: { type: string }
+        expectedSha256: { type: string }
+        ed25519PublicKey: { type: string }
+        signature: { type: string }
+        lastSyncAt: { type: string, format: date-time }
+        lastSuccessAt: { type: string, format: date-time }
+        nextSyncAt: { type: string, format: date-time }
+        lastAppliedAt: { type: string, format: date-time }
+        lastEtag: { type: string }
+        lastHash: { type: string }
+        ruleCount: { type: integer }
+        lastError: { type: string }
+    SubscriptionPreviewResult:
+      type: object
+      required: [subscriptionId, sha256, incomingRules, checkedAt]
+      properties:
+        subscriptionId: { type: string }
+        sha256: { type: string }
+        signatureValid: { type: boolean }
+        incomingRules: { type: integer }
+        addedIds: { type: array, items: { type: string } }
+        updatedIds: { type: array, items: { type: string } }
+        removedIds: { type: array, items: { type: string } }
+        customIpsCount: { type: integer }
+        checkedAt: { type: string, format: date-time }
+    IPAutoUpdateConfig:
+      type: object
+      properties:
+        enabled: { type: boolean }
+        intervalSec: { type: integer, minimum: 1 }
+        attemptsPerInterval: { type: integer, minimum: 1, maximum: 120 }
+        retryBackoffSec: { type: integer, minimum: 1 }
+        refreshCloudflarePool: { type: boolean }
+        probeOnUpdate: { type: boolean }
+        applyOnUpdate: { type: boolean }
+        customFeedUrls: { type: array, items: { type: string, format: uri } }
+    ConfigPatchRequest:
+      type: object
+      description: Explicit allowlisted configuration patch (full-struct overwrite is prohibited).
+      properties:
+        expectedVersion: { type: integer, format: int64 }
+        language: { type: string }
+        hostsOptimize: { type: boolean }
+        sniGuard: { type: boolean }
+        hostsMode: { type: string, enum: [ip, loopback] }
+        loopbackIP: { type: string }
+        refreshIntervalSec: { type: integer }
+        healthCheckSec: { type: integer }
+        refreshOnStartup: { type: boolean }
+        autoStart: { type: boolean }
+        proxyEnabled: { type: boolean }
+        proxyListen: { type: string }
+        proxyHttpListen: { type: string }
+        proxySniMode: { type: string, enum: [auto, real, random, empty] }
+        proxyAllowAll: { type: boolean }
+        proxyAllowedDomains: { type: array, items: { type: string } }
+        cloudflareOptimize: { type: boolean }
+        cloudflareCustomIPs: { type: array, items: { type: string } }
+        speedEnabled: { type: boolean }
+        preferFamily: { type: string, enum: [dual, ipv4, ipv6] }
+        ipAutoUpdate: { $ref: "#/components/schemas/IPAutoUpdateConfig" }
+    HostsBackupInfo:
+      type: object
+      required: [id, createdAt, sizeBytes, entryCount]
+      properties:
+        id: { type: string }
+        createdAt: { type: string, format: date-time }
+        sizeBytes: { type: integer, format: int64 }
+        entryCount: { type: integer }
+    AuditEntry:
+      type: object
+      required: [timestamp, action, actor, outcome]
+      properties:
+        timestamp: { type: string, format: date-time }
+        action: { type: string }
+        actor: { type: string }
+        outcome: { type: string, enum: [ok, error] }
+        detail: { type: string }
+        meta: { type: object, additionalProperties: true }
+    SSETicketResponse:
+      type: object
+      required: [ticket, expiresAt]
+      properties:
+        ticket: { type: string }
+        expiresAt: { type: string, format: date-time }
+paths:
+  /api/v1/healthz:
+    get:
+      summary: Unauthenticated liveness probe
+      security: []
+      responses:
+        "200": { description: Core is alive }
+  /api/v1/info:
+    get:
+      summary: Core runtime identity, protocol version, capabilities, and paths
+      responses:
+        "200": { description: Core info snapshot }
+  /api/v1/snapshot:
+    get:
+      summary: Complete atomic state projection (secrets redacted)
+      responses:
+        "200": { description: Full operational snapshot }
+  /api/v1/events/ticket:
+    post:
+      summary: Mint a single-use short-lived SSE stream ticket (30s TTL)
+      responses:
+        "200": { description: Issued SSE ticket }
+  /api/v1/events:
+    get:
+      summary: Server-Sent Events live stream (Bearer header or single-use ?ticket=)
+      parameters:
+        - name: cursor
+          in: query
+          schema: { type: integer, format: int64 }
+        - name: ticket
+          in: query
+          schema: { type: string }
+      responses:
+        "200": { description: text/event-stream }
+  /api/v1/config:
+    get:
+      summary: Get current versioned config (control.secret redacted)
+      responses:
+        "200": { description: ConfigResponse }
+    patch:
+      summary: Apply allowlisted partial config update with optimistic locking
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ConfigPatchRequest" }
+      responses:
+        "200": { description: Updated ConfigResponse }
+        "409": { description: Version conflict }
+  /api/v1/rules:
+    get:
+      summary: List effective rules and groups
+      responses:
+        "200": { description: RulesResponse }
+    post:
+      summary: Upsert custom rule or overlay
+      responses:
+        "200": { description: RulesResponse }
+  /api/v1/rules/{id}:
+    patch:
+      summary: Patch a rule by ID
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: RulesResponse }
+    delete:
+      summary: Delete or tombstone a rule by ID
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: RulesResponse }
+  /api/v1/rules/group-toggle:
+    post:
+      summary: Toggle all rules belonging to a group
+      responses:
+        "200": { description: GroupToggleResponse }
+  /api/v1/rules/import:
+    post:
+      summary: Import YAML/JSON rule pack from inline text or SSRF-checked URL
+      responses:
+        "200": { description: RuleImportResponse }
+  /api/v1/rules/export:
+    get:
+      summary: Export rules catalog as YAML
+      responses:
+        "200": { description: text/yaml }
+  /api/v1/subscriptions:
+    get:
+      summary: List configured cloud acceleration subscriptions
+      responses:
+        "200": { description: SubscriptionsResponse }
+    post:
+      summary: Create or update a cloud acceleration subscription
+      responses:
+        "200": { description: SubscriptionsResponse }
+  /api/v1/subscriptions/{id}:
+    patch:
+      summary: Partially update a subscription (URL, interval, SHA-256, Ed25519 key, enabled)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: SubscriptionsResponse }
+    delete:
+      summary: Delete a subscription and optionally remove its owned rules
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: removeRules
+          in: query
+          schema: { type: boolean, default: true }
+      responses:
+        "200": { description: SubscriptionsResponse }
+  /api/v1/subscriptions/{id}/preview:
+    post:
+      summary: Dry-run pull and cryptographic verification of a cloud subscription
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: SubscriptionPreviewResult }
+  /api/v1/subscriptions/{id}/sync:
+    post:
+      summary: Pull, verify, reconcile, and optionally apply a cloud subscription
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: SubscriptionSyncResult }
+  /api/v1/subscriptions/sync-all:
+    post:
+      summary: Synchronize all enabled cloud subscriptions sequentially
+      responses:
+        "200": { description: Array of SubscriptionSyncResult }
+  /api/v1/jobs:
+    get:
+      summary: List active and recent background jobs
+      responses:
+        "200": { description: Array of JobSnapshot }
+  /api/v1/jobs/{id}:
+    get:
+      summary: Inspect job status and report
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: JobSnapshot }
+  /api/v1/jobs/{id}/cancel:
+    post:
+      summary: Cancel a running job
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: JobSnapshot }
+  /api/v1/jobs/probe:
+    post:
+      summary: Launch async probe job
+      responses:
+        "202": { description: JobSnapshot }
+  /api/v1/jobs/health:
+    post:
+      summary: Launch async hosts health check job
+      responses:
+        "202": { description: JobSnapshot }
+  /api/v1/jobs/resolvers:
+    post:
+      summary: Launch async DNS resolver benchmark job
+      responses:
+        "202": { description: JobSnapshot }
+  /api/v1/apply/previews:
+    post:
+      summary: Generate an immutable preview plan before modifying hosts
+      responses:
+        "202": { description: JobSnapshot }
+  /api/v1/apply/previews/{planId}:
+    get:
+      summary: Retrieve a pending preview plan
+      parameters:
+        - name: planId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: ApplyPlan }
+  /api/v1/apply/previews/{planId}/commit:
+    post:
+      summary: Atomically commit a single-use preview plan to hosts
+      parameters:
+        - name: planId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: ApplyOutcome }
+  /api/v1/hosts/apply:
+    post:
+      summary: Probe and apply directly (serialized via MutationCoordinator)
+      responses:
+        "202": { description: JobSnapshot }
+  /api/v1/hosts/backups:
+    get:
+      summary: List timestamped hosts backups available for point-in-time rollback
+      responses:
+        "200": { description: Array of HostsBackupInfo }
+  /api/v1/hosts/restore:
+    post:
+      summary: Remove managed block or restore latest hosts backup
+      responses:
+        "200": { description: ApplyOutcome }
+  /api/v1/hosts/restore/{backupId}:
+    post:
+      summary: Restore a specific retained timestamped hosts backup
+      parameters:
+        - name: backupId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: ApplyOutcome }
+  /api/v1/proxy/start:
+    post:
+      summary: Start local anti-SNI reverse proxy
+      responses:
+        "200": { description: ProxyStatus }
+  /api/v1/proxy/stop:
+    post:
+      summary: Stop local anti-SNI reverse proxy
+      responses:
+        "200": { description: ProxyStatus }
+  /api/v1/proxy/restart:
+    post:
+      summary: Restart local anti-SNI reverse proxy
+      responses:
+        "200": { description: ProxyStatus }
+  /api/v1/ca/init:
+    post:
+      summary: Generate local Root CA keypair inside dataDir/ca
+      responses:
+        "200": { description: CAStatus }
+  /api/v1/ca/install:
+    post:
+      summary: Install local Root CA into OS trust store
+      responses:
+        "200": { description: CAStatus }
+  /api/v1/ca/remove:
+    post:
+      summary: Remove local Root CA from OS trust store
+      responses:
+        "200": { description: CAStatus }
+  /api/v1/redirect/install:
+    post:
+      summary: Install Linux loopback port-443 NAT redirect (iptables/ip6tables/nftables)
+      responses:
+        "200": { description: RedirectStatus }
+  /api/v1/redirect/remove:
+    post:
+      summary: Remove Linux loopback port-443 NAT redirect
+      responses:
+        "200": { description: RedirectStatus }
+  /api/v1/scheduler/start:
+    post:
+      summary: Start background refresh and health scheduler
+      responses:
+        "200": { description: SchedulerStatus }
+  /api/v1/scheduler/stop:
+    post:
+      summary: Stop background scheduler
+      responses:
+        "200": { description: SchedulerStatus }
+  /api/v1/cloudflare/status:
+    get:
+      summary: Inspect edge IP pool status
+      responses:
+        "200": { description: CloudflarePoolStatus }
+  /api/v1/cloudflare/refresh:
+    post:
+      summary: Force refresh of edge IP pool
+      responses:
+        "200": { description: CloudflarePoolStatus }
+  /api/v1/ip-update/status:
+    get:
+      summary: Inspect scheduled IP-list auto-update telemetry
+      responses:
+        "200": { description: IPAutoUpdateStatus }
+  /api/v1/ip-update/start:
+    post:
+      summary: Start scheduled IP-list auto-updater
+      responses:
+        "200": { description: IPAutoUpdateStatus }
+  /api/v1/ip-update/stop:
+    post:
+      summary: Stop scheduled IP-list auto-updater
+      responses:
+        "200": { description: IPAutoUpdateStatus }
+  /api/v1/ip-update/run:
+    post:
+      summary: Trigger one immediate IP-list update/probe attempt
+      responses:
+        "200": { description: IPAutoUpdateStatus }
+  /api/v1/locales:
+    get:
+      summary: List supported BCP-47 locales and active locale
+      responses:
+        "200": { description: LocalesResponse }
+  /api/v1/doctor:
+    get:
+      summary: Run localized read-only system diagnostics
+      parameters:
+        - name: lang
+          in: query
+          schema: { type: string }
+      responses:
+        "200": { description: DoctorReport }
+  /api/v1/logs:
+    get:
+      summary: Query recent structured daemon logs
+      responses:
+        "200": { description: Array of LogEntry }
+  /api/v1/audit:
+    get:
+      summary: Query recent structured privileged audit log entries
+      responses:
+        "200": { description: Array of AuditEntry }
+  /api/v1/support-bundle:
+    get:
+      summary: Export secret-redacted diagnostic support bundle
+      responses:
+        "200": { description: Redacted JSON support bundle }
+  /api/v1/metrics:
+    get:
+      summary: Prometheus / OpenMetrics exposition endpoint
+      responses:
+        "200": { description: text/plain OpenMetrics }
+  /api/v1/shutdown:
+    post:
+      summary: Trigger graceful Core daemon shutdown
+      responses:
+        "202": { description: Shutdown accepted }

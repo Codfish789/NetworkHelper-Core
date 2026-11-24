@@ -51,10 +51,11 @@ type ResolverConfig struct {
 
 // ControlConfig configures Core's control plane transports.
 type ControlConfig struct {
-	Listen        string `yaml:"listen" json:"listen"`
-	IPCPath       string `yaml:"ipcPath,omitempty" json:"ipcPath,omitempty"`
-	Secret        string `yaml:"secret,omitempty" json:"secret,omitempty"`
-	AllowExternal bool   `yaml:"allowExternal,omitempty" json:"allowExternal,omitempty"`
+	Listen           string `yaml:"listen" json:"listen"`
+	IPCPath          string `yaml:"ipcPath,omitempty" json:"ipcPath,omitempty"`
+	Secret           string `yaml:"secret,omitempty" json:"-"`
+	SecretConfigured bool   `yaml:"-" json:"secretConfigured,omitempty"`
+	AllowExternal    bool   `yaml:"allowExternal,omitempty" json:"allowExternal,omitempty"`
 }
 
 // ProbeConfig tunes multi-round DNS and endpoint probing.
@@ -97,13 +98,12 @@ type ScoreConfig struct {
 
 // HostsConfig configures system hosts file management.
 type HostsConfig struct {
-	Mode         string `yaml:"mode" json:"mode"` // ip | loopback
-	LoopbackIP   string `yaml:"loopbackIP" json:"loopbackIP"`
-	Tag          string `yaml:"tag" json:"tag"`
-	FlushDNS     bool   `yaml:"flushDns" json:"flushDns"`
-	FlushTimes   int    `yaml:"flushTimes" json:"flushTimes"`
-	FlushCommand string `yaml:"flushCommand,omitempty" json:"flushCommand,omitempty"`
-	Backup       bool   `yaml:"backup" json:"backup"`
+	Mode       string `yaml:"mode" json:"mode"` // ip | loopback
+	LoopbackIP string `yaml:"loopbackIP" json:"loopbackIP"`
+	Tag        string `yaml:"tag" json:"tag"`
+	FlushDNS   bool   `yaml:"flushDns" json:"flushDns"`
+	FlushTimes int    `yaml:"flushTimes" json:"flushTimes"`
+	Backup     bool   `yaml:"backup" json:"backup"`
 }
 
 // ProxyConfig configures the optional local MITM reverse proxy.
@@ -152,6 +152,9 @@ type Subscription struct {
 	UpdateIntervalSec int       `yaml:"updateIntervalSec" json:"updateIntervalSec"` // 0 = manual only
 	AutoApply         bool      `yaml:"autoApply" json:"autoApply"`                 // automatically apply local hosts/upstream changes after pull
 	GroupPrefix       string    `yaml:"groupPrefix,omitempty" json:"groupPrefix,omitempty"`
+	ExpectedSHA256    string    `yaml:"expectedSha256,omitempty" json:"expectedSha256,omitempty"`
+	Ed25519PublicKey  string    `yaml:"ed25519PublicKey,omitempty" json:"ed25519PublicKey,omitempty"`
+	Signature         string    `yaml:"signature,omitempty" json:"signature,omitempty"`
 	LastSyncAt        time.Time `yaml:"lastSyncAt,omitempty" json:"lastSyncAt,omitempty"`
 	LastSuccessAt     time.Time `yaml:"lastSuccessAt,omitempty" json:"lastSuccessAt,omitempty"`
 	NextSyncAt        time.Time `yaml:"nextSyncAt,omitempty" json:"nextSyncAt,omitempty"`
@@ -170,6 +173,22 @@ type SubscriptionPatch struct {
 	UpdateIntervalSec *int    `json:"updateIntervalSec,omitempty"`
 	AutoApply         *bool   `json:"autoApply,omitempty"`
 	GroupPrefix       *string `json:"groupPrefix,omitempty"`
+	ExpectedSHA256    *string `json:"expectedSha256,omitempty"`
+	Ed25519PublicKey  *string `json:"ed25519PublicKey,omitempty"`
+	Signature         *string `json:"signature,omitempty"`
+}
+
+// SubscriptionPreviewResult summarizes a dry-run diff before committing a cloud subscription sync.
+type SubscriptionPreviewResult struct {
+	SubscriptionID string    `json:"subscriptionId"`
+	SHA256         string    `json:"sha256"`
+	SignatureValid *bool     `json:"signatureValid,omitempty"`
+	IncomingRules  int       `json:"incomingRules"`
+	AddedIDs       []string  `json:"addedIds,omitempty"`
+	UpdatedIDs     []string  `json:"updatedIds,omitempty"`
+	RemovedIDs     []string  `json:"removedIds,omitempty"`
+	CustomIPsCount int       `json:"customIpsCount,omitempty"`
+	CheckedAt      time.Time `json:"checkedAt"`
 }
 
 // SubscriptionsResponse lists configured subscriptions and current store version.
@@ -265,10 +284,9 @@ type ConfigResponse struct {
 	Config  Config `json:"config"`
 }
 
-// ConfigPatchRequest applies partial or full updates to Core's configuration.
+// ConfigPatchRequest applies explicit allowlisted partial updates to Core's configuration.
 type ConfigPatchRequest struct {
 	ExpectedVersion *int64              `json:"expectedVersion,omitempty"`
-	Config          *Config             `json:"config,omitempty"`
 	Language        *string             `json:"language,omitempty"`
 	HostsOptimize   *bool               `json:"hostsOptimize,omitempty"`
 	SNIGuard        *bool               `json:"sniGuard,omitempty"`
@@ -725,6 +743,31 @@ type LocalesResponse struct {
 	Active     string       `json:"active"`
 	Default    string       `json:"default"`
 	Supported  []LocaleInfo `json:"supported"`
+}
+
+// HostsBackupInfo describes a stored hosts backup available for point-in-time rollback.
+type HostsBackupInfo struct {
+	ID         string    `json:"id"`
+	CreatedAt  time.Time `json:"createdAt"`
+	SizeBytes  int64     `json:"sizeBytes"`
+	EntryCount int       `json:"entryCount"`
+}
+
+// AuditEntry records a privileged operational mutation inside NetworkHelper-Core.
+type AuditEntry struct {
+	Timestamp time.Time      `json:"timestamp"`
+	Action    string         `json:"action"`
+	Actor     string         `json:"actor"`
+	Outcome   string         `json:"outcome"` // ok | error
+	Detail    string         `json:"detail,omitempty"`
+	Meta      map[string]any `json:"meta,omitempty"`
+}
+
+// SSETicketResponse returns a short-lived single-use SSE stream ticket so long-lived
+// bearer secrets never appear in browser EventSource URLs.
+type SSETicketResponse struct {
+	Ticket    string    `json:"ticket"`
+	ExpiresAt time.Time `json:"expiresAt"`
 }
 
 // Snapshot is the atomic full-state projection returned by GET /api/v1/snapshot.

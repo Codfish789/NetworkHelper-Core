@@ -1,0 +1,99 @@
+package netguard
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"testing"
+	"time"
+)
+
+func TestIsRoutablePublicIP(t *testing.T) {
+	allowed := []string{
+		"1.1.1.1",
+		"8.8.8.8",
+		"104.16.132.229",
+		"2606:4700:4700::1111",
+		"2001:4860:4860::8888",
+	}
+	for _, s := range allowed {
+		addr := netip.MustParseAddr(s)
+		if !IsRoutablePublicIP(addr) {
+			t.Fatalf("expected %s to be routable public IP", s)
+		}
+	}
+
+	blocked := []string{
+		"127.0.0.1",
+		"127.0.1.1",
+		"::1",
+		"0.0.0.0",
+		"::",
+		"10.0.0.1",
+		"172.16.0.5",
+		"192.168.1.1",
+		"169.254.169.254",
+		"fe80::1",
+		"fc00::1",
+		"100.64.0.1",
+		"198.18.0.1",
+		"192.0.2.1",
+		"224.0.0.1",
+		"255.255.255.255",
+		"2001:db8::1",
+		"::ffff:127.0.0.1",
+		"::ffff:169.254.169.254",
+	}
+	for _, s := range blocked {
+		addr := netip.MustParseAddr(s)
+		if IsRoutablePublicIP(addr) {
+			t.Fatalf("expected %s to be blocked as non-public IP", s)
+		}
+	}
+}
+
+func TestValidateOutboundURL(t *testing.T) {
+	if _, err := ValidateOutboundURL("https://example.com/pack.yaml", false); err != nil {
+		t.Fatalf("unexpected error for valid https URL: %v", err)
+	}
+	if _, err := ValidateOutboundURL("http://example.com/pack.yaml", false); err == nil {
+		t.Fatal("expected http scheme to be rejected when allowHTTP=false")
+	}
+	if _, err := ValidateOutboundURL("http://example.com/pack.yaml", true); err != nil {
+		t.Fatalf("expected http scheme allowed when allowHTTP=true: %v", err)
+	}
+	for _, bad := range []string{
+		"file:///etc/passwd",
+		"https://127.0.0.1/admin",
+		"https://169.254.169.254/latest/meta-data",
+		"https://localhost/api",
+		"https://user:pass@example.com/file",
+		"https://example.com/a\r\nb",
+	} {
+		if _, err := ValidateOutboundURL(bad, true); err == nil {
+			t.Fatalf("expected %q to be rejected", bad)
+		}
+	}
+}
+
+func TestSafeHTTPClientBlocksLoopbackByDefault(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	cli := NewSafeHTTPClient(2*time.Second, 3, true)
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL, nil)
+	if _, err := cli.Do(req); err == nil {
+		t.Fatal("expected SafeHTTPClient to block loopback request by default")
+	}
+
+	restore := SetAllowLoopbackForTesting(true)
+	defer restore()
+	resp, err := cli.Do(req)
+	if err != nil {
+		t.Fatalf("expected loopback allowed under explicit test override: %v", err)
+	}
+	_ = resp.Body.Close()
+}

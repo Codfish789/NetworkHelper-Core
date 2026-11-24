@@ -12,6 +12,10 @@ import (
 // Lock byte at a high sentinel offset so diagnostic metadata at offset 0 remains readable on Windows.
 const lockSentinelOffset = 0x7FFFFFFF
 
+func openLockFilePlatform(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+}
+
 func tryLockFile(f *os.File) (bool, error) {
 	ov := windows.Overlapped{Offset: lockSentinelOffset}
 	err := windows.LockFileEx(

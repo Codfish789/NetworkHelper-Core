@@ -62,12 +62,17 @@ func (s *SNIStrategy) AttemptOrder(realDomain string) []string {
 	return out
 }
 
+const maxSNICacheEntries = 512
+
 // RecordSuccess remembers a working SNI mode for realDomain under auto mode.
 func (s *SNIStrategy) RecordSuccess(realDomain, mode string) {
 	if s.mode != "auto" {
 		return
 	}
 	s.mu.Lock()
+	if len(s.cache) >= maxSNICacheEntries {
+		clear(s.cache)
+	}
 	s.cache[strings.ToLower(strings.TrimSpace(realDomain))] = mode
 	s.mu.Unlock()
 }

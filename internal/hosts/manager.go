@@ -155,6 +155,63 @@ func (m *Manager) RestoreLatestBackup(ctx context.Context) error {
 	return atomic.WriteFile(m.hostsPath, raw, 0)
 }
 
+// ListBackups returns metadata for all retained timestamped hosts backups (newest first).
+func (m *Manager) ListBackups(tag string) []v1.HostsBackupInfo {
+	paths := m.listBackups()
+	out := make([]v1.HostsBackupInfo, 0, len(paths))
+	for i := len(paths) - 1; i >= 0; i-- {
+		p := paths[i]
+		info, err := os.Stat(p)
+		if err != nil {
+			continue
+		}
+		entryCount := 0
+		if raw, rerr := os.ReadFile(p); rerr == nil && tag != "" {
+			if entries, perr := ParseManaged(raw, tag); perr == nil {
+				entryCount = len(entries)
+			}
+		}
+		out = append(out, v1.HostsBackupInfo{
+			ID:         filepath.Base(p),
+			CreatedAt:  info.ModTime().UTC(),
+			SizeBytes:  info.Size(),
+			EntryCount: entryCount,
+		})
+	}
+	return out
+}
+
+// RestoreBackupByID atomically restores a specific retained hosts backup identified by its safe filename ID.
+func (m *Manager) RestoreBackupByID(ctx context.Context, backupID string) error {
+	backupID = strings.TrimSpace(backupID)
+	if backupID == "" || strings.ContainsAny(backupID, `/\`) || backupID != filepath.Base(backupID) ||
+		!strings.HasPrefix(backupID, "hosts.orig-") || !strings.HasSuffix(backupID, ".bak") {
+		return fmt.Errorf("invalid backup ID %q", backupID)
+	}
+	h, err := lock.Acquire(ctx, m.lockPath(), lock.DefaultOptions())
+	if err != nil {
+		return err
+	}
+	defer h.Release()
+
+	target := filepath.Join(m.backupDirectory(), backupID)
+	info, err := os.Lstat(target)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return ErrNoBackup
+		}
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return fmt.Errorf("unsafe backup file %q", backupID)
+	}
+	raw, err := os.ReadFile(target)
+	if err != nil {
+		return fmt.Errorf("read backup %s: %w", backupID, err)
+	}
+	return atomic.WriteFile(m.hostsPath, raw, 0)
+}
+
 func (m *Manager) lockPath() string {
 	// Store lock in backupDir if configured to avoid permission/clutter issues inside /etc or System32.
 	if m.backupDir != "" {

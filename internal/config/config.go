@@ -100,7 +100,7 @@ func Default() v1.Config {
 			PreferFamily:         "dual",
 			ReuseWithinMinutes:   30,
 			CloudflareOptimize:   true,
-			CloudflareSource:     "https://raw.githubusercontent.com/XIU2/CloudflareSpeedTest/master/ip.txt",
+			CloudflareSource:     "https://www.cloudflare.com/ips-v4",
 			CloudflareCacheDays:  7,
 		},
 		Speed: v1.SpeedConfig{
@@ -447,16 +447,24 @@ func validateNormalized(c v1.Config) error {
 	return nil
 }
 
-// ResolveCADir resolves the effective absolute CA directory relative to dataDir.
+// ResolveCADir resolves the effective absolute CA directory strictly contained inside dataDir.
+// Absolute paths or parent-directory traversals outside dataDir are rejected and fall back to <dataDir>/ca.
 func ResolveCADir(dataDir string, c v1.Config) string {
+	baseAbs, err := filepath.Abs(dataDir)
+	if err != nil {
+		baseAbs = filepath.Clean(dataDir)
+	}
+	defaultCA := filepath.Join(baseAbs, "ca")
 	caDir := strings.TrimSpace(c.Proxy.CADir)
-	if caDir == "" {
-		return filepath.Join(dataDir, "ca")
+	if caDir == "" || filepath.IsAbs(caDir) || strings.HasPrefix(caDir, "/") || strings.HasPrefix(caDir, `\`) {
+		return defaultCA
 	}
-	if filepath.IsAbs(caDir) {
-		return filepath.Clean(caDir)
+	joined := filepath.Clean(filepath.Join(baseAbs, caDir))
+	rel, err := filepath.Rel(baseAbs, joined)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return defaultCA
 	}
-	return filepath.Join(dataDir, caDir)
+	return joined
 }
 
 // GenerateSecret returns a cryptographically random 32-byte hex control token.
@@ -510,7 +518,9 @@ func LoadFile(path string) (v1.Config, error) {
 func (s *Store) Snapshot() (v1.Config, int64) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return Clone(s.current), s.version
+	cp := Clone(s.current)
+	cp.Control.SecretConfigured = strings.TrimSpace(cp.Control.Secret) != ""
+	return cp, s.version
 }
 
 // Path returns the config.yaml file path.

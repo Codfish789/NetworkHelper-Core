@@ -126,7 +126,7 @@ func openLockFile(path string) (*os.File, error) {
 	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
 		return nil, fmt.Errorf("refusing symlink lock path %s", path)
 	}
-	return os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	return openLockFilePlatform(path)
 }
 
 func writeMetadata(f *os.File) {

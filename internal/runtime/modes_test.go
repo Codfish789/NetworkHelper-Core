@@ -90,21 +90,21 @@ func TestOperatingModesMatrix(t *testing.T) {
 
 	// Verify CandidatesForDomain ignores optimizedUpstreams in SNI Guard ONLY mode,
 	// and prioritizes optimizedUpstreams in Combined mode.
-	d.setOptimizedUpstreams(map[string][]string{"example.test": {"203.0.113.10"}})
+	d.setOptimizedUpstreams(map[string][]string{"example.test": {"104.16.132.10"}})
 	_, _, _, err = d.RuleStore().Upsert(ctx, v1.Rule{
 		ID:        "mode-test",
 		Name:      "Mode Test",
 		Group:     "Custom",
 		Enabled:   true,
 		Domains:   []string{"example.test"},
-		StaticIPs: []string{"198.51.100.20"},
+		StaticIPs: []string{"104.16.132.20"},
 	})
 	if err != nil {
 		t.Fatalf("upsert rule: %v", err)
 	}
 
 	candsSG, err := d.CandidatesForDomain(ctx, "example.test")
-	if err != nil || len(candsSG) == 0 || candsSG[0] != "198.51.100.20" {
+	if err != nil || len(candsSG) == 0 || candsSG[0] != "104.16.132.20" {
 		t.Fatalf("SNI Guard only should NOT use optimized upstreams; got %v err=%v", candsSG, err)
 	}
 
@@ -119,7 +119,7 @@ func TestOperatingModesMatrix(t *testing.T) {
 		t.Fatalf("expected combined effective mode")
 	}
 	candsCombined, err := d.CandidatesForDomain(ctx, "example.test")
-	if err != nil || len(candsCombined) < 2 || candsCombined[0] != "203.0.113.10" {
+	if err != nil || len(candsCombined) < 2 || candsCombined[0] != "104.16.132.10" {
 		t.Fatalf("Combined mode MUST prioritize fastest optimized upstream IP first; got %v err=%v", candsCombined, err)
 	}
 }

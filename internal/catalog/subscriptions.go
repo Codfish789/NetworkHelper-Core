@@ -2,14 +2,15 @@ package catalog
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/Codfish789/NetworkHelper-Core/internal/netguard"
 	"github.com/Codfish789/NetworkHelper-Core/internal/storage/atomic"
 	"github.com/Codfish789/NetworkHelper-Core/internal/storage/lock"
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
@@ -28,16 +29,26 @@ func ValidateSubscription(sub v1.Subscription) error {
 	if strings.ContainsAny(id, " \t\r\n#/\\:") {
 		return fmt.Errorf("subscription id %q contains illegal characters", id)
 	}
-	rawURL := strings.TrimSpace(sub.URL)
-	if !strings.HasPrefix(rawURL, "https://") && !strings.HasPrefix(rawURL, "http://") {
-		return fmt.Errorf("subscription %q url must use http:// or https://", id)
-	}
-	parsed, err := url.Parse(rawURL)
-	if err != nil || strings.TrimSpace(parsed.Host) == "" {
-		return fmt.Errorf("subscription %q has invalid url %q", id, rawURL)
+	if _, err := netguard.ValidateOutboundURL(sub.URL, true); err != nil {
+		return fmt.Errorf("subscription %q invalid url: %w", id, err)
 	}
 	if sub.UpdateIntervalSec < 0 {
 		return fmt.Errorf("subscription %q updateIntervalSec cannot be negative", id)
+	}
+	if exp := strings.TrimSpace(sub.ExpectedSHA256); exp != "" {
+		if b, err := hex.DecodeString(exp); err != nil || len(b) != 32 {
+			return fmt.Errorf("subscription %q expectedSha256 must be a 64-character hex string", id)
+		}
+	}
+	if pub := strings.TrimSpace(sub.Ed25519PublicKey); pub != "" {
+		if _, err := decodeKeyOrSig(pub, 32); err != nil {
+			return fmt.Errorf("subscription %q invalid ed25519PublicKey: %w", id, err)
+		}
+	}
+	if sig := strings.TrimSpace(sub.Signature); sig != "" {
+		if _, err := decodeKeyOrSig(sig, 64); err != nil {
+			return fmt.Errorf("subscription %q invalid signature: %w", id, err)
+		}
 	}
 	return nil
 }
@@ -50,6 +61,9 @@ func normalizeSubscription(sub *v1.Subscription) {
 	}
 	sub.URL = strings.TrimSpace(sub.URL)
 	sub.GroupPrefix = strings.TrimSpace(sub.GroupPrefix)
+	sub.ExpectedSHA256 = strings.ToLower(strings.TrimSpace(sub.ExpectedSHA256))
+	sub.Ed25519PublicKey = strings.TrimSpace(sub.Ed25519PublicKey)
+	sub.Signature = strings.TrimSpace(sub.Signature)
 }
 
 // SubscriptionStore manages transactional persistence of cloud subscription sources in subscriptions.yaml.
@@ -168,6 +182,15 @@ func (s *SubscriptionStore) Patch(ctx context.Context, id string, p v1.Subscript
 			}
 			if p.GroupPrefix != nil {
 				cur.GroupPrefix = *p.GroupPrefix
+			}
+			if p.ExpectedSHA256 != nil {
+				cur.ExpectedSHA256 = *p.ExpectedSHA256
+			}
+			if p.Ed25519PublicKey != nil {
+				cur.Ed25519PublicKey = *p.Ed25519PublicKey
+			}
+			if p.Signature != nil {
+				cur.Signature = *p.Signature
 			}
 			normalizeSubscription(&cur)
 			if err := ValidateSubscription(cur); err != nil {

@@ -25,6 +25,8 @@ type UpstreamResolver interface {
 	CandidatesForDomain(ctx context.Context, domain string) ([]string, error)
 }
 
+const maxTransportCache = 128
+
 // Server is a loopback-only local MITM HTTPS + optional HTTP reverse proxy.
 type Server struct {
 	mu               sync.Mutex
@@ -39,13 +41,15 @@ type Server struct {
 	upstreamPort     int // default 443; overridable in tests
 	upstreamHTTPPort int // default 80; overridable in tests
 
-	httpsLn     net.Listener
-	httpLn      net.Listener
-	connSem     chan struct{}
-	cancel      context.CancelFunc
-	wg          sync.WaitGroup
-	transportMu sync.Mutex
-	transports  map[string]*http.Transport
+	httpsLn        net.Listener
+	httpLn         net.Listener
+	connSem        chan struct{}
+	cancel         context.CancelFunc
+	wg             sync.WaitGroup
+	conns          sync.Map // net.Conn -> struct{} for immediate drain on Stop()
+	transportMu    sync.Mutex
+	transports     map[string]*http.Transport
+	transportOrder []string
 
 	startedAt       time.Time
 	restartRequired bool
@@ -183,6 +187,14 @@ func (s *Server) Stop() error {
 	if httpLn != nil {
 		_ = httpLn.Close()
 	}
+	// Force-close active connections so long-lived tunnels exit cleanly without goroutine leaks.
+	s.conns.Range(func(k, _ any) bool {
+		if c, ok := k.(net.Conn); ok {
+			_ = c.SetDeadline(time.Now().Add(-time.Second))
+			_ = c.Close()
+		}
+		return true
+	})
 
 	done := make(chan struct{})
 	go func() {
@@ -199,6 +211,7 @@ func (s *Server) Stop() error {
 		tr.CloseIdleConnections()
 		delete(s.transports, k)
 	}
+	s.transportOrder = nil
 	s.transportMu.Unlock()
 	return nil
 }
@@ -271,9 +284,11 @@ func (s *Server) acceptLoop(ctx context.Context, ln net.Listener, isHTTPS bool) 
 		}
 
 		s.activeConns.Add(1)
+		s.conns.Store(conn, struct{}{})
 		s.wg.Add(1)
 		go func(c net.Conn) {
 			defer func() {
+				s.conns.Delete(c)
 				_ = c.Close()
 				s.activeConns.Add(-1)
 				<-s.connSem
@@ -383,14 +398,24 @@ func (s *Server) serveHTTP1OverConn(ctx context.Context, conn net.Conn, br *bufi
 		if host == "" {
 			host = tlsSNI
 		}
-		if scheme == "http" {
-			s.httpRequests.Add(1)
+		if scheme == "https" {
+			s.httpsRequests.Add(1)
+			// Enforce TLS SNI == HTTP Host parity so clients cannot smuggle non-allowlisted
+			// targets over an allowlisted TLS session.
+			if tlsSNI != "" && !strings.EqualFold(host, tlsSNI) {
+				_, _ = io.WriteString(conn, "HTTP/1.1 421 Misdirected Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+				return
+			}
 			if !s.allowlist.Allowed(host) {
 				_, _ = io.WriteString(conn, "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
 				return
 			}
 		} else {
-			s.httpsRequests.Add(1)
+			s.httpRequests.Add(1)
+			if !s.allowlist.Allowed(host) {
+				_, _ = io.WriteString(conn, "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+				return
+			}
 		}
 
 		// WebSocket / protocol upgrades bypass http.Transport and bridge raw streams.
@@ -407,6 +432,7 @@ func (s *Server) serveHTTP1OverConn(ctx context.Context, conn net.Conn, br *bufi
 		if req.Host != "" {
 			outReq.Host = req.Host
 		}
+		stripHopByHopHeaders(outReq.Header)
 
 		resp, err := tr.RoundTrip(outReq)
 		if err != nil {
@@ -461,6 +487,15 @@ func (s *Server) transportForHost(host, scheme string) *http.Transport {
 	if tr, ok := s.transports[key]; ok {
 		return tr
 	}
+	// Bounded LRU eviction to prevent unbounded memory/socket growth.
+	for len(s.transports) >= maxTransportCache && len(s.transportOrder) > 0 {
+		oldest := s.transportOrder[0]
+		s.transportOrder = s.transportOrder[1:]
+		if oldTr, ok := s.transports[oldest]; ok {
+			oldTr.CloseIdleConnections()
+			delete(s.transports, oldest)
+		}
+	}
 	tr := &http.Transport{
 		MaxIdleConns:          32,
 		MaxIdleConnsPerHost:   16,
@@ -480,7 +515,36 @@ func (s *Server) transportForHost(host, scheme string) *http.Transport {
 		},
 	}
 	s.transports[key] = tr
+	s.transportOrder = append(s.transportOrder, key)
 	return tr
+}
+
+var hopByHopHeaders = []string{
+	"Connection",
+	"Proxy-Connection",
+	"Keep-Alive",
+	"Proxy-Authenticate",
+	"Proxy-Authorization",
+	"Te",
+	"Trailer",
+	"Transfer-Encoding",
+	"Upgrade",
+}
+
+func stripHopByHopHeaders(h http.Header) {
+	if h == nil {
+		return
+	}
+	for _, connVal := range h.Values("Connection") {
+		for _, field := range strings.Split(connVal, ",") {
+			if f := strings.TrimSpace(field); f != "" {
+				h.Del(f)
+			}
+		}
+	}
+	for _, hdr := range hopByHopHeaders {
+		h.Del(hdr)
+	}
 }
 
 func (s *Server) dialUpstreamTCP(ctx context.Context, domain string, port int) (net.Conn, string, error) {

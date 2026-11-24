@@ -2,7 +2,9 @@ package control
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Codfish789/NetworkHelper-Core/internal/config"
@@ -18,29 +21,47 @@ import (
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
 )
 
+const (
+	sseTicketTTL     = 30 * time.Second
+	maxActiveTickets = 64
+)
+
 // Server exposes NetworkHelper-Core's Control API v1 over HTTP/1.1 + SSE.
 // The exact same handler can be attached to Loopback TCP, Unix Domain Sockets, and Windows Named Pipes.
 type Server struct {
-	daemon        *runtime.Daemon
-	secret        string
-	allowExternal bool
-	mux           *http.ServeMux
+	daemon         *runtime.Daemon
+	secret         string
+	allowExternal  bool
+	allowedOrigins map[string]bool
+	mux            *http.ServeMux
+
+	ticketMu sync.Mutex
+	tickets  map[string]time.Time
 }
 
 // Options configures the Control Plane Server.
 type Options struct {
-	Daemon        *runtime.Daemon
-	Secret        string
-	AllowExternal bool
+	Daemon         *runtime.Daemon
+	Secret         string
+	AllowExternal  bool
+	AllowedOrigins []string
 }
 
 // NewServer constructs a Control API v1 HTTP/SSE handler.
 func NewServer(opts Options) *Server {
+	ao := make(map[string]bool, len(opts.AllowedOrigins))
+	for _, o := range opts.AllowedOrigins {
+		if t := strings.TrimSpace(o); t != "" {
+			ao[t] = true
+		}
+	}
 	s := &Server{
-		daemon:        opts.Daemon,
-		secret:        strings.TrimSpace(opts.Secret),
-		allowExternal: opts.AllowExternal,
-		mux:           http.NewServeMux(),
+		daemon:         opts.Daemon,
+		secret:         strings.TrimSpace(opts.Secret),
+		allowExternal:  opts.AllowExternal,
+		allowedOrigins: ao,
+		mux:            http.NewServeMux(),
+		tickets:        make(map[string]time.Time),
 	}
 	s.registerRoutes()
 	return s
@@ -55,7 +76,7 @@ func (s *Server) Handler() http.Handler {
 func (s *Server) HandlerIPC() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if s.secret != "" && r.URL.Path != "/api/v1/healthz" {
-			if !s.validBearer(r) {
+			if !s.validAuth(r) {
 				writeAPIError(w, v1.NewAPIError(v1.ErrCodeUnauthorized, "missing or invalid bearer token", false, nil))
 				return
 			}
@@ -83,16 +104,16 @@ func (s *Server) serveWithSecurity(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 2. Origin / Referer protection for browser callers (CORS preflight support for local Tauri/WebUI).
+	// 2. Origin / Referer protection for browser callers (strict same-host or explicit allowlist; no wildcard ports).
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin != "" {
-		if !isAllowedLocalOrigin(origin) {
+		if !s.isAllowedOrigin(origin, r.Host) {
 			writeAPIError(w, v1.NewAPIError(v1.ErrCodeForbidden, "cross-origin request rejected", false, nil))
 			return
 		}
 		w.Header().Set("Access-Control-Allow-Origin", origin)
 		w.Header().Set("Vary", "Origin")
-		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-NH-Control, Last-Event-ID")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept-Language, X-NH-Control, Last-Event-ID")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -105,8 +126,8 @@ func (s *Server) serveWithSecurity(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 3. Constant-time Bearer token check when secret is configured.
-	if s.secret != "" && !s.validBearer(r) {
+	// 3. Constant-time Bearer token (or single-use SSE ticket) check when secret is configured.
+	if s.secret != "" && !s.validAuth(r) {
 		writeAPIError(w, v1.NewAPIError(v1.ErrCodeUnauthorized, "missing or invalid bearer token", false, nil))
 		return
 	}
@@ -114,7 +135,7 @@ func (s *Server) serveWithSecurity(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r)
 }
 
-func (s *Server) validBearer(r *http.Request) bool {
+func (s *Server) validAuth(r *http.Request) bool {
 	auth := strings.TrimSpace(r.Header.Get("Authorization"))
 	if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
 		tok := strings.TrimSpace(auth[7:])
@@ -122,18 +143,61 @@ func (s *Server) validBearer(r *http.Request) bool {
 			return true
 		}
 	}
-	// Allow query token ONLY for EventSource SSE streams where browsers cannot set Authorization headers.
+	// For browser EventSource SSE streams, accept ONLY short-lived single-use tickets (?ticket=),
+	// never long-lived bearer secrets in URL query parameters.
 	if r.URL.Path == "/api/v1/events" && r.Method == http.MethodGet {
-		qTok := strings.TrimSpace(r.URL.Query().Get("token"))
-		if qTok != "" && subtle.ConstantTimeCompare([]byte(qTok), []byte(s.secret)) == 1 {
-			return true
+		if ticket := strings.TrimSpace(r.URL.Query().Get("ticket")); ticket != "" {
+			return s.consumeSSETicket(ticket)
 		}
 	}
 	return false
 }
 
-func isAllowedLocalOrigin(origin string) bool {
+func (s *Server) issueSSETicket() v1.SSETicketResponse {
+	var raw [24]byte
+	_, _ = rand.Read(raw[:])
+	tok := hex.EncodeToString(raw[:])
+	now := time.Now().UTC()
+	exp := now.Add(sseTicketTTL)
+
+	s.ticketMu.Lock()
+	for k, t := range s.tickets {
+		if now.After(t) {
+			delete(s.tickets, k)
+		}
+	}
+	for len(s.tickets) >= maxActiveTickets {
+		for k := range s.tickets {
+			delete(s.tickets, k)
+			break
+		}
+	}
+	s.tickets[tok] = exp
+	s.ticketMu.Unlock()
+
+	return v1.SSETicketResponse{
+		Ticket:    tok,
+		ExpiresAt: exp,
+	}
+}
+
+func (s *Server) consumeSSETicket(ticket string) bool {
+	now := time.Now().UTC()
+	s.ticketMu.Lock()
+	defer s.ticketMu.Unlock()
+	exp, ok := s.tickets[ticket]
+	if !ok {
+		return false
+	}
+	delete(s.tickets, ticket)
+	return !now.After(exp)
+}
+
+func (s *Server) isAllowedOrigin(origin, reqHost string) bool {
 	if origin == "tauri://localhost" || origin == "http://tauri.localhost" || origin == "https://tauri.localhost" {
+		return true
+	}
+	if s.allowedOrigins[origin] {
 		return true
 	}
 	u, err := url.Parse(origin)
@@ -143,7 +207,11 @@ func isAllowedLocalOrigin(origin string) bool {
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return false
 	}
-	return config.IsLoopbackHost(u.Hostname())
+	// Only permit exact same host:port origin as this control listener (no wildcard arbitrary localhost ports).
+	if reqHost != "" && strings.EqualFold(u.Host, reqHost) {
+		return true
+	}
+	return false
 }
 
 func isMutatingMethod(m string) bool {

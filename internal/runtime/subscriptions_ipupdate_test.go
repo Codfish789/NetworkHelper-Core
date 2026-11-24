@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,24 +13,32 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Codfish789/NetworkHelper-Core/internal/netguard"
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
 )
 
+func freeLoopbackAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("allocate free port: %v", err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	return addr
+}
+
 func TestSubscriptionPullReconcileAndAutoApply(t *testing.T) {
+	restore := netguard.SetAllowLoopbackForTesting(true)
+	defer restore()
+
 	dir := t.TempDir()
 	hostsFile := filepath.Join(dir, "hosts")
 	if err := os.WriteFile(hostsFile, []byte("127.0.0.1 localhost\n"), 0o644); err != nil {
 		t.Fatalf("seed hosts: %v", err)
 	}
 
-	// Start a local TCP listener so Hosts Optimize TCP probe succeeds deterministically offline.
-	tcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer tcpSrv.Close()
-	_, portStr, _ := strings.Cut(strings.TrimPrefix(tcpSrv.URL, "http://"), ":")
-
-	// Versioned mock cloud configuration endpoint with ETag support.
+	// Versioned mock cloud configuration endpoint with ETag support (using valid public IPs).
 	var cloudVersion atomic.Int32
 	cloudVersion.Store(1)
 	var requestCount atomic.Int32
@@ -46,7 +55,7 @@ func TestSubscriptionPullReconcileAndAutoApply(t *testing.T) {
 		w.Header().Set("ETag", etag)
 		w.Header().Set("Content-Type", "application/yaml")
 		if ver == 1 {
-			fmt.Fprintf(w, `name: Cloud Pack V1
+			fmt.Fprint(w, `name: Cloud Pack V1
 cloudflareCustomIPs:
   - 104.16.200.10
 rules:
@@ -55,18 +64,16 @@ rules:
     group: Edge
     enabled: true
     domains: [alpha.cloud.test]
-    staticIPs: [127.0.0.1]
-    port: %s
+    staticIPs: [104.16.200.10]
   - id: cloud-beta
     name: Cloud Beta
     group: Edge
     enabled: true
     domains: [beta.cloud.test]
-    staticIPs: [127.0.0.1]
-    port: %s
-`, portStr, portStr)
+    staticIPs: [104.16.200.11]
+`)
 		} else {
-			fmt.Fprintf(w, `name: Cloud Pack V2
+			fmt.Fprint(w, `name: Cloud Pack V2
 cloudflareCustomIPs:
   - 104.16.200.20
 rules:
@@ -75,9 +82,8 @@ rules:
     group: Edge
     enabled: true
     domains: [gamma.cloud.test]
-    staticIPs: [127.0.0.1]
-    port: %s
-`, portStr)
+    staticIPs: [104.16.200.20]
+`)
 		}
 	}))
 	defer cloudSrv.Close()
@@ -93,17 +99,26 @@ rules:
 	defer d.Close(context.Background())
 	ctx := context.Background()
 
-	// Disable TLS check & DNS flush in offline unit test and disable unrelated built-in rules so apply only touches test rules.
-	cfg, _ := d.ConfigStore().Snapshot()
-	cfg.Probe.TLSCheck = false
-	cfg.Probe.ICMP = false
-	cfg.Probe.Samples = 1
-	cfg.Probe.Rounds = 1
-	cfg.Hosts.FlushDNS = false
-	cfg.IPAutoUpdate.Enabled = false
-	if _, err := d.UpdateConfig(ctx, v1.ConfigPatchRequest{Config: &cfg}); err != nil {
-		t.Fatalf("UpdateConfig: %v", err)
+	// Configure SNI Guard mode (deterministic offline loopback apply) on an ephemeral proxy port
+	// and disable unrelated built-in rules so apply only touches test rules.
+	proxyAddr := freeLoopbackAddr(t)
+	if _, _, err := d.ConfigStore().Update(ctx, nil, func(c *v1.Config) error {
+		c.Modes.HostsOptimize = false
+		c.Modes.SNIGuard = true
+		c.Hosts.Mode = "loopback"
+		c.Hosts.FlushDNS = false
+		c.Proxy.Listen = proxyAddr
+		c.Proxy.HTTPListen = "off"
+		c.IPAutoUpdate.Enabled = false
+		return nil
+	}); err != nil {
+		t.Fatalf("ConfigStore.Update: %v", err)
 	}
+	d.IPUpdater().Stop()
+	if err := d.StartProxy(); err != nil {
+		t.Fatalf("StartProxy: %v", err)
+	}
+
 	allRules, _, _ := d.RuleStore().Snapshot()
 	for _, r := range allRules {
 		if r.Enabled {
@@ -118,7 +133,7 @@ rules:
 		Group:     "User",
 		Enabled:   false,
 		Domains:   []string{"user.local.test"},
-		StaticIPs: []string{"127.0.0.1"},
+		StaticIPs: []string{"1.1.1.1"},
 	}); err != nil {
 		t.Fatalf("upsert user rule: %v", err)
 	}
@@ -210,6 +225,9 @@ rules:
 }
 
 func TestIPAutoUpdateIntervalAttemptsAndCustomFeeds(t *testing.T) {
+	restore := netguard.SetAllowLoopbackForTesting(true)
+	defer restore()
+
 	dir := t.TempDir()
 	hostsFile := filepath.Join(dir, "hosts")
 	if err := os.WriteFile(hostsFile, []byte("127.0.0.1 localhost\n"), 0o644); err != nil {
@@ -220,7 +238,7 @@ func TestIPAutoUpdateIntervalAttemptsAndCustomFeeds(t *testing.T) {
 	feedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		feedHits.Add(1)
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("# custom edge feed\n104.18.10.1\n104.18.10.2:443\n172.64.200.0/24\n"))
+		_, _ = w.Write([]byte("# custom edge feed\n104.18.10.1\n104.18.10.2:443\n172.64.200.0/24\n127.0.0.1\n169.254.169.254\n"))
 	}))
 	defer feedSrv.Close()
 

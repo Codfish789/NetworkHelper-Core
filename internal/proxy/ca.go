@@ -106,13 +106,27 @@ func InspectCA(ctx context.Context, caDir string, cfg v1.ProxyConfig) v1.CAStatu
 }
 
 // LoadCA reads and strictly validates an existing CA cert+key pair without modifying disk.
+// Symlinks, non-regular files, and insecure private key permissions are rejected fail-closed.
 func LoadCA(caDir string) (*CAPair, error) {
 	certPath, keyPath := CAPaths(caDir)
-	certPEM, err := os.ReadFile(certPath)
+	certInfo, err := os.Lstat(certPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, ErrCANotInitialized
 		}
+		return nil, fmt.Errorf("stat CA cert: %w", err)
+	}
+	if certInfo.Mode()&os.ModeSymlink != 0 || !certInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("CA cert path %s is not a regular file", certPath)
+	}
+	if err := atomic.CheckPrivateFile(keyPath); err != nil {
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("read CA key: %w", err)
+		}
+		return nil, fmt.Errorf("unsafe CA private key %s: %w", keyPath, err)
+	}
+	certPEM, err := os.ReadFile(certPath)
+	if err != nil {
 		return nil, fmt.Errorf("read CA cert: %w", err)
 	}
 	keyPEM, err := os.ReadFile(keyPath)

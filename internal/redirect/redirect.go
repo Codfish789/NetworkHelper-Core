@@ -16,7 +16,8 @@ func ParseTarget(cfg v1.Config) (loopbackIP string, targetPort int, needed bool,
 	if loopbackIP == "" {
 		loopbackIP = "127.0.0.1"
 	}
-	if net.ParseIP(loopbackIP) == nil {
+	parsedIP := net.ParseIP(loopbackIP)
+	if parsedIP == nil || !parsedIP.IsLoopback() {
 		return "", 0, false, fmt.Errorf("invalid loopbackIP %q", loopbackIP)
 	}
 	_, portStr, err := net.SplitHostPort(cfg.Proxy.Listen)
@@ -27,11 +28,15 @@ func ParseTarget(cfg v1.Config) (loopbackIP string, targetPort int, needed bool,
 	if err != nil || port <= 0 || port > 65535 {
 		return "", 0, false, fmt.Errorf("invalid proxy port %q", portStr)
 	}
-	return loopbackIP, port, cfg.Hosts.Mode == "loopback" && port != 443, nil
+	return parsedIP.String(), port, (cfg.Modes.SNIGuard || cfg.Hosts.Mode == "loopback") && port != 443, nil
 }
 
-// CommandString renders the canonical Linux iptables OUTPUT NAT command for documentation/hints.
+// CommandString renders the canonical Linux firewall redirect command (IPv4 or IPv6) for documentation/hints.
 func CommandString(loopbackIP string, targetPort int) string {
+	ip := net.ParseIP(strings.TrimSpace(loopbackIP))
+	if ip != nil && ip.To4() == nil {
+		return fmt.Sprintf("ip6tables -t nat -A OUTPUT -d %s/128 -p tcp --dport 443 -j REDIRECT --to-ports %d", ip.String(), targetPort)
+	}
 	return fmt.Sprintf("iptables -t nat -A OUTPUT -d %s/32 -p tcp --dport 443 -j REDIRECT --to-ports %d", loopbackIP, targetPort)
 }
 

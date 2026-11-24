@@ -9,10 +9,12 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/Codfish789/NetworkHelper-Core/internal/netguard"
 	"github.com/Codfish789/NetworkHelper-Core/internal/storage/atomic"
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
 )
@@ -187,24 +189,16 @@ func (p *CloudflarePool) RefreshWithFeeds(ctx context.Context, cfg v1.ProbeConfi
 	return st.PoolSize, warnings, nil
 }
 
-// SanitizeCustomIPs normalizes user-supplied IP / ip:port strings (IPv4 & IPv6) and deduplicates them.
+// SanitizeCustomIPs normalizes user-supplied IP / ip:port strings (IPv4 & IPv6),
+// rejects non-public/loopback/private/link-local addresses, and deduplicates them.
 func SanitizeCustomIPs(raw []string) []string {
 	seen := map[string]bool{}
 	var out []string
 	for _, item := range raw {
-		s := strings.TrimSpace(item)
-		if s == "" {
+		norm, ok := netguard.ParseRoutablePublicIP(item)
+		if !ok {
 			continue
 		}
-		if host, _, err := net.SplitHostPort(s); err == nil {
-			s = host
-		}
-		s = strings.Trim(s, "[]")
-		addr, err := netip.ParseAddr(s)
-		if err != nil {
-			continue
-		}
-		norm := addr.Unmap().String()
 		if !seen[norm] {
 			seen[norm] = true
 			out = append(out, norm)
@@ -240,8 +234,13 @@ func (p *CloudflarePool) snapshotDynamicIPs() (extra []string, sub []string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	extra = append([]string(nil), p.extraFeedIPs...)
-	for _, list := range p.subIPs {
-		sub = append(sub, list...)
+	keys := make([]string, 0, len(p.subIPs))
+	for k := range p.subIPs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		sub = append(sub, p.subIPs[k]...)
 	}
 	return extra, sub
 }
@@ -251,9 +250,14 @@ func (p *CloudflarePool) Status(cfg v1.ProbeConfig) v1.CloudflarePoolStatus {
 	p.mu.Lock()
 	base := append([]string(nil), p.baseIPs...)
 	extra := append([]string(nil), p.extraFeedIPs...)
+	keys := make([]string, 0, len(p.subIPs))
+	for k := range p.subIPs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
 	var sub []string
-	for _, list := range p.subIPs {
-		sub = append(sub, list...)
+	for _, k := range keys {
+		sub = append(sub, p.subIPs[k]...)
 	}
 	origin := p.origin
 	updated := p.updatedAt
@@ -368,14 +372,18 @@ func (p *CloudflarePool) storeMem(ips []string, origin string, updatedAt time.Ti
 }
 
 func fetchBoundedText(ctx context.Context, rawURL string, limit int64) (string, error) {
+	if _, err := netguard.ValidateOutboundURL(rawURL, true); err != nil {
+		return "", err
+	}
 	reqCtx, cancel := context.WithTimeout(ctx, cfFetchTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, strings.TrimSpace(rawURL), nil)
 	if err != nil {
 		return "", err
 	}
 	req.Header.Set("User-Agent", "NetworkHelper-Core/1.0")
-	resp, err := (&http.Client{Timeout: cfFetchTimeout}).Do(req)
+	cli := netguard.NewSafeHTTPClient(cfFetchTimeout, 4, true)
+	resp, err := cli.Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -393,7 +401,7 @@ func fetchBoundedText(ctx context.Context, rawURL string, limit int64) (string, 
 	return string(body), nil
 }
 
-// sampleCIDRList deterministically samples spread-out edge IPs across CIDR blocks or explicit IPs.
+// sampleCIDRList deterministically samples spread-out globally routable edge IPs across CIDR blocks or explicit IPs.
 func sampleCIDRList(text string, maxCount int) []string {
 	var buckets [][]string
 	sc := bufio.NewScanner(strings.NewReader(text))
@@ -409,7 +417,9 @@ func sampleCIDRList(text string, maxCount int) []string {
 			line = strings.Trim(host, "[]")
 		}
 		if addr, err := netip.ParseAddr(line); err == nil {
-			buckets = append(buckets, []string{addr.Unmap().String()})
+			if netguard.IsRoutablePublicIP(addr) {
+				buckets = append(buckets, []string{addr.Unmap().String()})
+			}
 			continue
 		}
 		prefix, err := netip.ParsePrefix(line)
@@ -429,7 +439,7 @@ func sampleCIDRList(text string, maxCount int) []string {
 					cand[3] = base[3] | (off & ((1 << (32 - bits)) - 1))
 				}
 				a := netip.AddrFrom4(cand)
-				if prefix.Contains(a) {
+				if prefix.Contains(a) && netguard.IsRoutablePublicIP(a) {
 					ips = append(ips, a.String())
 				}
 			}

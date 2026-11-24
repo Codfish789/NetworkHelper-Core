@@ -12,7 +12,10 @@ import (
 )
 
 func platformInspectSystemTrust(ctx context.Context, pair *CAPair) (trusted bool, untrusted bool, detail string) {
-	// Query both LocalMachine/CurrentUser Root AND Disallowed (Untrusted) stores by exact SHA-256 thumbprint/raw match.
+	psBin, err := platform.ResolveSystemBinary("powershell")
+	if err != nil {
+		return false, false, fmt.Sprintf("Windows store query unavailable: %v", err)
+	}
 	fp := strings.ToUpper(pair.Fingerprint)
 	script := fmt.Sprintf(`
 $target = '%s'
@@ -36,7 +39,7 @@ $disCU  = Has-Cert 'Disallowed' 'CurrentUser'
 Write-Output ("ROOT=" + ($rootLM -or $rootCU) + ";DISALLOWED=" + ($disLM -or $disCU))
 `, fp)
 
-	out, err := platform.RunCommand(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command", script)
+	out, err := platform.RunCommand(ctx, psBin, "-NoProfile", "-NonInteractive", "-Command", script)
 	if err != nil {
 		return false, false, fmt.Sprintf("Windows store query failed: %v", err)
 	}
@@ -52,7 +55,11 @@ Write-Output ("ROOT=" + ($rootLM -or $rootCU) + ";DISALLOWED=" + ($disLM -or $di
 }
 
 func platformInstallSystemTrust(ctx context.Context, pair *CAPair) error {
-	out, err := platform.RunCommand(ctx, "certutil", "-addstore", "-f", "Root", pair.CertPath)
+	certutilBin, err := platform.ResolveSystemBinary("certutil")
+	if err != nil {
+		return fmt.Errorf("resolve certutil.exe: %w", err)
+	}
+	out, err := platform.RunCommand(ctx, certutilBin, "-addstore", "-f", "Root", pair.CertPath)
 	if err != nil {
 		return fmt.Errorf("Windows certutil install failed (Administrator privileges required): %w (%s)", err, strings.TrimSpace(out))
 	}
@@ -60,11 +67,15 @@ func platformInstallSystemTrust(ctx context.Context, pair *CAPair) error {
 }
 
 func platformRemoveSystemTrust(ctx context.Context, pair *CAPair) error {
-	// Remove by certificate serial/fingerprint match across LocalMachine Root.
+	psBin, err := platform.ResolveSystemBinary("powershell")
+	if err != nil {
+		return fmt.Errorf("resolve powershell.exe: %w", err)
+	}
 	fp := strings.ToUpper(pair.Fingerprint)
 	script := fmt.Sprintf(`
 $target = '%s'
 $removed = 0
+$errs = @()
 foreach ($loc in @('LocalMachine', 'CurrentUser')) {
   try {
     $s = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root', $loc)
@@ -77,11 +88,17 @@ foreach ($loc in @('LocalMachine', 'CurrentUser')) {
     }
     foreach ($c in $toDel) { $s.Remove($c); $removed++ }
     $s.Close()
-  } catch {}
+  } catch {
+    $errs += ("$loc: " + $_.Exception.Message)
+  }
 }
 Write-Output "REMOVED=$removed"
+if ($removed -eq 0 -and $errs.Count -gt 0) {
+  Write-Error ($errs -join '; ')
+  exit 1
+}
 `, fp)
-	out, err := platform.RunCommand(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command", script)
+	out, err := platform.RunCommand(ctx, psBin, "-NoProfile", "-NonInteractive", "-Command", script)
 	if err != nil {
 		return fmt.Errorf("Windows CA removal failed: %w (%s)", err, strings.TrimSpace(out))
 	}

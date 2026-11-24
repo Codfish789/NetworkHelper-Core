@@ -17,8 +17,9 @@ import (
 )
 
 const (
-	pipeRejectRemoteClients = 0x00000008
 	pipeBufferSize          = 64 * 1024
+	pipeRejectRemoteClients = 0x00000008 // PIPE_REJECT_REMOTE_CLIENTS
+	pipeFirstPipeInstance   = 0x00080000 // FILE_FLAG_FIRST_PIPE_INSTANCE
 )
 
 type pipeAddr string
@@ -31,12 +32,15 @@ type namedPipeListener struct {
 	nameUTF16  *uint16
 	sd         *windows.SECURITY_DESCRIPTOR
 	closeEvent windows.Handle
-	closed     atomic.Bool
-	mu         sync.Mutex
+
+	mu            sync.Mutex
+	closed        bool
+	firstCreated  bool
+	activeAccepts sync.WaitGroup
 }
 
-// ListenIPC creates a hardened Windows Named Pipe restricted by SDDL DACL to
-// LocalSystem, Administrators, and the owning user SID, rejecting remote clients.
+// ListenIPC creates a Windows Named Pipe listener restricted to SYSTEM, Administrators, and current Owner,
+// blocking remote SMB clients and enforcing FILE_FLAG_FIRST_PIPE_INSTANCE on initial bind to prevent pipe squatting.
 func ListenIPC(pipePath string) (net.Listener, error) {
 	pipePath = strings.TrimSpace(pipePath)
 	if !strings.HasPrefix(strings.ToLower(pipePath), `\\.\pipe\`) {
@@ -60,16 +64,27 @@ func ListenIPC(pipePath string) (net.Listener, error) {
 		sd:         sd,
 		closeEvent: closeEv,
 	}
+	// Pre-create and validate the first pipe instance immediately so squatting/conflicts fail fast in ListenIPC.
+	h, err := ln.createInstance(true)
+	if err != nil {
+		_ = windows.CloseHandle(closeEv)
+		return nil, err
+	}
+	_ = windows.CloseHandle(h)
+	ln.firstCreated = false // Next Accept creates the live first instance cleanly if none exist, or standard instance.
 	return ln, nil
 }
 
-func (l *namedPipeListener) createInstance() (windows.Handle, error) {
+func (l *namedPipeListener) createInstance(first bool) (windows.Handle, error) {
 	sa := windows.SecurityAttributes{
 		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
 		SecurityDescriptor: l.sd,
 		InheritHandle:      0,
 	}
 	openMode := uint32(windows.PIPE_ACCESS_DUPLEX | windows.FILE_FLAG_OVERLAPPED)
+	if first {
+		openMode |= pipeFirstPipeInstance
+	}
 	pipeMode := uint32(windows.PIPE_TYPE_BYTE | windows.PIPE_READMODE_BYTE | windows.PIPE_WAIT | pipeRejectRemoteClients)
 	h, err := windows.CreateNamedPipe(
 		l.nameUTF16,
@@ -88,10 +103,19 @@ func (l *namedPipeListener) createInstance() (windows.Handle, error) {
 }
 
 func (l *namedPipeListener) Accept() (net.Conn, error) {
-	if l.closed.Load() {
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
 		return nil, net.ErrClosed
 	}
-	h, err := l.createInstance()
+	first := !l.firstCreated
+	l.firstCreated = true
+	l.activeAccepts.Add(1)
+	closeEv := l.closeEvent
+	l.mu.Unlock()
+	defer l.activeAccepts.Done()
+
+	h, err := l.createInstance(first)
 	if err != nil {
 		return nil, err
 	}
@@ -111,20 +135,20 @@ func (l *namedPipeListener) Accept() (net.Conn, error) {
 			_ = windows.CloseHandle(h)
 			return nil, err
 		}
-		handles := []windows.Handle{ev, l.closeEvent}
+		handles := []windows.Handle{ev, closeEv}
 		waitRes, werr := windows.WaitForMultipleObjects(handles, false, windows.INFINITE)
 		if werr != nil {
-			_ = windows.CancelIoEx(h, &ov)
+			cancelAndWaitOverlapped(h, &ov)
 			_ = windows.CloseHandle(h)
 			return nil, werr
 		}
-		if waitRes == windows.WAIT_OBJECT_0+1 || l.closed.Load() {
-			_ = windows.CancelIoEx(h, &ov)
+		if waitRes == windows.WAIT_OBJECT_0+1 {
+			cancelAndWaitOverlapped(h, &ov)
 			_ = windows.CloseHandle(h)
 			return nil, net.ErrClosed
 		}
 		var transferred uint32
-		if gerr := windows.GetOverlappedResult(h, &ov, &transferred, false); gerr != nil {
+		if gerr := windows.GetOverlappedResult(h, &ov, &transferred, true); gerr != nil {
 			_ = windows.CloseHandle(h)
 			return nil, gerr
 		}
@@ -134,25 +158,42 @@ func (l *namedPipeListener) Accept() (net.Conn, error) {
 }
 
 func (l *namedPipeListener) Close() error {
-	if l.closed.Swap(true) {
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
 		return nil
 	}
-	_ = windows.SetEvent(l.closeEvent)
-	return windows.CloseHandle(l.closeEvent)
+	l.closed = true
+	closeEv := l.closeEvent
+	_ = windows.SetEvent(closeEv)
+	l.mu.Unlock()
+
+	// Wait until all active Accept calls exit WaitForMultipleObjects before closing the event handle.
+	l.activeAccepts.Wait()
+	return windows.CloseHandle(closeEv)
 }
 
 func (l *namedPipeListener) Addr() net.Addr {
 	return pipeAddr(l.name)
 }
 
+func cancelAndWaitOverlapped(h windows.Handle, ov *windows.Overlapped) {
+	_ = windows.CancelIoEx(h, ov)
+	var transferred uint32
+	// Block until kernel guarantees it will no longer write into stack-allocated ov.
+	_ = windows.GetOverlappedResult(h, ov, &transferred, true)
+}
+
 type namedPipeConn struct {
 	handle        windows.Handle
 	name          string
 	closeEvent    windows.Handle
-	closed        atomic.Bool
 	readDeadline  atomic.Int64
 	writeDeadline atomic.Int64
-	mu            sync.Mutex
+
+	mu       sync.Mutex
+	closed   bool
+	activeIO sync.WaitGroup
 }
 
 func newNamedPipeConn(h windows.Handle, name string) (*namedPipeConn, error) {
@@ -168,12 +209,22 @@ func newNamedPipeConn(h windows.Handle, name string) (*namedPipeConn, error) {
 	}, nil
 }
 
-func (c *namedPipeConn) waitIO(ov *windows.Overlapped, ioEvent windows.Handle, deadlineNanos int64) (int, error) {
+func (c *namedPipeConn) beginIO() (windows.Handle, windows.Handle, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return windows.InvalidHandle, windows.InvalidHandle, false
+	}
+	c.activeIO.Add(1)
+	return c.handle, c.closeEvent, true
+}
+
+func (c *namedPipeConn) waitIO(h, closeEv windows.Handle, ov *windows.Overlapped, ioEvent windows.Handle, deadlineNanos int64) (int, error) {
 	timeoutMs := uint32(windows.INFINITE)
 	if deadlineNanos > 0 {
 		rem := time.Until(time.Unix(0, deadlineNanos))
 		if rem <= 0 {
-			_ = windows.CancelIoEx(c.handle, ov)
+			cancelAndWaitOverlapped(h, ov)
 			return 0, osTimeoutError{}
 		}
 		timeoutMs = uint32(rem.Milliseconds())
@@ -181,22 +232,22 @@ func (c *namedPipeConn) waitIO(ov *windows.Overlapped, ioEvent windows.Handle, d
 			timeoutMs = 1
 		}
 	}
-	handles := []windows.Handle{ioEvent, c.closeEvent}
+	handles := []windows.Handle{ioEvent, closeEv}
 	res, err := windows.WaitForMultipleObjects(handles, false, timeoutMs)
 	if err != nil {
-		_ = windows.CancelIoEx(c.handle, ov)
+		cancelAndWaitOverlapped(h, ov)
 		return 0, err
 	}
 	if res == uint32(windows.WAIT_TIMEOUT) {
-		_ = windows.CancelIoEx(c.handle, ov)
+		cancelAndWaitOverlapped(h, ov)
 		return 0, osTimeoutError{}
 	}
-	if res == windows.WAIT_OBJECT_0+1 || c.closed.Load() {
-		_ = windows.CancelIoEx(c.handle, ov)
+	if res == windows.WAIT_OBJECT_0+1 {
+		cancelAndWaitOverlapped(h, ov)
 		return 0, net.ErrClosed
 	}
 	var n uint32
-	if err := windows.GetOverlappedResult(c.handle, ov, &n, false); err != nil {
+	if err := windows.GetOverlappedResult(h, ov, &n, true); err != nil {
 		if errors.Is(err, windows.ERROR_BROKEN_PIPE) || errors.Is(err, windows.ERROR_HANDLE_EOF) {
 			return int(n), io.EOF
 		}
@@ -206,12 +257,15 @@ func (c *namedPipeConn) waitIO(ov *windows.Overlapped, ioEvent windows.Handle, d
 }
 
 func (c *namedPipeConn) Read(b []byte) (int, error) {
-	if c.closed.Load() {
-		return 0, net.ErrClosed
-	}
 	if len(b) == 0 {
 		return 0, nil
 	}
+	h, closeEv, ok := c.beginIO()
+	if !ok {
+		return 0, net.ErrClosed
+	}
+	defer c.activeIO.Done()
+
 	ev, err := windows.CreateEvent(nil, 1, 0, nil)
 	if err != nil {
 		return 0, err
@@ -221,7 +275,7 @@ func (c *namedPipeConn) Read(b []byte) (int, error) {
 	var ov windows.Overlapped
 	ov.HEvent = ev
 	var done uint32
-	err = windows.ReadFile(c.handle, b, &done, &ov)
+	err = windows.ReadFile(h, b, &done, &ov)
 	if err == nil {
 		return int(done), nil
 	}
@@ -231,16 +285,19 @@ func (c *namedPipeConn) Read(b []byte) (int, error) {
 	if !errors.Is(err, windows.ERROR_IO_PENDING) {
 		return 0, err
 	}
-	return c.waitIO(&ov, ev, c.readDeadline.Load())
+	return c.waitIO(h, closeEv, &ov, ev, c.readDeadline.Load())
 }
 
 func (c *namedPipeConn) Write(b []byte) (int, error) {
-	if c.closed.Load() {
-		return 0, net.ErrClosed
-	}
 	if len(b) == 0 {
 		return 0, nil
 	}
+	h, closeEv, ok := c.beginIO()
+	if !ok {
+		return 0, net.ErrClosed
+	}
+	defer c.activeIO.Done()
+
 	ev, err := windows.CreateEvent(nil, 1, 0, nil)
 	if err != nil {
 		return 0, err
@@ -250,27 +307,34 @@ func (c *namedPipeConn) Write(b []byte) (int, error) {
 	var ov windows.Overlapped
 	ov.HEvent = ev
 	var done uint32
-	err = windows.WriteFile(c.handle, b, &done, &ov)
+	err = windows.WriteFile(h, b, &done, &ov)
 	if err == nil {
 		return int(done), nil
 	}
 	if !errors.Is(err, windows.ERROR_IO_PENDING) {
 		return 0, err
 	}
-	return c.waitIO(&ov, ev, c.writeDeadline.Load())
+	return c.waitIO(h, closeEv, &ov, ev, c.writeDeadline.Load())
 }
 
 func (c *namedPipeConn) Close() error {
-	if c.closed.Swap(true) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
 		return nil
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	_ = windows.SetEvent(c.closeEvent)
-	_ = windows.CancelIoEx(c.handle, nil)
-	_ = windows.DisconnectNamedPipe(c.handle)
-	err1 := windows.CloseHandle(c.handle)
-	err2 := windows.CloseHandle(c.closeEvent)
+	c.closed = true
+	h := c.handle
+	closeEv := c.closeEvent
+	_ = windows.SetEvent(closeEv)
+	_ = windows.CancelIoEx(h, nil)
+	c.mu.Unlock()
+
+	// Wait until all active Read/Write goroutines have completed overlapped cancellation before closing handles.
+	c.activeIO.Wait()
+	_ = windows.DisconnectNamedPipe(h)
+	err1 := windows.CloseHandle(h)
+	err2 := windows.CloseHandle(closeEv)
 	if err1 != nil {
 		return err1
 	}

@@ -11,12 +11,14 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Codfish789/NetworkHelper-Core/internal/audit"
 	"github.com/Codfish789/NetworkHelper-Core/internal/buildinfo"
 	"github.com/Codfish789/NetworkHelper-Core/internal/catalog"
 	"github.com/Codfish789/NetworkHelper-Core/internal/config"
 	"github.com/Codfish789/NetworkHelper-Core/internal/dns/resolver"
 	"github.com/Codfish789/NetworkHelper-Core/internal/hosts"
 	"github.com/Codfish789/NetworkHelper-Core/internal/i18n"
+	"github.com/Codfish789/NetworkHelper-Core/internal/netguard"
 	"github.com/Codfish789/NetworkHelper-Core/internal/netprobe"
 	"github.com/Codfish789/NetworkHelper-Core/internal/proxy"
 	"github.com/Codfish789/NetworkHelper-Core/internal/redirect"
@@ -42,20 +44,22 @@ type Daemon struct {
 	startedAt  time.Time
 	onShutdown func()
 
-	cfgStore   *config.Store
-	ruleStore  *catalog.Store
-	subStore   *catalog.SubscriptionStore
-	stateStore *state.Store
-	hostsMgr   *hosts.Manager
-	cfPool     *netprobe.CloudflarePool
-	bus        *EventBus
-	logs       *LogRing
-	jobs       *JobManager
-	planner    *PlanRegistry
-	proxySrv   *proxy.Server
-	scheduler  *Scheduler
-	subMgr     *SubscriptionManager
-	ipUpdater  *IPUpdater
+	cfgStore    *config.Store
+	ruleStore   *catalog.Store
+	subStore    *catalog.SubscriptionStore
+	stateStore  *state.Store
+	hostsMgr    *hosts.Manager
+	cfPool      *netprobe.CloudflarePool
+	bus         *EventBus
+	logs        *LogRing
+	auditLog    *audit.Logger
+	coordinator *MutationCoordinator
+	jobs        *JobManager
+	planner     *PlanRegistry
+	proxySrv    *proxy.Server
+	scheduler   *Scheduler
+	subMgr      *SubscriptionManager
+	ipUpdater   *IPUpdater
 
 	snapMu             sync.RWMutex
 	dnsCascade         *resolver.Cascade
@@ -118,6 +122,8 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 		cfPool:             netprobe.NewCloudflarePool(filepath.Join(opts.DataDir, "cloudflare-ip.txt")),
 		bus:                bus,
 		logs:               logs,
+		auditLog:           audit.NewLogger(filepath.Join(opts.DataDir, "audit.jsonl")),
+		coordinator:        NewMutationCoordinator(),
 		jobs:               NewJobManager(bus),
 		planner:            NewPlanRegistry(DefaultPlanTTL),
 		lastResults:        stateDoc.LastResults,
@@ -184,9 +190,13 @@ func (d *Daemon) CandidatesForDomain(ctx context.Context, domain string) ([]stri
 	seen := map[string]bool{}
 	var ips []string
 	add := func(ip string) {
-		if ip != "" && !seen[ip] {
-			seen[ip] = true
-			ips = append(ips, ip)
+		norm, ok := netguard.ParseRoutablePublicIP(ip)
+		if !ok {
+			return
+		}
+		if !seen[norm] {
+			seen[norm] = true
+			ips = append(ips, norm)
 		}
 	}
 
@@ -368,9 +378,6 @@ func (d *Daemon) Snapshot(ctx context.Context) v1.Snapshot {
 func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v1.ConfigResponse, error) {
 	before, _ := d.cfgStore.Snapshot()
 	updated, ver, err := d.cfgStore.Update(ctx, req.ExpectedVersion, func(c *v1.Config) error {
-		if req.Config != nil {
-			*c = config.Clone(*req.Config)
-		}
 		if req.Language != nil {
 			c.Language = *req.Language
 		}
@@ -452,6 +459,7 @@ func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v
 		d.ipUpdater.Reconfigure(updated.IPAutoUpdate)
 	}
 	resp := v1.ConfigResponse{Version: ver, Config: updated}
+	d.auditLog.Record("config.patch", "api", "ok", fmt.Sprintf("version=%d mode=%s", ver, config.EffectiveMode(updated.Modes)), nil)
 	d.bus.Publish("config.updated", "", resp)
 	return resp, nil
 }
@@ -504,38 +512,58 @@ func (d *Daemon) RestartProxy() error {
 
 func (d *Daemon) ProxyStatus() v1.ProxyStatus { return d.proxySrv.Status() }
 
+func (d *Daemon) effectiveCAProxyConfig(cfg v1.Config) (string, v1.ProxyConfig) {
+	proxyCfg := cfg.Proxy
+	if d.mode == "service" {
+		// In privileged service mode, lock CA and NSS paths strictly to server-owned defaults.
+		proxyCfg.CADir = ""
+		proxyCfg.NSSDataHome = ""
+		proxyCfg.NSSUser = ""
+	}
+	return config.ResolveCADir(d.dataDir, v1.Config{Proxy: proxyCfg}), proxyCfg
+}
+
 func (d *Daemon) CAStatus(ctx context.Context) v1.CAStatus {
 	cfg, _ := d.cfgStore.Snapshot()
-	return proxy.InspectCA(ctx, config.ResolveCADir(d.dataDir, cfg), cfg.Proxy)
+	caDir, proxyCfg := d.effectiveCAProxyConfig(cfg)
+	return proxy.InspectCA(ctx, caDir, proxyCfg)
 }
 
 func (d *Daemon) CAInit(ctx context.Context) (v1.CAStatus, error) {
 	cfg, _ := d.cfgStore.Snapshot()
-	caDir := config.ResolveCADir(d.dataDir, cfg)
+	caDir, _ := d.effectiveCAProxyConfig(cfg)
 	if _, err := proxy.InitCA(caDir); err != nil {
+		d.auditLog.Record("ca.init", "api", "error", err.Error(), nil)
 		return d.CAStatus(ctx), v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), false, nil)
 	}
 	st := d.CAStatus(ctx)
+	d.auditLog.Record("ca.init", "api", "ok", st.FingerprintSHA256, nil)
 	d.bus.Publish("ca.updated", "", st)
 	return st, nil
 }
 
 func (d *Daemon) CAInstall(ctx context.Context) (v1.CAStatus, error) {
 	cfg, _ := d.cfgStore.Snapshot()
-	st, err := proxy.InstallCATrust(ctx, config.ResolveCADir(d.dataDir, cfg), cfg.Proxy)
+	caDir, proxyCfg := d.effectiveCAProxyConfig(cfg)
+	st, err := proxy.InstallCATrust(ctx, caDir, proxyCfg)
 	if err != nil {
+		d.auditLog.Record("ca.install", "api", "error", err.Error(), nil)
 		return st, v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), false, nil)
 	}
+	d.auditLog.Record("ca.install", "api", "ok", st.FingerprintSHA256, nil)
 	d.bus.Publish("ca.updated", "", st)
 	return st, nil
 }
 
 func (d *Daemon) CARemove(ctx context.Context) (v1.CAStatus, error) {
 	cfg, _ := d.cfgStore.Snapshot()
-	st, err := proxy.RemoveCATrust(ctx, config.ResolveCADir(d.dataDir, cfg), cfg.Proxy)
+	caDir, proxyCfg := d.effectiveCAProxyConfig(cfg)
+	st, err := proxy.RemoveCATrust(ctx, caDir, proxyCfg)
 	if err != nil {
+		d.auditLog.Record("ca.remove", "api", "error", err.Error(), nil)
 		return st, v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), false, nil)
 	}
+	d.auditLog.Record("ca.remove", "api", "ok", st.FingerprintSHA256, nil)
 	d.bus.Publish("ca.updated", "", st)
 	return st, nil
 }
@@ -549,8 +577,10 @@ func (d *Daemon) RedirectInstall(ctx context.Context) (v1.RedirectStatus, error)
 	cfg, _ := d.cfgStore.Snapshot()
 	st, err := redirect.Install(ctx, cfg)
 	if err != nil {
+		d.auditLog.Record("redirect.install", "api", "error", err.Error(), nil)
 		return st, v1.NewAPIError(v1.ErrCodeUnsupportedPlatform, err.Error(), false, nil)
 	}
+	d.auditLog.Record("redirect.install", "api", "ok", st.Detail, nil)
 	return st, nil
 }
 
@@ -558,9 +588,120 @@ func (d *Daemon) RedirectRemove(ctx context.Context) (v1.RedirectStatus, error) 
 	cfg, _ := d.cfgStore.Snapshot()
 	st, err := redirect.Remove(ctx, cfg)
 	if err != nil {
+		d.auditLog.Record("redirect.remove", "api", "error", err.Error(), nil)
 		return st, v1.NewAPIError(v1.ErrCodeUnsupportedPlatform, err.Error(), false, nil)
 	}
+	d.auditLog.Record("redirect.remove", "api", "ok", st.Detail, nil)
 	return st, nil
+}
+
+// AuditEntries returns recent structured privileged audit records.
+func (d *Daemon) AuditEntries(limit int) []v1.AuditEntry {
+	if limit <= 0 {
+		limit = 100
+	}
+	return d.auditLog.Recent(limit)
+}
+
+// ListHostsBackups returns retained hosts backups available for point-in-time rollback.
+func (d *Daemon) ListHostsBackups() []v1.HostsBackupInfo {
+	cfg, _ := d.cfgStore.Snapshot()
+	return d.hostsMgr.ListBackups(cfg.Hosts.Tag)
+}
+
+// SupportBundle produces a secret-redacted diagnostic bundle for enterprise troubleshooting.
+func (d *Daemon) SupportBundle(ctx context.Context) map[string]any {
+	snap := d.Snapshot(ctx)
+	snap.Config.Control.Secret = ""
+	return map[string]any{
+		"generatedAt":  time.Now().UTC(),
+		"info":         snap.Info,
+		"modes":        snap.Modes,
+		"config":       snap.Config,
+		"hosts":        snap.Hosts,
+		"proxy":        snap.Proxy,
+		"ca":           snap.CA,
+		"redirect":     snap.Redirect,
+		"scheduler":    snap.Scheduler,
+		"ipAutoUpdate": snap.IPAutoUpdate,
+		"cloudflare":   snap.Cloudflare,
+		"doctor":       d.RunDoctor(ctx),
+		"recentLogs":   d.logs.Query("", 100, 0),
+		"recentAudit":  d.auditLog.Recent(100),
+	}
+}
+
+// RenderMetrics renders Prometheus/OpenMetrics text exposition metrics for Core observability.
+func (d *Daemon) RenderMetrics(ctx context.Context) string {
+	cfg, _ := d.cfgStore.Snapshot()
+	rules, _, _ := d.ruleStore.Snapshot()
+	subs, _ := d.subStore.Snapshot()
+	hSt := d.hostsMgr.Inspect(cfg.Hosts)
+	pSt := d.proxySrv.Status()
+	scSt := d.scheduler.Status()
+	ipSt := d.ipUpdater.Status()
+	cfSt := d.cfPool.Status(cfg.Probe)
+
+	enabledRules := 0
+	for _, r := range rules {
+		if r.Enabled {
+			enabledRules++
+		}
+	}
+	proxyUp := 0
+	if pSt.Running {
+		proxyUp = 1
+	}
+	return fmt.Sprintf(
+		"# HELP networkhelper_core_uptime_seconds Core daemon uptime in seconds.\n"+
+			"# TYPE networkhelper_core_uptime_seconds gauge\n"+
+			"networkhelper_core_uptime_seconds %.2f\n"+
+			"# HELP networkhelper_rules_total Total configured acceleration rules.\n"+
+			"# TYPE networkhelper_rules_total gauge\n"+
+			"networkhelper_rules_total %d\n"+
+			"# HELP networkhelper_rules_enabled Enabled acceleration rules.\n"+
+			"# TYPE networkhelper_rules_enabled gauge\n"+
+			"networkhelper_rules_enabled %d\n"+
+			"# HELP networkhelper_subscriptions_total Configured cloud subscriptions.\n"+
+			"# TYPE networkhelper_subscriptions_total gauge\n"+
+			"networkhelper_subscriptions_total %d\n"+
+			"# HELP networkhelper_hosts_entries Managed hosts entries currently active.\n"+
+			"# TYPE networkhelper_hosts_entries gauge\n"+
+			"networkhelper_hosts_entries %d\n"+
+			"# HELP networkhelper_proxy_up Whether the local anti-SNI reverse proxy is running.\n"+
+			"# TYPE networkhelper_proxy_up gauge\n"+
+			"networkhelper_proxy_up %d\n"+
+			"# HELP networkhelper_proxy_active_connections Current active proxy connections.\n"+
+			"# TYPE networkhelper_proxy_active_connections gauge\n"+
+			"networkhelper_proxy_active_connections %d\n"+
+			"# HELP networkhelper_proxy_https_requests_total Total MITM HTTPS requests proxied.\n"+
+			"# TYPE networkhelper_proxy_https_requests_total counter\n"+
+			"networkhelper_proxy_https_requests_total %d\n"+
+			"# HELP networkhelper_proxy_tunneled_connections_total Total non-allowlisted raw TLS tunnels.\n"+
+			"# TYPE networkhelper_proxy_tunneled_connections_total counter\n"+
+			"networkhelper_proxy_tunneled_connections_total %d\n"+
+			"# HELP networkhelper_cloudflare_pool_size Active edge pool candidate count.\n"+
+			"# TYPE networkhelper_cloudflare_pool_size gauge\n"+
+			"networkhelper_cloudflare_pool_size %d\n"+
+			"# HELP networkhelper_scheduler_runs_total Total scheduler refresh cycles.\n"+
+			"# TYPE networkhelper_scheduler_runs_total counter\n"+
+			"networkhelper_scheduler_runs_total %d\n"+
+			"# HELP networkhelper_ip_update_attempts_total Total scheduled IP-list update attempts.\n"+
+			"# TYPE networkhelper_ip_update_attempts_total counter\n"+
+			"networkhelper_ip_update_attempts_total %d\n",
+		time.Since(d.startedAt).Seconds(),
+		len(rules),
+		enabledRules,
+		len(subs),
+		hSt.EntryCount,
+		proxyUp,
+		pSt.ActiveConns,
+		pSt.HTTPSRequests,
+		pSt.TunneledConns,
+		cfSt.PoolSize,
+		scSt.RunCount,
+		ipSt.TotalAttempts,
+	)
 }
 
 func (d *Daemon) CloudflareStatus() v1.CloudflarePoolStatus {

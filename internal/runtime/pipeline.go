@@ -473,8 +473,18 @@ func (d *Daemon) BuildApplyPreview(ctx context.Context, req v1.ProbeJobRequest, 
 	return plan, nil
 }
 
-// CommitPreviewPlan commits a previously generated ApplyPlan atomically inside the OS hosts lock.
+// CommitPreviewPlan commits a previously generated ApplyPlan atomically inside MutationCoordinator + OS hosts lock.
 func (d *Daemon) CommitPreviewPlan(ctx context.Context, planID string) (v1.ApplyOutcome, error) {
+	var out v1.ApplyOutcome
+	err := d.coordinator.Do(ctx, "commit:"+planID, func() error {
+		var cerr error
+		out, cerr = d.commitPreviewPlanLocked(ctx, planID, "api")
+		return cerr
+	})
+	return out, err
+}
+
+func (d *Daemon) commitPreviewPlanLocked(ctx context.Context, planID, actor string) (v1.ApplyOutcome, error) {
 	cfg, cfgVer := d.cfgStore.Snapshot()
 	_, _, rulesVer := d.ruleStore.Snapshot()
 
@@ -497,16 +507,26 @@ func (d *Daemon) CommitPreviewPlan(ctx context.Context, planID string) (v1.Apply
 		d.setOptimizedUpstreams(nil)
 	}
 
-	return d.commitEntries(ctx, cfg, plan.Entries, plan.HostsDigest, plan.PlanID, plan.Results)
+	return d.commitEntries(ctx, cfg, plan.Entries, plan.HostsDigest, plan.PlanID, plan.Results, actor)
 }
 
-// DirectApply probes and immediately commits entries to hosts (used by CLI/TUI/Scheduler).
+// DirectApply probes and immediately commits entries to hosts serialized via MutationCoordinator.
 func (d *Daemon) DirectApply(ctx context.Context, req v1.ProbeJobRequest, rep JobReporter) (v1.ApplyOutcome, error) {
-	plan, err := d.BuildApplyPreview(ctx, req, rep)
-	if err != nil {
-		return v1.ApplyOutcome{}, err
+	src := req.Source
+	if src == "" {
+		src = "direct-apply"
 	}
-	return d.CommitPreviewPlan(ctx, plan.PlanID)
+	var out v1.ApplyOutcome
+	err := d.coordinator.Do(ctx, src, func() error {
+		plan, perr := d.BuildApplyPreview(ctx, req, rep)
+		if perr != nil {
+			return perr
+		}
+		var cerr error
+		out, cerr = d.commitPreviewPlanLocked(ctx, plan.PlanID, src)
+		return cerr
+	})
+	return out, err
 }
 
 func (d *Daemon) commitEntries(
@@ -516,6 +536,7 @@ func (d *Daemon) commitEntries(
 	expectedDigest string,
 	planID string,
 	results []v1.RuleProbeResult,
+	actor string,
 ) (v1.ApplyOutcome, error) {
 	outcome := v1.ApplyOutcome{
 		Action:     "apply",
@@ -526,10 +547,12 @@ func (d *Daemon) commitEntries(
 	}
 
 	if err := d.hostsMgr.CanWrite(); err != nil {
+		d.auditLog.Record("hosts.apply", actor, "error", err.Error(), nil)
 		return outcome, v1.NewAPIError(v1.ErrCodeHostsPermissionDenied, fmt.Sprintf("hosts file not writable: %v", err), false, nil)
 	}
 
 	if err := d.hostsMgr.Apply(ctx, cfg.Hosts.Tag, entries, expectedDigest, cfg.Hosts.Backup); err != nil {
+		d.auditLog.Record("hosts.apply", actor, "error", err.Error(), nil)
 		if errors.Is(err, hosts.ErrDigestMismatch) {
 			return outcome, v1.NewAPIError(v1.ErrCodePlanConflict, "hosts file changed externally since preview; generate a fresh preview", true, nil)
 		}
@@ -554,55 +577,80 @@ func (d *Daemon) commitEntries(
 	}
 
 	outcome.Success = outcome.HostsCommitted && !outcome.PartialSuccess
+	d.auditLog.Record("hosts.apply", actor, "ok", fmt.Sprintf("entries=%d flush=%s", len(entries), outcome.Flush.Status), map[string]any{"planId": planID, "entries": len(entries)})
 	d.logs.Info("pipeline", fmt.Sprintf("Applied %d hosts entries (flush=%s, partial=%v)", len(entries), outcome.Flush.Status, outcome.PartialSuccess), nil)
 	d.bus.Publish("hosts.applied", "", outcome)
 	return outcome, nil
 }
 
-// RestoreHosts removes the managed block or restores the latest backup, flushes DNS, and updates state.
+// RestoreHosts removes the managed block or restores the latest backup, serialized via MutationCoordinator.
 func (d *Daemon) RestoreHosts(ctx context.Context, fromBackup bool) (v1.ApplyOutcome, error) {
-	cfg, _ := d.cfgStore.Snapshot()
-	outcome := v1.ApplyOutcome{
-		Action:    "restore",
-		AppliedAt: time.Now().UTC(),
-	}
+	return d.restoreHostsInternal(ctx, fromBackup, "")
+}
 
-	if err := d.hostsMgr.CanWrite(); err != nil {
-		return outcome, v1.NewAPIError(v1.ErrCodeHostsPermissionDenied, fmt.Sprintf("hosts file not writable: %v", err), false, nil)
-	}
+// RestoreHostsBackupByID restores a specific timestamped hosts backup by its safe filename ID.
+func (d *Daemon) RestoreHostsBackupByID(ctx context.Context, backupID string) (v1.ApplyOutcome, error) {
+	return d.restoreHostsInternal(ctx, true, backupID)
+}
 
-	var err error
-	if fromBackup {
-		err = d.hostsMgr.RestoreLatestBackup(ctx)
-		if errors.Is(err, hosts.ErrNoBackup) {
-			return outcome, v1.NewAPIError(v1.ErrCodeNotFound, "no hosts backup available", false, nil)
+func (d *Daemon) restoreHostsInternal(ctx context.Context, fromBackup bool, backupID string) (v1.ApplyOutcome, error) {
+	var outcome v1.ApplyOutcome
+	err := d.coordinator.Do(ctx, "restore", func() error {
+		cfg, _ := d.cfgStore.Snapshot()
+		outcome = v1.ApplyOutcome{
+			Action:    "restore",
+			AppliedAt: time.Now().UTC(),
 		}
-	} else {
-		err = d.hostsMgr.RemoveBlock(ctx, cfg.Hosts.Tag)
-	}
-	if err != nil {
-		return outcome, v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), false, nil)
-	}
-	outcome.HostsCommitted = true
-	d.planner.InvalidateAll()
 
-	outcome.Flush = hosts.FlushDNS(ctx, cfg.Hosts)
-	if outcome.Flush.Status == "failed" {
-		outcome.PartialSuccess = true
-		outcome.Warnings = append(outcome.Warnings, "DNS cache flush failed: "+outcome.Flush.Error)
-	}
+		if err := d.hostsMgr.CanWrite(); err != nil {
+			d.auditLog.Record("hosts.restore", "api", "error", err.Error(), nil)
+			return v1.NewAPIError(v1.ErrCodeHostsPermissionDenied, fmt.Sprintf("hosts file not writable: %v", err), false, nil)
+		}
 
-	if err := d.persistState(ctx, true, nil); err != nil {
-		outcome.StateError = err.Error()
-		outcome.PartialSuccess = true
-		outcome.Warnings = append(outcome.Warnings, "state.json update failed: "+err.Error())
-	} else {
-		outcome.StateUpdated = true
-	}
-	outcome.Success = outcome.HostsCommitted && !outcome.PartialSuccess
-	d.logs.Info("pipeline", fmt.Sprintf("Restored hosts (fromBackup=%v, flush=%s)", fromBackup, outcome.Flush.Status), nil)
-	d.bus.Publish("hosts.restored", "", outcome)
-	return outcome, nil
+		var err error
+		if backupID != "" {
+			err = d.hostsMgr.RestoreBackupByID(ctx, backupID)
+			if errors.Is(err, hosts.ErrNoBackup) {
+				return v1.NewAPIError(v1.ErrCodeNotFound, "hosts backup not found: "+backupID, false, nil)
+			}
+			if err != nil {
+				return v1.NewAPIError(v1.ErrCodeValidationFailed, err.Error(), false, nil)
+			}
+		} else if fromBackup {
+			err = d.hostsMgr.RestoreLatestBackup(ctx)
+			if errors.Is(err, hosts.ErrNoBackup) {
+				return v1.NewAPIError(v1.ErrCodeNotFound, "no hosts backup available", false, nil)
+			}
+		} else {
+			err = d.hostsMgr.RemoveBlock(ctx, cfg.Hosts.Tag)
+		}
+		if err != nil {
+			d.auditLog.Record("hosts.restore", "api", "error", err.Error(), nil)
+			return v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), false, nil)
+		}
+		outcome.HostsCommitted = true
+		d.planner.InvalidateAll()
+
+		outcome.Flush = hosts.FlushDNS(ctx, cfg.Hosts)
+		if outcome.Flush.Status == "failed" {
+			outcome.PartialSuccess = true
+			outcome.Warnings = append(outcome.Warnings, "DNS cache flush failed: "+outcome.Flush.Error)
+		}
+
+		if err := d.persistState(ctx, true, nil); err != nil {
+			outcome.StateError = err.Error()
+			outcome.PartialSuccess = true
+			outcome.Warnings = append(outcome.Warnings, "state.json update failed: "+err.Error())
+		} else {
+			outcome.StateUpdated = true
+		}
+		outcome.Success = outcome.HostsCommitted && !outcome.PartialSuccess
+		d.auditLog.Record("hosts.restore", "api", "ok", fmt.Sprintf("fromBackup=%v backupId=%s flush=%s", fromBackup, backupID, outcome.Flush.Status), nil)
+		d.logs.Info("pipeline", fmt.Sprintf("Restored hosts (fromBackup=%v, backupId=%s, flush=%s)", fromBackup, backupID, outcome.Flush.Status), nil)
+		d.bus.Publish("hosts.restored", "", outcome)
+		return nil
+	})
+	return outcome, err
 }
 
 // RunHealthCheck probes every currently active managed hosts entry per-(domain, ip, port).

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httputil"
 	"strings"
 )
 
@@ -57,11 +58,19 @@ func ReadBoundedHTTPRequest(br *bufio.Reader) (*http.Request, error) {
 		lineIdx++
 	}
 
-	// Parse header block with http.ReadRequest, then attach remaining body reader from br.
-	hdrReader := bufio.NewReader(io.MultiReader(bytes.NewReader(rawHeader.Bytes()), br))
-	req, err := http.ReadRequest(hdrReader)
+	// Parse ONLY the bounded header block so http.ReadRequest never reads ahead from br
+	// (preventing byte loss on HTTP/1.1 keep-alive pipelining or WebSocket upgrade frames).
+	req, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(rawHeader.Bytes())))
 	if err != nil {
 		return nil, err
+	}
+	// Re-attach request body directly to br at the exact first body byte.
+	if len(req.TransferEncoding) > 0 && strings.EqualFold(req.TransferEncoding[0], "chunked") {
+		req.Body = io.NopCloser(httputil.NewChunkedReader(br))
+	} else if req.ContentLength > 0 {
+		req.Body = io.NopCloser(io.LimitReader(br, req.ContentLength))
+	} else {
+		req.Body = http.NoBody
 	}
 	return req, nil
 }

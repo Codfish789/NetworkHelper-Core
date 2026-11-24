@@ -9,7 +9,13 @@ import (
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
 )
 
-const defaultEventRingCap = 512
+const (
+	defaultEventRingCap = 512
+	maxSubscribers      = 32
+)
+
+// ErrTooManySubscribers indicates the EventBus concurrent SSE subscriber cap was reached.
+var ErrTooManySubscribers = v1.NewAPIError(v1.ErrCodeJobBusy, "maximum concurrent SSE subscribers reached", true, nil)
 
 // EventBus distributes versioned, monotonically sequenced runtime events to SSE subscribers
 // without ever blocking producers on slow consumers.
@@ -79,11 +85,25 @@ func (b *EventBus) Publish(eventType, jobID string, payload any) v1.EventEnvelop
 }
 
 // Subscribe registers an SSE consumer starting after afterSeq.
-// Returns backlog events (if still in ring), a gap flag indicating whether a full snapshot resync
-// is needed, the live channel, and an unsubscribe closure.
+// If the concurrent subscriber limit is reached, the oldest subscriber channel is evicted.
 func (b *EventBus) Subscribe(afterSeq int64) (backlog []v1.EventEnvelope, gap bool, ch <-chan v1.EventEnvelope, cancel func()) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+
+	if len(b.subs) >= maxSubscribers {
+		var oldestID uint64
+		for sid := range b.subs {
+			if oldestID == 0 || sid < oldestID {
+				oldestID = sid
+			}
+		}
+		if oldestID != 0 {
+			if oldCh, ok := b.subs[oldestID]; ok {
+				delete(b.subs, oldestID)
+				close(oldCh)
+			}
+		}
+	}
 
 	if afterSeq > 0 {
 		if len(b.ring) == 0 {

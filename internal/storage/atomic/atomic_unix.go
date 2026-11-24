@@ -9,7 +9,11 @@ import (
 	"path/filepath"
 )
 
-func replaceFile(tmpPath, targetPath string, mode fs.FileMode) error {
+func createPrivateTempFile(tmpPath string) (*os.File, error) {
+	return os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+}
+
+func replaceFile(tmpPath, targetPath string, mode fs.FileMode, _ bool) error {
 	if err := os.Chmod(tmpPath, mode); err != nil {
 		return err
 	}

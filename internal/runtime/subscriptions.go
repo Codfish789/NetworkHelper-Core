@@ -221,8 +221,13 @@ func (m *SubscriptionManager) SyncOne(ctx context.Context, id string, req v1.Sub
 		ifNoneMatch = ""
 	}
 
-	pack, etag, hashHex, notModified, err := catalog.FetchCloudPackURL(ctx, sub.URL, ifNoneMatch)
+	pack, etag, hashHex, _, notModified, err := catalog.FetchCloudPackURLVerified(ctx, sub.URL, ifNoneMatch, catalog.PackVerifyOptions{
+		ExpectedSHA256:   sub.ExpectedSHA256,
+		Ed25519PublicKey: sub.Ed25519PublicKey,
+		Signature:        sub.Signature,
+	})
 	if err != nil {
+		m.daemon.auditLog.Record("subscription.sync", "subscription:"+id, "error", err.Error(), nil)
 		_, _, _ = m.daemon.subStore.RecordSync(ctx, id, func(s *v1.Subscription) {
 			s.LastSyncAt = now
 			s.NextSyncAt = nextSync
@@ -334,9 +339,68 @@ func (m *SubscriptionManager) SyncOne(ctx context.Context, id string, req v1.Sub
 		s.LastError = res.Error
 	})
 
+	m.daemon.auditLog.Record("subscription.sync", "subscription:"+id, "ok", fmt.Sprintf("rules=%d applied=%v", len(incoming), res.Applied), map[string]any{"sha256": hashHex})
 	m.daemon.logs.Info("subscriptions", fmt.Sprintf("Synced subscription %s (%d rules, changed=true, applied=%v)", id, len(incoming), res.Applied), nil)
 	m.daemon.bus.Publish("subscription.synced", "", res)
 	m.publishList()
+	return res, nil
+}
+
+// Preview performs a dry-run pull + cryptographic verification of subscription id and returns
+// the added/updated/removed rule IDs without modifying the local catalog or hosts file.
+func (m *SubscriptionManager) Preview(ctx context.Context, id string) (v1.SubscriptionPreviewResult, error) {
+	id = strings.TrimSpace(id)
+	sub, ok := m.daemon.subStore.Get(id)
+	if !ok {
+		return v1.SubscriptionPreviewResult{}, v1.NewAPIError(v1.ErrCodeNotFound, "subscription not found: "+id, false, nil)
+	}
+	pack, _, hashHex, sigChecked, _, err := catalog.FetchCloudPackURLVerified(ctx, sub.URL, "", catalog.PackVerifyOptions{
+		ExpectedSHA256:   sub.ExpectedSHA256,
+		Ed25519PublicKey: sub.Ed25519PublicKey,
+		Signature:        sub.Signature,
+	})
+	if err != nil {
+		return v1.SubscriptionPreviewResult{}, v1.NewAPIError(v1.ErrCodeValidationFailed, err.Error(), true, nil)
+	}
+
+	existingRules, _, _ := m.daemon.ruleStore.Snapshot()
+	owned := map[string]v1.Rule{}
+	for _, r := range existingRules {
+		if r.SubscriptionID == id {
+			owned[r.ID] = r
+		}
+	}
+
+	incomingSet := map[string]bool{}
+	var added, updated, removed []string
+	for _, r := range pack.Rules {
+		incomingSet[r.ID] = true
+		if _, exists := owned[r.ID]; exists {
+			updated = append(updated, r.ID)
+		} else {
+			added = append(added, r.ID)
+		}
+	}
+	for oldID := range owned {
+		if !incomingSet[oldID] {
+			removed = append(removed, oldID)
+		}
+	}
+
+	res := v1.SubscriptionPreviewResult{
+		SubscriptionID: id,
+		SHA256:         hashHex,
+		IncomingRules:  len(pack.Rules),
+		AddedIDs:       added,
+		UpdatedIDs:     updated,
+		RemovedIDs:     removed,
+		CustomIPsCount: len(pack.CloudflareCustomIPs),
+		CheckedAt:      time.Now().UTC(),
+	}
+	if sub.Ed25519PublicKey != "" {
+		v := sigChecked
+		res.SignatureValid = &v
+	}
 	return res, nil
 }
 

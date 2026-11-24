@@ -3,7 +3,10 @@ package catalog
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -12,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Codfish789/NetworkHelper-Core/internal/netguard"
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
 	"gopkg.in/yaml.v3"
 )
@@ -32,6 +36,13 @@ type CloudPack struct {
 	Rules               []v1.Rule `yaml:"rules" json:"rules"`
 	CloudflareCustomIPs []string  `yaml:"cloudflareCustomIPs,omitempty" json:"cloudflareCustomIPs,omitempty"`
 	IPFeeds             []string  `yaml:"ipFeeds,omitempty" json:"ipFeeds,omitempty"`
+}
+
+// PackVerifyOptions configures optional cryptographic integrity verification for fetched cloud packs.
+type PackVerifyOptions struct {
+	ExpectedSHA256   string // hex-encoded SHA-256 of raw response body
+	Ed25519PublicKey string // hex or base64 32-byte Ed25519 public key
+	Signature        string // hex or base64 64-byte Ed25519 signature (or from X-NH-Signature header)
 }
 
 // ParseCloudPack parses a YAML or JSON cloud subscription / rule pack while enforcing strict
@@ -94,7 +105,13 @@ func ParseCloudPack(raw []byte) (CloudPack, error) {
 		}
 	}
 	pack.Name = strings.TrimSpace(pack.Name)
-	pack.CloudflareCustomIPs = dedupeTrim(pack.CloudflareCustomIPs)
+	var cleanCF []string
+	for _, rawIP := range dedupeTrim(pack.CloudflareCustomIPs) {
+		if ip, ok := netguard.ParseRoutablePublicIP(rawIP); ok {
+			cleanCF = append(cleanCF, ip)
+		}
+	}
+	pack.CloudflareCustomIPs = cleanCF
 	pack.IPFeeds = dedupeTrim(pack.IPFeeds)
 	return pack, nil
 }
@@ -108,51 +125,107 @@ func ParsePack(raw []byte) ([]v1.Rule, error) {
 	return pack.Rules, nil
 }
 
-// FetchCloudPackURL downloads and parses an HTTP(S) cloud subscription pack with conditional ETag support,
-// SHA-256 content digesting, and bounded uncompressed body reading.
-func FetchCloudPackURL(ctx context.Context, rawURL, ifNoneMatch string) (pack CloudPack, etag, hashHex string, notModified bool, err error) {
-	rawURL = strings.TrimSpace(rawURL)
-	if !strings.HasPrefix(rawURL, "https://") && !strings.HasPrefix(rawURL, "http://") {
-		return CloudPack{}, "", "", false, fmt.Errorf("rule pack URL must use http:// or https://")
+// VerifyPackIntegrity verifies optional SHA-256 checksum pinning and/or Ed25519 signature over raw payload bytes.
+// Returns (signatureChecked, error).
+func VerifyPackIntegrity(raw []byte, hashHex string, opts PackVerifyOptions, headerSig string) (bool, error) {
+	if exp := strings.ToLower(strings.TrimSpace(opts.ExpectedSHA256)); exp != "" {
+		if subtle.ConstantTimeCompare([]byte(exp), []byte(strings.ToLower(hashHex))) != 1 {
+			return false, fmt.Errorf("subscription SHA-256 mismatch: expected %s, got %s", exp, hashHex)
+		}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	pubRaw := strings.TrimSpace(opts.Ed25519PublicKey)
+	if pubRaw == "" {
+		return false, nil
+	}
+	pubBytes, err := decodeKeyOrSig(pubRaw, ed25519.PublicKeySize)
 	if err != nil {
-		return CloudPack{}, "", "", false, err
+		return false, fmt.Errorf("invalid ed25519PublicKey: %w", err)
+	}
+	sigRaw := strings.TrimSpace(opts.Signature)
+	if sigRaw == "" {
+		sigRaw = strings.TrimSpace(headerSig)
+	}
+	if sigRaw == "" {
+		return false, fmt.Errorf("subscription requires Ed25519 signature but none was provided")
+	}
+	sigBytes, err := decodeKeyOrSig(sigRaw, ed25519.SignatureSize)
+	if err != nil {
+		return false, fmt.Errorf("invalid Ed25519 signature: %w", err)
+	}
+	if !ed25519.Verify(ed25519.PublicKey(pubBytes), raw, sigBytes) {
+		return false, fmt.Errorf("Ed25519 signature verification failed")
+	}
+	return true, nil
+}
+
+func decodeKeyOrSig(s string, expectedLen int) ([]byte, error) {
+	if b, err := hex.DecodeString(s); err == nil && len(b) == expectedLen {
+		return b, nil
+	}
+	if b, err := base64.StdEncoding.DecodeString(s); err == nil && len(b) == expectedLen {
+		return b, nil
+	}
+	if b, err := base64.RawStdEncoding.DecodeString(s); err == nil && len(b) == expectedLen {
+		return b, nil
+	}
+	return nil, fmt.Errorf("must decode to %d bytes (hex or base64)", expectedLen)
+}
+
+// FetchCloudPackURLVerified downloads, cryptographically verifies (when opts configured),
+// and parses an SSRF-protected HTTP(S) cloud subscription pack.
+func FetchCloudPackURLVerified(ctx context.Context, rawURL, ifNoneMatch string, opts PackVerifyOptions) (pack CloudPack, etag, hashHex string, sigChecked bool, notModified bool, err error) {
+	if _, verr := netguard.ValidateOutboundURL(rawURL, true); verr != nil {
+		return CloudPack{}, "", "", false, false, fmt.Errorf("invalid cloud subscription URL: %w", verr)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSpace(rawURL), nil)
+	if err != nil {
+		return CloudPack{}, "", "", false, false, err
 	}
 	req.Header.Set("User-Agent", "NetworkHelper-Core/1.0")
 	if strings.TrimSpace(ifNoneMatch) != "" {
 		req.Header.Set("If-None-Match", strings.TrimSpace(ifNoneMatch))
 	}
-	client := &http.Client{Timeout: packFetchTimeout}
+	client := netguard.NewSafeHTTPClient(packFetchTimeout, 4, true)
 	resp, err := client.Do(req)
 	if err != nil {
-		return CloudPack{}, "", "", false, fmt.Errorf("fetch cloud subscription: %w", err)
+		return CloudPack{}, "", "", false, false, fmt.Errorf("fetch cloud subscription: %w", err)
 	}
 	defer resp.Body.Close()
 
 	etag = strings.TrimSpace(resp.Header.Get("ETag"))
 	if resp.StatusCode == http.StatusNotModified {
-		return CloudPack{}, etag, "", true, nil
+		return CloudPack{}, etag, "", false, true, nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		return CloudPack{}, etag, "", false, fmt.Errorf("fetch cloud subscription returned HTTP %d", resp.StatusCode)
+		return CloudPack{}, etag, "", false, false, fmt.Errorf("fetch cloud subscription returned HTTP %d", resp.StatusCode)
 	}
 	limited := io.LimitReader(resp.Body, MaxPackBytes+1)
 	body, err := io.ReadAll(limited)
 	if err != nil {
-		return CloudPack{}, etag, "", false, fmt.Errorf("read cloud subscription body: %w", err)
+		return CloudPack{}, etag, "", false, false, fmt.Errorf("read cloud subscription body: %w", err)
 	}
 	if len(body) > MaxPackBytes {
-		return CloudPack{}, etag, "", false, fmt.Errorf("remote cloud subscription exceeds maximum size of %d bytes", MaxPackBytes)
+		return CloudPack{}, etag, "", false, false, fmt.Errorf("remote cloud subscription exceeds maximum size of %d bytes", MaxPackBytes)
 	}
 	sum := sha256.Sum256(body)
 	hashHex = hex.EncodeToString(sum[:])
 
+	sigChecked, err = VerifyPackIntegrity(body, hashHex, opts, resp.Header.Get("X-NH-Signature"))
+	if err != nil {
+		return CloudPack{}, etag, hashHex, false, false, err
+	}
+
 	pack, err = ParseCloudPack(body)
 	if err != nil {
-		return CloudPack{}, etag, hashHex, false, err
+		return CloudPack{}, etag, hashHex, sigChecked, false, err
 	}
-	return pack, etag, hashHex, false, nil
+	return pack, etag, hashHex, sigChecked, false, nil
+}
+
+// FetchCloudPackURL downloads and parses an SSRF-protected HTTP(S) cloud subscription pack with conditional ETag support.
+func FetchCloudPackURL(ctx context.Context, rawURL, ifNoneMatch string) (pack CloudPack, etag, hashHex string, notModified bool, err error) {
+	pack, etag, hashHex, _, notModified, err = FetchCloudPackURLVerified(ctx, rawURL, ifNoneMatch, PackVerifyOptions{})
+	return pack, etag, hashHex, notModified, err
 }
 
 // FetchPackURL downloads and parses an HTTP(S) rule pack with bounded uncompressed body reading.

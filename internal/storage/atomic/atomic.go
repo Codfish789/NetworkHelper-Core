@@ -17,11 +17,29 @@ var ErrUnsafeTarget = errors.New("unsafe file target")
 // Symlinks and directories are rejected. Existing regular file permissions are preserved
 // when mode is 0; otherwise mode is applied.
 func WriteFile(path string, data []byte, mode fs.FileMode) error {
+	return writeFileInternal(path, data, mode, false)
+}
+
+// WritePrivateFile writes a sensitive file (such as a CA private key or bearer secret)
+// with strict owner-only permissions (0600 on Unix, protected DACL on Windows applied at creation time
+// before any secret bytes are written).
+func WritePrivateFile(path string, data []byte) error {
+	if err := writeFileInternal(path, data, 0o600, true); err != nil {
+		return err
+	}
+	return hardenPrivatePermissions(path)
+}
+
+func writeFileInternal(path string, data []byte, mode fs.FileMode, private bool) error {
 	if path == "" {
 		return fmt.Errorf("%w: empty path", ErrUnsafeTarget)
 	}
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	dirPerm := fs.FileMode(0o755)
+	if private {
+		dirPerm = 0o700
+	}
+	if err := os.MkdirAll(dir, dirPerm); err != nil {
 		return fmt.Errorf("create parent directory: %w", err)
 	}
 
@@ -45,6 +63,9 @@ func WriteFile(path string, data []byte, mode fs.FileMode) error {
 	if targetMode == 0 {
 		targetMode = 0o644
 	}
+	if private {
+		targetMode = 0o600
+	}
 
 	tmpPath, err := uniqueTempPath(dir, filepath.Base(path))
 	if err != nil {
@@ -57,7 +78,12 @@ func WriteFile(path string, data []byte, mode fs.FileMode) error {
 		}
 	}()
 
-	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, targetMode)
+	var f *os.File
+	if private {
+		f, err = createPrivateTempFile(tmpPath)
+	} else {
+		f, err = os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, targetMode)
+	}
 	if err != nil {
 		return fmt.Errorf("create temp file: %w", err)
 	}
@@ -73,20 +99,11 @@ func WriteFile(path string, data []byte, mode fs.FileMode) error {
 		return fmt.Errorf("close temp file: %w", err)
 	}
 
-	if err := replaceFile(tmpPath, path, targetMode); err != nil {
+	if err := replaceFile(tmpPath, path, targetMode, private); err != nil {
 		return fmt.Errorf("atomic replace %s: %w", path, err)
 	}
 	cleanup = false
 	return nil
-}
-
-// WritePrivateFile writes a sensitive file (such as a CA private key or bearer secret)
-// with strict owner-only permissions (0600 on Unix, protected DACL on Windows).
-func WritePrivateFile(path string, data []byte) error {
-	if err := WriteFile(path, data, 0o600); err != nil {
-		return err
-	}
-	return hardenPrivatePermissions(path)
 }
 
 // CheckPrivateFile verifies that path is a regular non-symlink file with safe private permissions.

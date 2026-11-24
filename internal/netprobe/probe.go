@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Codfish789/NetworkHelper-Core/internal/netguard"
 	"github.com/Codfish789/NetworkHelper-Core/internal/platform"
 )
 
@@ -340,12 +341,15 @@ func ClassifyTLSError(err error) TLSErrorKind {
 }
 
 // MeasureThroughput downloads up to maxBytes within budget from probeURL (replacing {domain}),
-// forcing TCP connections to ip:port while preserving domain SNI and Host header.
+// forcing TCP connections to ip:port while preserving domain SNI and Host header and disabling redirects.
 func MeasureThroughput(ctx context.Context, lim *Limiter, ip string, port int, domain, probeURL string, budget time.Duration, maxBytes int64) float64 {
 	if probeURL == "" {
 		probeURL = "https://{domain}/favicon.ico"
 	}
 	targetURL := strings.ReplaceAll(probeURL, "{domain}", domain)
+	if _, err := netguard.ValidateOutboundURL(targetURL, true); err != nil {
+		return 0
+	}
 	if budget <= 0 {
 		budget = 3 * time.Second
 	}
@@ -384,7 +388,13 @@ func MeasureThroughput(ctx context.Context, lim *Limiter, ip string, port int, d
 	req.Header.Set("User-Agent", "NetworkHelper-Core/1.0")
 
 	start := time.Now()
-	client := &http.Client{Transport: tr, Timeout: budget}
+	client := &http.Client{
+		Transport: tr,
+		Timeout:   budget,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return 0
@@ -401,9 +411,16 @@ func MeasureThroughput(ctx context.Context, lim *Limiter, ip string, port int, d
 
 var icmpRTTRegex = regexp.MustCompile(`(?i)(?:time|时间|zeit|temps)\s*[=<]\s*(\d+(?:\.\d+)?)\s*ms`)
 
-// MeasureICMP invokes the system ping command (hidden window on Windows) and parses RTT in milliseconds.
-// Returns 0, false if ping is unavailable or unreachable.
+// MeasureICMP invokes the resolved OS ping utility (hidden window on Windows) and parses RTT in milliseconds.
+// Returns 0, false if ping is unavailable, IP is invalid, or target is unreachable.
 func MeasureICMP(ctx context.Context, ip string, timeout time.Duration) (float64, bool) {
+	if net.ParseIP(strings.TrimSpace(ip)) == nil {
+		return 0, false
+	}
+	pingBin, err := platform.ResolveSystemBinary("ping")
+	if err != nil {
+		return 0, false
+	}
 	if timeout <= 0 {
 		timeout = 1200 * time.Millisecond
 	}
@@ -429,7 +446,7 @@ func MeasureICMP(ctx context.Context, ip string, timeout time.Duration) (float64
 		args = []string{"-c", "1", "-W", strconv.Itoa(sec), ip}
 	}
 
-	out, err := platform.RunCommand(pCtx, "ping", args...)
+	out, err := platform.RunCommand(pCtx, pingBin, args...)
 	if err != nil && out == "" {
 		return 0, false
 	}

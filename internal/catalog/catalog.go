@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/Codfish789/NetworkHelper-Core/internal/netguard"
 	"github.com/Codfish789/NetworkHelper-Core/internal/storage/atomic"
 	"github.com/Codfish789/NetworkHelper-Core/internal/storage/lock"
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
@@ -46,17 +47,46 @@ type OverlayRecord struct {
 	SubscriptionID  *string   `yaml:"subscriptionId,omitempty" json:"subscriptionId,omitempty"`
 }
 
-// Builtins parses and returns a fresh copy of the embedded declarative built-in rules.
+var (
+	builtinsOnce   sync.Once
+	builtinsCached []v1.Rule
+	builtinsErr    error
+)
+
+func loadBuiltinsCached() ([]v1.Rule, error) {
+	builtinsOnce.Do(func() {
+		var list []v1.Rule
+		if err := yaml.Unmarshal(builtinCatalogYAML, &list); err != nil {
+			builtinsErr = fmt.Errorf("corrupt embedded builtin catalog: %w", err)
+			return
+		}
+		for i := range list {
+			list[i].Builtin = true
+			normalizeRule(&list[i])
+		}
+		builtinsCached = list
+	})
+	return builtinsCached, builtinsErr
+}
+
+// Builtins returns a deep-cloned copy of the embedded declarative built-in rules (parsed once).
 func Builtins() []v1.Rule {
-	var list []v1.Rule
-	if err := yaml.Unmarshal(builtinCatalogYAML, &list); err != nil {
-		panic(fmt.Sprintf("corrupt embedded builtin catalog: %v", err))
+	cached, err := loadBuiltinsCached()
+	if err != nil {
+		return nil
 	}
-	for i := range list {
-		list[i].Builtin = true
-		normalizeRule(&list[i])
+	out := make([]v1.Rule, len(cached))
+	for i, r := range cached {
+		out[i] = cloneRule(r)
 	}
-	return list
+	return out
+}
+
+func cloneRule(r v1.Rule) v1.Rule {
+	r.Domains = append([]string(nil), r.Domains...)
+	r.ResolveDomains = append([]string(nil), r.ResolveDomains...)
+	r.StaticIPs = append([]string(nil), r.StaticIPs...)
+	return r
 }
 
 // Signature computes a deterministic SHA-256 fingerprint of all probe-affecting fields.
@@ -159,8 +189,14 @@ func ValidateRule(r v1.Rule) error {
 		}
 	}
 	for _, ip := range r.StaticIPs {
-		if net.ParseIP(strings.TrimSpace(ip)) == nil {
-			return fmt.Errorf("rule %q has invalid staticIP %q", id, ip)
+		if _, ok := netguard.ParseRoutablePublicIP(ip); !ok {
+			return fmt.Errorf("rule %q has invalid or non-public staticIP %q", id, ip)
+		}
+	}
+	if strings.TrimSpace(r.ProbeURL) != "" {
+		sampleURL := strings.ReplaceAll(strings.TrimSpace(r.ProbeURL), "{domain}", "example.com")
+		if _, err := netguard.ValidateOutboundURL(sampleURL, true); err != nil {
+			return fmt.Errorf("rule %q has unsafe probeUrl: %w", id, err)
 		}
 	}
 	if r.Port < 0 || r.Port > 65535 {

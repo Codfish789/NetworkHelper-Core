@@ -27,6 +27,9 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("GET /api/v1/snapshot", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, s.daemon.Snapshot(r.Context()))
 	})
+	m.HandleFunc("POST /api/v1/events/ticket", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.issueSSETicket())
+	})
 	m.HandleFunc("GET /api/v1/events", s.handleSSE)
 
 	// Jobs
@@ -72,6 +75,17 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, http.StatusOK, out)
 	})
 	m.HandleFunc("POST /api/v1/hosts/apply", s.handleDirectApply)
+	m.HandleFunc("GET /api/v1/hosts/backups", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.daemon.ListHostsBackups())
+	})
+	m.HandleFunc("POST /api/v1/hosts/restore/{backupId}", func(w http.ResponseWriter, r *http.Request) {
+		out, err := s.daemon.RestoreHostsBackupByID(r.Context(), r.PathValue("backupId"))
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, out)
+	})
 	m.HandleFunc("POST /api/v1/hosts/restore", func(w http.ResponseWriter, r *http.Request) {
 		var req v1.RestoreRequest
 		if err := decodeJSON(r, &req, 64*1024); err != nil {
@@ -360,6 +374,14 @@ func (s *Server) registerRoutes() {
 		}
 		writeJSON(w, http.StatusOK, resp)
 	})
+	m.HandleFunc("POST /api/v1/subscriptions/{id}/preview", func(w http.ResponseWriter, r *http.Request) {
+		res, err := s.daemon.Subscriptions().Preview(r.Context(), r.PathValue("id"))
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
 	m.HandleFunc("POST /api/v1/subscriptions/{id}/sync", func(w http.ResponseWriter, r *http.Request) {
 		var req v1.SubscriptionSyncRequest
 		if err := decodeJSON(r, &req, 64*1024); err != nil {
@@ -401,7 +423,7 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, http.StatusOK, s.daemon.IPUpdater().RunNow(r.Context()))
 	})
 
-	// Locales, Doctor, Logs, Shutdown
+	// Locales, Doctor, Logs, Audit, Support Bundle, Metrics, Shutdown
 	m.HandleFunc("GET /api/v1/locales", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, s.daemon.Locales(r.URL.Query().Get("lang"), r.Header.Get("Accept-Language")))
 	})
@@ -413,6 +435,19 @@ func (s *Server) registerRoutes() {
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 		since, _ := strconv.ParseInt(r.URL.Query().Get("sinceSeq"), 10, 64)
 		writeJSON(w, http.StatusOK, s.daemon.Logs().Query(level, limit, since))
+	})
+	m.HandleFunc("GET /api/v1/audit", func(w http.ResponseWriter, r *http.Request) {
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		writeJSON(w, http.StatusOK, s.daemon.AuditEntries(limit))
+	})
+	m.HandleFunc("GET /api/v1/support-bundle", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.daemon.SupportBundle(r.Context()))
+	})
+	m.HandleFunc("GET /api/v1/metrics", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(s.daemon.RenderMetrics(r.Context())))
 	})
 	m.HandleFunc("POST /api/v1/shutdown", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusAccepted, map[string]string{"status": "shutting_down"})
@@ -529,6 +564,8 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
+	_, _ = fmt.Fprint(w, ": connected\n\n")
+	flusher.Flush()
 
 	writeEvent := func(ev v1.EventEnvelope) bool {
 		raw, err := json.Marshal(ev)

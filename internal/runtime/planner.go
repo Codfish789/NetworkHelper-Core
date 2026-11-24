@@ -9,7 +9,10 @@ import (
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
 )
 
-const DefaultPlanTTL = 5 * time.Minute
+const (
+	DefaultPlanTTL = 5 * time.Minute
+	maxStoredPlans = 16
+)
 
 // PlanRegistry stores single-use, time-bounded hosts apply previews bound to config/rules/hosts versions.
 type PlanRegistry struct {
@@ -41,6 +44,20 @@ func (p *PlanRegistry) Store(plan v1.ApplyPlan) v1.ApplyPlan {
 
 	p.mu.Lock()
 	p.pruneLocked(now)
+	for len(p.plans) >= maxStoredPlans {
+		var oldestID string
+		var oldestTime time.Time
+		for id, pl := range p.plans {
+			if oldestID == "" || pl.CreatedAt.Before(oldestTime) {
+				oldestID = id
+				oldestTime = pl.CreatedAt
+			}
+		}
+		if oldestID == "" {
+			break
+		}
+		delete(p.plans, oldestID)
+	}
 	cp := plan
 	p.plans[plan.PlanID] = &cp
 	p.mu.Unlock()

@@ -3,7 +3,6 @@ package hosts
 import (
 	"context"
 	"fmt"
-	"os/exec"
 	"runtime"
 	"strings"
 	"time"
@@ -12,7 +11,8 @@ import (
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
 )
 
-// FlushDNS executes multi-OS system DNS cache flushes according to cfg.
+// FlushDNS executes multi-OS system DNS cache flushes using strictly resolved OS binaries
+// (never passing user-controlled strings to an OS shell).
 func FlushDNS(ctx context.Context, cfg v1.HostsConfig) v1.FlushResult {
 	if !cfg.FlushDNS {
 		return v1.FlushResult{Status: "skipped"}
@@ -32,7 +32,7 @@ func FlushDNS(ctx context.Context, cfg v1.HostsConfig) v1.FlushResult {
 			break
 		}
 		fCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		cmdDesc, err, unsupported := runSingleFlush(fCtx, cfg.FlushCommand)
+		cmdDesc, err, unsupported := runSingleFlush(fCtx)
 		cancel()
 
 		if cmdDesc != "" && !used[cmdDesc] {
@@ -63,37 +63,33 @@ func FlushDNS(ctx context.Context, cfg v1.HostsConfig) v1.FlushResult {
 	return res
 }
 
-func runSingleFlush(ctx context.Context, customCmd string) (string, error, bool) {
-	customCmd = strings.TrimSpace(customCmd)
-	if customCmd != "" {
-		if runtime.GOOS == "windows" {
-			out, err := platform.RunCommand(ctx, "cmd", "/c", customCmd)
-			if err != nil {
-				return "custom:" + customCmd, fmt.Errorf("%w: %s", err, strings.TrimSpace(out)), false
-			}
-			return "custom:" + customCmd, nil, false
-		}
-		out, err := platform.RunCommand(ctx, "sh", "-c", customCmd)
-		if err != nil {
-			return "custom:" + customCmd, fmt.Errorf("%w: %s", err, strings.TrimSpace(out)), false
-		}
-		return "custom:" + customCmd, nil, false
-	}
-
+func runSingleFlush(ctx context.Context) (string, error, bool) {
 	switch runtime.GOOS {
 	case "windows":
-		if _, err := platform.RunCommand(ctx, "ipconfig", "/flushdns"); err == nil {
-			return "ipconfig /flushdns", nil, false
+		if ipcfg, err := platform.ResolveSystemBinary("ipconfig"); err == nil {
+			if _, rerr := platform.RunCommand(ctx, ipcfg, "/flushdns"); rerr == nil {
+				return "ipconfig /flushdns", nil, false
+			}
 		}
-		out, err := platform.RunCommand(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command", "Clear-DnsClientCache")
+		psBin, err := platform.ResolveSystemBinary("powershell")
 		if err != nil {
-			return "Clear-DnsClientCache", fmt.Errorf("%w: %s", err, strings.TrimSpace(out)), false
+			return "Clear-DnsClientCache", err, false
+		}
+		out, rerr := platform.RunCommand(ctx, psBin, "-NoProfile", "-NonInteractive", "-Command", "Clear-DnsClientCache")
+		if rerr != nil {
+			return "Clear-DnsClientCache", fmt.Errorf("%w: %s", rerr, strings.TrimSpace(out)), false
 		}
 		return "Clear-DnsClientCache", nil, false
 
 	case "darwin":
-		out1, err1 := platform.RunCommand(ctx, "dscacheutil", "-flushcache")
-		_, _ = platform.RunCommand(ctx, "killall", "-HUP", "mDNSResponder")
+		dsc, err := platform.ResolveSystemBinary("dscacheutil")
+		if err != nil {
+			return "", nil, true
+		}
+		out1, err1 := platform.RunCommand(ctx, dsc, "-flushcache")
+		if killall, kerr := platform.ResolveSystemBinary("killall"); kerr == nil {
+			_, _ = platform.RunCommand(ctx, killall, "-HUP", "mDNSResponder")
+		}
 		if err1 != nil {
 			return "dscacheutil -flushcache", fmt.Errorf("%w: %s", err1, strings.TrimSpace(out1)), false
 		}
@@ -111,17 +107,18 @@ func runSingleFlush(ctx context.Context, customCmd string) (string, error, bool)
 		var lastErr error
 		var lastDesc string
 		for _, argv := range candidates {
-			if _, err := exec.LookPath(argv[0]); err != nil {
+			binPath, err := platform.ResolveSystemBinary(argv[0])
+			if err != nil {
 				continue
 			}
 			anyPresent = true
 			desc := strings.Join(argv, " ")
-			out, err := platform.RunCommand(ctx, argv[0], argv[1:]...)
-			if err == nil {
+			out, rerr := platform.RunCommand(ctx, binPath, argv[1:]...)
+			if rerr == nil {
 				return desc, nil, false
 			}
 			lastDesc = desc
-			lastErr = fmt.Errorf("%w: %s", err, strings.TrimSpace(out))
+			lastErr = fmt.Errorf("%w: %s", rerr, strings.TrimSpace(out))
 		}
 		if !anyPresent {
 			return "", nil, true
