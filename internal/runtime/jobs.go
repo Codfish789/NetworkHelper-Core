@@ -113,7 +113,16 @@ func (m *JobManager) Start(
 
 func (m *JobManager) runWorker(ctx context.Context, rec *jobRecord, worker func(context.Context, JobReporter) (any, error)) {
 	rep := &jobReporter{mgr: m, rec: rec}
-	report, err := worker(ctx, rep)
+	var report any
+	var err error
+	func() {
+		defer func() {
+			if pv := recover(); pv != nil {
+				err = fmt.Errorf("job worker panic: %v", pv)
+			}
+		}()
+		report, err = worker(ctx, rep)
+	}()
 
 	m.mu.Lock()
 	now := time.Now().UTC()

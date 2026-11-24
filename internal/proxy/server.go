@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Codfish789/NetworkHelper-Core/internal/config"
+	"github.com/Codfish789/NetworkHelper-Core/internal/netguard"
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
 )
 
@@ -33,7 +34,7 @@ type Server struct {
 	running          bool
 	cfg              v1.ProxyConfig
 	caDir            string
-	allowlist        *Allowlist
+	allowlistPtr     atomic.Pointer[Allowlist]
 	sniStrategy      *SNIStrategy
 	leafCache        *LeafCertCache
 	upstreamResolver UpstreamResolver
@@ -139,7 +140,7 @@ func (s *Server) Start(cfg v1.ProxyConfig, caDir string, effectiveAllowed []stri
 		s.cfg.HTTPListen = httpLn.Addr().String()
 	}
 	s.caDir = caDir
-	s.allowlist = NewAllowlist(cfg.AllowAll, effectiveAllowed)
+	s.allowlistPtr.Store(NewAllowlist(cfg.AllowAll, effectiveAllowed))
 	s.sniStrategy = NewSNIStrategy(cfg.SNIMode, cfg.InsecureUpstream, s.upstreamRootCAs)
 	s.leafCache = NewLeafCertCache(caPair, maxLeafCache)
 	s.httpsLn = httpsLn
@@ -151,12 +152,17 @@ func (s *Server) Start(cfg v1.ProxyConfig, caDir string, effectiveAllowed []stri
 	s.running = true
 	s.lastError.Store("")
 
+	idle := time.Duration(cfg.IdleTimeoutSec) * time.Second
+	if idle <= 0 {
+		idle = 120 * time.Second
+	}
+
 	s.wg.Add(1)
-	go s.acceptLoop(ctx, httpsLn, true)
+	go s.acceptLoop(ctx, httpsLn, true, idle)
 
 	if httpLn != nil {
 		s.wg.Add(1)
-		go s.acceptLoop(ctx, httpLn, false)
+		go s.acceptLoop(ctx, httpLn, false, idle)
 	}
 	return nil
 }
@@ -216,6 +222,18 @@ func (s *Server) Stop() error {
 	return nil
 }
 
+// UpdateAllowlist atomically hot-reloads the effective MITM allowlist while the proxy is running.
+func (s *Server) UpdateAllowlist(allowAll bool, effectiveAllowed []string) {
+	s.mu.Lock()
+	s.cfg.AllowAll = allowAll
+	s.mu.Unlock()
+	s.allowlistPtr.Store(NewAllowlist(allowAll, effectiveAllowed))
+}
+
+func (s *Server) currentAllowlist() *Allowlist {
+	return s.allowlistPtr.Load()
+}
+
 // MarkRestartRequired flags that staged proxy configuration differs from the active listeners.
 func (s *Server) MarkRestartRequired() {
 	s.mu.Lock()
@@ -233,8 +251,8 @@ func (s *Server) Status() v1.ProxyStatus {
 	started := s.startedAt
 	restartReq := s.restartRequired
 	allowCount := 0
-	if s.allowlist != nil {
-		allowCount = s.allowlist.Count()
+	if al := s.allowlistPtr.Load(); al != nil {
+		allowCount = al.Count()
 	}
 	certSize := 0
 	if s.leafCache != nil {
@@ -264,7 +282,7 @@ func (s *Server) Status() v1.ProxyStatus {
 	}
 }
 
-func (s *Server) acceptLoop(ctx context.Context, ln net.Listener, isHTTPS bool) {
+func (s *Server) acceptLoop(ctx context.Context, ln net.Listener, isHTTPS bool, idle time.Duration) {
 	defer s.wg.Done()
 	for {
 		conn, err := ln.Accept()
@@ -294,21 +312,26 @@ func (s *Server) acceptLoop(ctx context.Context, ln net.Listener, isHTTPS bool) 
 				<-s.connSem
 				s.wg.Done()
 			}()
-			idle := time.Duration(s.cfg.IdleTimeoutSec) * time.Second
-			if idle <= 0 {
-				idle = 120 * time.Second
-			}
 			ic := &idleConn{Conn: c, idle: idle}
 			if isHTTPS {
-				s.handleHTTPS(ctx, ic)
+				s.handleHTTPS(ctx, ic, idle)
 			} else {
-				s.handlePlainHTTP(ctx, ic)
+				s.handlePlainHTTP(ctx, ic, idle)
 			}
 		}(conn)
 	}
 }
 
-func (s *Server) handleHTTPS(ctx context.Context, client net.Conn) {
+func (s *Server) trackUpstream(c net.Conn, idle time.Duration) (net.Conn, func()) {
+	s.conns.Store(c, struct{}{})
+	wrapped := &idleConn{Conn: c, idle: idle}
+	return wrapped, func() {
+		s.conns.Delete(c)
+		_ = c.Close()
+	}
+}
+
+func (s *Server) handleHTTPS(ctx context.Context, client net.Conn, idle time.Duration) {
 	_ = client.SetReadDeadline(time.Now().Add(10 * time.Second))
 	sni, replay, err := PeekClientHelloSNI(client)
 	_ = client.SetReadDeadline(time.Time{})
@@ -323,7 +346,7 @@ func (s *Server) handleHTTPS(ctx context.Context, client net.Conn) {
 		return
 	}
 
-	if !s.allowlist.Allowed(sni) {
+	if !s.currentAllowlist().Allowed(sni) {
 		// Not in allowlist -> pure raw TCP tunnel passthrough without TLS termination or cert signing.
 		s.tunneledConns.Add(1)
 		upConn, _, err := s.dialUpstreamTCP(ctx, sni, s.upstreamPort)
@@ -331,8 +354,9 @@ func (s *Server) handleHTTPS(ctx context.Context, client net.Conn) {
 			s.setLastError(fmt.Sprintf("tunnel %s failed: %v", sni, err))
 			return
 		}
-		defer upConn.Close()
-		bidirectionalCopy(wrapped, upConn)
+		trackedUp, closeUp := s.trackUpstream(upConn, idle)
+		defer closeUp()
+		bidirectionalCopy(wrapped, trackedUp)
 		return
 	}
 
@@ -340,11 +364,10 @@ func (s *Server) handleHTTPS(ctx context.Context, client net.Conn) {
 		MinVersion: tls.VersionTLS12,
 		NextProtos: []string{"http/1.1"},
 		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-			host := hello.ServerName
-			if host == "" {
-				host = sni
+			if hello.ServerName != "" && !strings.EqualFold(hello.ServerName, sni) {
+				return nil, fmt.Errorf("SNI mismatch: %q != %q", hello.ServerName, sni)
 			}
-			return s.leafCache.CertificateFor(host)
+			return s.leafCache.CertificateFor(sni)
 		},
 	})
 	hsCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -368,20 +391,21 @@ func (s *Server) handleHTTPS(ctx context.Context, client net.Conn) {
 			s.setLastError(fmt.Sprintf("upstream raw TLS for %s: %v", sni, err))
 			return
 		}
-		defer upTLS.Close()
-		bidirectionalCopy(&bufferedConn{Conn: tlsConn, br: br}, upTLS)
+		trackedUp, closeUp := s.trackUpstream(upTLS, idle)
+		defer closeUp()
+		bidirectionalCopy(&bufferedConn{Conn: tlsConn, br: br}, trackedUp)
 		return
 	}
 
-	s.serveHTTP1OverConn(ctx, tlsConn, br, sni, "https")
+	s.serveHTTP1OverConn(ctx, tlsConn, br, sni, "https", idle)
 }
 
-func (s *Server) handlePlainHTTP(ctx context.Context, client net.Conn) {
+func (s *Server) handlePlainHTTP(ctx context.Context, client net.Conn, idle time.Duration) {
 	br := bufio.NewReaderSize(client, 16*1024)
-	s.serveHTTP1OverConn(ctx, client, br, "", "http")
+	s.serveHTTP1OverConn(ctx, client, br, "", "http", idle)
 }
 
-func (s *Server) serveHTTP1OverConn(ctx context.Context, conn net.Conn, br *bufio.Reader, tlsSNI, scheme string) {
+func (s *Server) serveHTTP1OverConn(ctx context.Context, conn net.Conn, br *bufio.Reader, tlsSNI, scheme string, idle time.Duration) {
 	for {
 		if ctx.Err() != nil {
 			return
@@ -391,6 +415,10 @@ func (s *Server) serveHTTP1OverConn(ctx context.Context, conn net.Conn, br *bufi
 			if errors.Is(err, ErrHeaderBudgetExceeded) {
 				_, _ = io.WriteString(conn, "HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
 			}
+			return
+		}
+		if strings.EqualFold(req.Method, http.MethodConnect) {
+			_, _ = io.WriteString(conn, "HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
 			return
 		}
 
@@ -406,13 +434,13 @@ func (s *Server) serveHTTP1OverConn(ctx context.Context, conn net.Conn, br *bufi
 				_, _ = io.WriteString(conn, "HTTP/1.1 421 Misdirected Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
 				return
 			}
-			if !s.allowlist.Allowed(host) {
+			if !s.currentAllowlist().Allowed(host) {
 				_, _ = io.WriteString(conn, "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
 				return
 			}
 		} else {
 			s.httpRequests.Add(1)
-			if !s.allowlist.Allowed(host) {
+			if !s.currentAllowlist().Allowed(host) {
 				_, _ = io.WriteString(conn, "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
 				return
 			}
@@ -420,8 +448,16 @@ func (s *Server) serveHTTP1OverConn(ctx context.Context, conn net.Conn, br *bufi
 
 		// WebSocket / protocol upgrades bypass http.Transport and bridge raw streams.
 		if strings.EqualFold(req.Header.Get("Upgrade"), "websocket") || strings.Contains(strings.ToLower(req.Header.Get("Connection")), "upgrade") {
-			s.proxyUpgrade(ctx, conn, br, req, host, scheme)
+			s.proxyUpgrade(ctx, conn, br, req, host, scheme, idle)
 			return
+		}
+
+		// Satisfy Expect: 100-continue before sending to upstream so clients don't deadlock waiting.
+		if strings.EqualFold(strings.TrimSpace(req.Header.Get("Expect")), "100-continue") {
+			if _, werr := io.WriteString(conn, "HTTP/1.1 100 Continue\r\n\r\n"); werr != nil {
+				return
+			}
+			req.Header.Del("Expect")
 		}
 
 		tr := s.transportForHost(host, scheme)
@@ -441,12 +477,18 @@ func (s *Server) serveHTTP1OverConn(ctx context.Context, conn net.Conn, br *bufi
 			return
 		}
 
+		stripHopByHopHeaders(resp.Header)
 		// Normalize HTTP/2 upstream status line strictly back to HTTP/1.1 for h1 client compatibility.
 		resp.Proto = "HTTP/1.1"
 		resp.ProtoMajor = 1
 		resp.ProtoMinor = 1
 
 		closeAfter := req.Close || resp.Close || strings.EqualFold(req.Header.Get("Connection"), "close")
+		// EOF-delimited body (no Content-Length and no chunking) requires closing connection after write.
+		if resp.ContentLength < 0 && len(resp.TransferEncoding) == 0 {
+			closeAfter = true
+			resp.Close = true
+		}
 		// If upstream replied early while client request body was not fully drained, close client after response.
 		if req.ContentLength > 0 || len(req.TransferEncoding) > 0 {
 			closeAfter = true
@@ -461,7 +503,7 @@ func (s *Server) serveHTTP1OverConn(ctx context.Context, conn net.Conn, br *bufi
 	}
 }
 
-func (s *Server) proxyUpgrade(ctx context.Context, client net.Conn, br *bufio.Reader, req *http.Request, host, scheme string) {
+func (s *Server) proxyUpgrade(ctx context.Context, client net.Conn, br *bufio.Reader, req *http.Request, host, scheme string, idle time.Duration) {
 	var upConn net.Conn
 	var err error
 	if scheme == "https" {
@@ -473,11 +515,29 @@ func (s *Server) proxyUpgrade(ctx context.Context, client net.Conn, br *bufio.Re
 		_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
 		return
 	}
-	defer upConn.Close()
-	if err := req.Write(upConn); err != nil {
+	trackedUp, closeUp := s.trackUpstream(upConn, idle)
+	defer closeUp()
+
+	// Normalize request target strictly to origin-form and strip proxy auth headers before forwarding upgrade.
+	outReq := req.Clone(ctx)
+	outReq.RequestURI = ""
+	if outReq.URL != nil {
+		outReq.URL.Scheme = ""
+		outReq.URL.Host = ""
+		outReq.URL.Opaque = ""
+		if outReq.URL.Path == "" {
+			outReq.URL.Path = "/"
+		}
+	}
+	outReq.Host = host
+	outReq.Header.Del("Proxy-Authorization")
+	outReq.Header.Del("Proxy-Authenticate")
+	outReq.Header.Del("Proxy-Connection")
+
+	if err := outReq.Write(trackedUp); err != nil {
 		return
 	}
-	bidirectionalCopy(&bufferedConn{Conn: client, br: br}, upConn)
+	bidirectionalCopy(&bufferedConn{Conn: client, br: br}, trackedUp)
 }
 
 func (s *Server) transportForHost(host, scheme string) *http.Transport {
@@ -497,6 +557,7 @@ func (s *Server) transportForHost(host, scheme string) *http.Transport {
 		}
 	}
 	tr := &http.Transport{
+		DisableCompression:    true,
 		MaxIdleConns:          32,
 		MaxIdleConnsPerHost:   16,
 		IdleConnTimeout:       90 * time.Second,
@@ -558,7 +619,6 @@ func (s *Server) dialUpstreamTCP(ctx context.Context, domain string, port int) (
 
 	// Happy-eyeballs style concurrent race across candidate IPs (first connected wins).
 	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
 
 	type dialRes struct {
 		conn net.Conn
@@ -566,30 +626,52 @@ func (s *Server) dialUpstreamTCP(ctx context.Context, domain string, port int) (
 		err  error
 	}
 	ch := make(chan dialRes, len(ips))
+	var wg sync.WaitGroup
 	for _, ip := range ips {
+		wg.Add(1)
 		go func(targetIP string) {
+			defer wg.Done()
 			var d net.Dialer
 			c, derr := d.DialContext(dialCtx, "tcp", net.JoinHostPort(targetIP, strconv.Itoa(port)))
-			select {
-			case ch <- dialRes{conn: c, ip: targetIP, err: derr}:
-			case <-dialCtx.Done():
-				if c != nil {
-					_ = c.Close()
+			ch <- dialRes{conn: c, ip: targetIP, err: derr}
+		}(ip)
+	}
+	go func() {
+		wg.Wait()
+		close(ch)
+	}()
+
+	drainRest := func() {
+		cancel()
+		go func() {
+			for rem := range ch {
+				if rem.conn != nil {
+					_ = rem.conn.Close()
 				}
 			}
-		}(ip)
+		}()
 	}
 
 	var lastErr error
 	for i := 0; i < len(ips); i++ {
-		res := <-ch
-		if res.err == nil && res.conn != nil {
-			cancel()
-			s.lastUpstreamIP.Store(res.ip)
-			return res.conn, res.ip, nil
+		select {
+		case res, ok := <-ch:
+			if !ok {
+				drainRest()
+				return nil, "", fmt.Errorf("all %d upstream IPs failed for %s: %w", len(ips), domain, lastErr)
+			}
+			if res.err == nil && res.conn != nil {
+				s.lastUpstreamIP.Store(res.ip)
+				drainRest()
+				return res.conn, res.ip, nil
+			}
+			lastErr = res.err
+		case <-dialCtx.Done():
+			drainRest()
+			return nil, "", fmt.Errorf("upstream dial canceled for %s: %w", domain, dialCtx.Err())
 		}
-		lastErr = res.err
 	}
+	drainRest()
 	return nil, "", fmt.Errorf("all %d upstream IPs failed for %s: %w", len(ips), domain, lastErr)
 }
 
@@ -627,9 +709,8 @@ func (s *Server) resolveUpstreamIPs(ctx context.Context, domain string) ([]strin
 	}
 	var out []string
 	for _, a := range addrs {
-		ip := net.ParseIP(a)
-		if ip != nil && !ip.IsLoopback() {
-			out = append(out, a)
+		if pub, ok := netguard.ParseRoutablePublicIP(a); ok {
+			out = append(out, pub)
 		}
 	}
 	return out, nil
@@ -676,6 +757,13 @@ func (p *prefixConn) Read(b []byte) (int, error) {
 	return p.Conn.Read(b)
 }
 
+func (p *prefixConn) CloseWrite() error {
+	if cw, ok := p.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+
 type bufferedConn struct {
 	net.Conn
 	br *bufio.Reader
@@ -683,6 +771,13 @@ type bufferedConn struct {
 
 func (b *bufferedConn) Read(p []byte) (int, error) {
 	return b.br.Read(p)
+}
+
+func (b *bufferedConn) CloseWrite() error {
+	if cw, ok := b.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
 }
 
 type idleConn struct {
@@ -698,4 +793,11 @@ func (i *idleConn) Read(p []byte) (int, error) {
 func (i *idleConn) Write(p []byte) (int, error) {
 	_ = i.Conn.SetWriteDeadline(time.Now().Add(i.idle))
 	return i.Conn.Write(p)
+}
+
+func (i *idleConn) CloseWrite() error {
+	if cw, ok := i.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
 }

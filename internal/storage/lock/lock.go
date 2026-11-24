@@ -53,7 +53,7 @@ func Acquire(ctx context.Context, lockPath string, opts Options) (*Handle, error
 	if opts.PollInterval <= 0 {
 		opts.PollInterval = DefaultOptions().PollInterval
 	}
-	if err := os.MkdirAll(filepath.Dir(lockPath), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
 		return nil, fmt.Errorf("create lock parent dir: %w", err)
 	}
 
@@ -111,6 +111,10 @@ func (h *Handle) Release() error {
 
 // InspectHolder returns a best-effort human-readable summary of the last recorded lock owner.
 func InspectHolder(lockPath string) string {
+	info, err := os.Lstat(lockPath)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() > 4096 {
+		return ""
+	}
 	data, err := os.ReadFile(lockPath)
 	if err != nil || len(data) == 0 {
 		return ""

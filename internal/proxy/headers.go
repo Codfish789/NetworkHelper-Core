@@ -101,9 +101,10 @@ func readLineLimited(br *bufio.Reader, limit int) ([]byte, error) {
 }
 
 // LooksLikeHTTP returns true if the peeked initial bytes match a standard HTTP/1.x method prefix.
+// Forward-proxy CONNECT is intentionally excluded.
 func LooksLikeHTTP(peek []byte) bool {
 	s := string(peek)
-	for _, m := range []string{"GET ", "POST ", "PUT ", "DELETE ", "HEAD ", "OPTIONS ", "PATCH ", "CONNECT ", "TRACE "} {
+	for _, m := range []string{"GET ", "POST ", "PUT ", "DELETE ", "HEAD ", "OPTIONS ", "PATCH ", "TRACE "} {
 		if strings.HasPrefix(s, m) {
 			return true
 		}
@@ -111,28 +112,47 @@ func LooksLikeHTTP(peek []byte) bool {
 	return false
 }
 
-// PeekClientHelloSNI reads and buffers a TLS ClientHello record from r without consuming it
-// from the returned replay bytes, extracting the SNI hostname if present.
+// PeekClientHelloSNI reads and buffers one or more fragmented TLS ClientHello handshake records
+// from r (up to maxClientHelloBytes) without consuming them from the returned replay bytes.
 func PeekClientHelloSNI(r io.Reader) (sni string, replay []byte, err error) {
-	var hdr [5]byte
-	if _, err := io.ReadFull(r, hdr[:]); err != nil {
-		return "", nil, err
+	var hsPayload []byte
+	expectedHSLen := -1
+
+	for len(replay) < maxClientHelloBytes {
+		var hdr [5]byte
+		if _, err := io.ReadFull(r, hdr[:]); err != nil {
+			if len(replay) > 0 {
+				return parseSNIFromClientHello(hsPayload), replay, nil
+			}
+			return "", nil, err
+		}
+		replay = append(replay, hdr[:]...)
+		// Record type 22 = Handshake.
+		if hdr[0] != 22 {
+			return "", replay, nil
+		}
+		recLen := int(binary.BigEndian.Uint16(hdr[3:5]))
+		if recLen <= 0 || len(replay)+recLen > maxClientHelloBytes {
+			return "", replay, nil
+		}
+		payload := make([]byte, recLen)
+		if _, err := io.ReadFull(r, payload); err != nil {
+			return "", replay, err
+		}
+		replay = append(replay, payload...)
+		hsPayload = append(hsPayload, payload...)
+
+		if expectedHSLen < 0 && len(hsPayload) >= 4 {
+			if hsPayload[0] != 0x01 {
+				return "", replay, nil
+			}
+			expectedHSLen = 4 + (int(hsPayload[1])<<16 | int(hsPayload[2])<<8 | int(hsPayload[3]))
+		}
+		if expectedHSLen > 0 && len(hsPayload) >= expectedHSLen {
+			break
+		}
 	}
-	replay = append(replay, hdr[:]...)
-	// Record type 22 = Handshake.
-	if hdr[0] != 22 {
-		return "", replay, nil
-	}
-	recLen := int(binary.BigEndian.Uint16(hdr[3:5]))
-	if recLen <= 0 || recLen > maxClientHelloBytes {
-		return "", replay, nil
-	}
-	payload := make([]byte, recLen)
-	if _, err := io.ReadFull(r, payload); err != nil {
-		return "", replay, err
-	}
-	replay = append(replay, payload...)
-	return parseSNIFromClientHello(payload), replay, nil
+	return parseSNIFromClientHello(hsPayload), replay, nil
 }
 
 func parseSNIFromClientHello(data []byte) string {

@@ -2,6 +2,7 @@ package redirect
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -9,6 +10,12 @@ import (
 
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
 )
+
+// ErrUnsupportedPlatform indicates automatic OS firewall redirection is not available on this platform.
+var ErrUnsupportedPlatform = errors.New("automatic loopback redirect is only supported on Linux")
+
+// ErrPermissionDenied indicates insufficient OS privileges to modify firewall rules.
+var ErrPermissionDenied = errors.New("root privileges required for firewall redirect")
 
 // ParseTarget extracts the loopback IP and proxy port to determine if 443->targetPort redirection is needed.
 func ParseTarget(cfg v1.Config) (loopbackIP string, targetPort int, needed bool, err error) {

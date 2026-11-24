@@ -13,8 +13,15 @@ coverage.html
 # Runtime state and secrets (never commit CA private keys or live state)
 config.yaml
 rules.yaml
+subscriptions.yaml
 state.json
+control.secret
+core-endpoint.json
 cloudflare-ip.txt
+audit.jsonl
+audit.jsonl.*
+backups/
+*.bak
 ca/
 *.pem
 *.key

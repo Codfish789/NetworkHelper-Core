@@ -87,11 +87,13 @@ func runSingleFlush(ctx context.Context) (string, error, bool) {
 			return "", nil, true
 		}
 		out1, err1 := platform.RunCommand(ctx, dsc, "-flushcache")
-		if killall, kerr := platform.ResolveSystemBinary("killall"); kerr == nil {
-			_, _ = platform.RunCommand(ctx, killall, "-HUP", "mDNSResponder")
-		}
 		if err1 != nil {
 			return "dscacheutil -flushcache", fmt.Errorf("%w: %s", err1, strings.TrimSpace(out1)), false
+		}
+		if killall, kerr := platform.ResolveSystemBinary("killall"); kerr == nil {
+			if out2, err2 := platform.RunCommand(ctx, killall, "-HUP", "mDNSResponder"); err2 != nil {
+				return "dscacheutil -flushcache && killall -HUP mDNSResponder", fmt.Errorf("mDNSResponder HUP failed: %w: %s", err2, strings.TrimSpace(out2)), false
+			}
 		}
 		return "dscacheutil -flushcache && killall -HUP mDNSResponder", nil, false
 
@@ -101,7 +103,7 @@ func runSingleFlush(ctx context.Context) (string, error, bool) {
 			{"systemd-resolve", "--flush-caches"},
 			{"nscd", "-i", "hosts"},
 			{"nmcli", "general", "reload", "dns-full"},
-			{"pkill", "-HUP", "dnsmasq"},
+			{"pkill", "-x", "-HUP", "dnsmasq"},
 		}
 		anyPresent := false
 		var lastErr error

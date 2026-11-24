@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/Codfish789/NetworkHelper-Core/internal/storage/atomic"
 	"github.com/Codfish789/NetworkHelper-Core/internal/storage/lock"
 )
 
@@ -19,7 +20,7 @@ type InstanceGuard struct {
 
 // AcquireInstanceLock exclusively locks dataDir for this Core instance.
 func AcquireInstanceLock(dataDir string) (*InstanceGuard, error) {
-	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create data dir: %w", err)
 	}
 	lockFile := filepath.Join(dataDir, "core.instance.lock")
@@ -31,7 +32,7 @@ func AcquireInstanceLock(dataDir string) (*InstanceGuard, error) {
 		return nil, fmt.Errorf("another NetworkHelper-Core instance is already active in %s: %w", dataDir, err)
 	}
 	pidFile := filepath.Join(dataDir, "networkhelper-core.pid")
-	_ = os.WriteFile(pidFile, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o600)
+	_ = atomic.WriteFile(pidFile, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o600)
 	return &InstanceGuard{handle: h, pidFile: pidFile}, nil
 }
 

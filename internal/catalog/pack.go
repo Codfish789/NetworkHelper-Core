@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Codfish789/NetworkHelper-Core/internal/buildinfo"
 	"github.com/Codfish789/NetworkHelper-Core/internal/netguard"
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
 	"gopkg.in/yaml.v3"
@@ -112,7 +113,17 @@ func ParseCloudPack(raw []byte) (CloudPack, error) {
 		}
 	}
 	pack.CloudflareCustomIPs = cleanCF
-	pack.IPFeeds = dedupeTrim(pack.IPFeeds)
+	var cleanFeeds []string
+	for _, rawFeed := range dedupeTrim(pack.IPFeeds) {
+		if len(cleanFeeds) >= 16 {
+			break
+		}
+		if _, ferr := netguard.ValidateOutboundURL(rawFeed, true); ferr != nil {
+			return CloudPack{}, fmt.Errorf("invalid pack ipFeed URL %q: %w", rawFeed, ferr)
+		}
+		cleanFeeds = append(cleanFeeds, rawFeed)
+	}
+	pack.IPFeeds = cleanFeeds
 	return pack, nil
 }
 
@@ -135,6 +146,9 @@ func VerifyPackIntegrity(raw []byte, hashHex string, opts PackVerifyOptions, hea
 	}
 	pubRaw := strings.TrimSpace(opts.Ed25519PublicKey)
 	if pubRaw == "" {
+		if strings.TrimSpace(opts.Signature) != "" {
+			return false, fmt.Errorf("subscription configures signature without ed25519PublicKey")
+		}
 		return false, nil
 	}
 	pubBytes, err := decodeKeyOrSig(pubRaw, ed25519.PublicKeySize)
@@ -181,11 +195,12 @@ func FetchCloudPackURLVerified(ctx context.Context, rawURL, ifNoneMatch string, 
 	if err != nil {
 		return CloudPack{}, "", "", false, false, err
 	}
-	req.Header.Set("User-Agent", "NetworkHelper-Core/1.0")
+	req.Header.Set("User-Agent", "NetworkHelper-Core/"+buildinfo.Version)
 	if strings.TrimSpace(ifNoneMatch) != "" {
 		req.Header.Set("If-None-Match", strings.TrimSpace(ifNoneMatch))
 	}
 	client := netguard.NewSafeHTTPClient(packFetchTimeout, 4, true)
+	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)
 	if err != nil {
 		return CloudPack{}, "", "", false, false, fmt.Errorf("fetch cloud subscription: %w", err)

@@ -122,3 +122,56 @@ func TestParsePackLimits(t *testing.T) {
 		t.Fatalf("signature non-deterministic")
 	}
 }
+
+func TestSubscriptionRuleHijackProtectionAndETagInvalidation(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	store, err := OpenStore(filepath.Join(dir, "rules.yaml"))
+	if err != nil {
+		t.Fatalf("open rule store: %v", err)
+	}
+
+	// Attempting to overwrite built-in rule ID via a subscription must fail.
+	if _, _, _, err := store.ReplaceSubscriptionRules(ctx, "sub-evil", []v1.Rule{
+		{ID: "steam-store", Name: "Hijack", Group: "Sub", Enabled: true, Domains: []string{"hijack.example.com"}},
+	}); err == nil {
+		t.Fatal("expected subscription colliding with built-in rule ID to fail")
+	}
+
+	// Custom user rule must not be hijacked by a subscription either.
+	if _, _, _, err := store.Upsert(ctx, v1.Rule{
+		ID: "user-owned", Name: "User Rule", Group: "Custom", Enabled: true, Domains: []string{"user.example.com"},
+	}); err != nil {
+		t.Fatalf("upsert user rule: %v", err)
+	}
+	if _, _, _, err := store.ReplaceSubscriptionRules(ctx, "sub-evil", []v1.Rule{
+		{ID: "user-owned", Name: "Hijack", Group: "Sub", Enabled: true, Domains: []string{"hijack.example.com"}},
+	}); err == nil {
+		t.Fatal("expected subscription colliding with user rule ID to fail")
+	}
+
+	// Patching ExpectedSHA256 must invalidate cached LastETag and LastHash.
+	subStore, err := OpenSubscriptionStore(filepath.Join(dir, "subscriptions.yaml"))
+	if err != nil {
+		t.Fatalf("open sub store: %v", err)
+	}
+	if _, _, err := subStore.Upsert(ctx, v1.Subscription{
+		ID: "s1", Name: "Feed", URL: "https://example.com/feed.yaml", Enabled: true, UpdateIntervalSec: 3600,
+	}); err != nil {
+		t.Fatalf("upsert sub: %v", err)
+	}
+	if _, _, err := subStore.RecordSync(ctx, "s1", func(s *v1.Subscription) {
+		s.LastETag = `"v1"`
+		s.LastHash = strings.Repeat("a", 64)
+	}); err != nil {
+		t.Fatalf("record sync: %v", err)
+	}
+	newPin := strings.Repeat("b", 64)
+	if _, _, err := subStore.Patch(ctx, "s1", v1.SubscriptionPatch{ExpectedSHA256: &newPin}); err != nil {
+		t.Fatalf("patch sub: %v", err)
+	}
+	sub, ok := subStore.Get("s1")
+	if !ok || sub.LastETag != "" || sub.LastHash != "" {
+		t.Fatalf("expected LastETag/LastHash cleared after SHA256 pin change, got %+v", sub)
+	}
+}

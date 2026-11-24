@@ -14,12 +14,13 @@ const defaultLogRingCap = 2000
 
 // LogRing retains bounded structured daemon logs in memory and forwards them to EventBus.
 type LogRing struct {
-	mu      sync.Mutex
-	seq     int64
-	entries []v1.LogEntry
-	cap     int
-	bus     *EventBus
-	mirror  io.Writer
+	mu       sync.Mutex
+	mirrorMu sync.Mutex
+	seq      int64
+	entries  []v1.LogEntry
+	cap      int
+	bus      *EventBus
+	mirror   io.Writer
 }
 
 // NewLogRing builds a bounded structured logger.
@@ -66,7 +67,9 @@ func (l *LogRing) log(level, component, msg string, fields map[string]any) {
 	l.mu.Unlock()
 
 	if w != nil {
+		l.mirrorMu.Lock()
 		_, _ = fmt.Fprintf(w, "%s [%s] %s: %s\n", entry.Timestamp.Format(time.RFC3339), strings.ToUpper(level), component, msg)
+		l.mirrorMu.Unlock()
 	}
 	if l.bus != nil {
 		l.bus.Publish("log.entry", "", entry)

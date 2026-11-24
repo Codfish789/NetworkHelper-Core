@@ -32,10 +32,11 @@ type Answer struct {
 
 // Response is the parsed result of a DNS wire response packet.
 type Response struct {
-	TxID      uint16
-	RCode     uint8
-	Truncated bool
-	Answers   []Answer
+	TxID         uint16
+	RCode        uint8
+	Truncated    bool
+	QuestionName string
+	Answers      []Answer
 }
 
 // BuildQuery constructs a minimal RFC 1035 standard recursion-desired DNS query packet.
@@ -87,9 +88,12 @@ func ParseResponse(pkt []byte, expectedTxID uint16) (Response, error) {
 
 	offset := headerLen
 	for i := 0; i < qdCount; i++ {
-		next, err := skipName(pkt, offset)
+		qname, next, err := decodeName(pkt, offset)
 		if err != nil {
 			return Response{}, err
+		}
+		if i == 0 {
+			resp.QuestionName = qname
 		}
 		if next+4 > len(pkt) {
 			return Response{}, fmt.Errorf("%w: truncated question section", ErrMalformedPacket)
@@ -141,6 +145,52 @@ func ParseResponse(pkt []byte, expectedTxID uint16) (Response, error) {
 		offset = rdataEnd
 	}
 	return resp, nil
+}
+
+func decodeName(pkt []byte, offset int) (string, int, error) {
+	var labels []string
+	cur := offset
+	nextAfter := -1
+	jumps := 0
+	for {
+		if cur >= len(pkt) {
+			return "", 0, fmt.Errorf("%w: name exceeds packet bounds", ErrMalformedPacket)
+		}
+		length := pkt[cur]
+		if length == 0 {
+			if nextAfter < 0 {
+				nextAfter = cur + 1
+			}
+			return strings.ToLower(strings.Join(labels, ".")), nextAfter, nil
+		}
+		if length&0xC0 == 0xC0 {
+			if cur+1 >= len(pkt) {
+				return "", 0, fmt.Errorf("%w: truncated compression pointer", ErrMalformedPacket)
+			}
+			ptr := int(binary.BigEndian.Uint16(pkt[cur:cur+2]) & 0x3FFF)
+			if ptr >= len(pkt) {
+				return "", 0, fmt.Errorf("%w: pointer out of bounds", ErrMalformedPacket)
+			}
+			if nextAfter < 0 {
+				nextAfter = cur + 2
+			}
+			jumps++
+			if jumps > maxPtrJumps {
+				return "", 0, ErrCompressionLoop
+			}
+			cur = ptr
+			continue
+		}
+		if length&0xC0 != 0 {
+			return "", 0, fmt.Errorf("%w: reserved label flags 0x%02x", ErrMalformedPacket, length)
+		}
+		end := cur + 1 + int(length)
+		if end > len(pkt) {
+			return "", 0, fmt.Errorf("%w: label exceeds packet bounds", ErrMalformedPacket)
+		}
+		labels = append(labels, string(pkt[cur+1:end]))
+		cur = end
+	}
 }
 
 func skipName(pkt []byte, offset int) (int, error) {

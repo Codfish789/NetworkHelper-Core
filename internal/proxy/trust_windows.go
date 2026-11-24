@@ -4,103 +4,176 @@ package proxy
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strings"
+	"unsafe"
 
-	"github.com/Codfish789/NetworkHelper-Core/internal/platform"
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
+	"golang.org/x/sys/windows"
 )
 
-func platformInspectSystemTrust(ctx context.Context, pair *CAPair) (trusted bool, untrusted bool, detail string) {
-	psBin, err := platform.ResolveSystemBinary("powershell")
-	if err != nil {
-		return false, false, fmt.Sprintf("Windows store query unavailable: %v", err)
-	}
-	fp := strings.ToUpper(pair.Fingerprint)
-	script := fmt.Sprintf(`
-$target = '%s'
-function Has-Cert($storeName, $loc) {
-  try {
-    $s = New-Object System.Security.Cryptography.X509Certificates.X509Store($storeName, $loc)
-    $s.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadOnly)
-    foreach ($c in $s.Certificates) {
-      $sha = [System.Security.Cryptography.SHA256]::Create().ComputeHash($c.RawData)
-      $hex = ([BitConverter]::ToString($sha) -replace '-', '').ToUpperInvariant()
-      if ($hex -eq $target) { $s.Close(); return $true }
-    }
-    $s.Close()
-  } catch {}
-  return $false
-}
-$rootLM = Has-Cert 'Root' 'LocalMachine'
-$rootCU = Has-Cert 'Root' 'CurrentUser'
-$disLM  = Has-Cert 'Disallowed' 'LocalMachine'
-$disCU  = Has-Cert 'Disallowed' 'CurrentUser'
-Write-Output ("ROOT=" + ($rootLM -or $rootCU) + ";DISALLOWED=" + ($disLM -or $disCU))
-`, fp)
+const (
+	certStoreProvSystemW        = 10
+	certSystemStoreCurrentUser  = 0x00010000
+	certSystemStoreLocalMachine = 0x00020000
+	certStoreReadOnlyFlag       = 0x00008000
+	certStoreOpenExistingFlag   = 0x00004000
+	certStoreAddReplaceExisting = 3
+	certEncodingX509AndPKCS7    = windows.X509_ASN_ENCODING | windows.PKCS_7_ASN_ENCODING
+	cryptErrNotFound            = 0x80092004
+)
 
-	out, err := platform.RunCommand(ctx, psBin, "-NoProfile", "-NonInteractive", "-Command", script)
+var (
+	crypt32DLL                    = windows.NewLazySystemDLL("crypt32.dll")
+	procCertAddEncodedCertToStore = crypt32DLL.NewProc("CertAddEncodedCertificateToStore")
+	procCertDeleteCertFromStore   = crypt32DLL.NewProc("CertDeleteCertificateFromStore")
+	procCertDuplicateCertContext  = crypt32DLL.NewProc("CertDuplicateCertificateContext")
+)
+
+func openWinCertStore(storeName string, flags uint32) (windows.Handle, error) {
+	namePtr, err := windows.UTF16PtrFromString(storeName)
 	if err != nil {
-		return false, false, fmt.Sprintf("Windows store query failed: %v", err)
+		return 0, err
 	}
-	hasRoot := strings.Contains(out, "ROOT=True")
-	hasDis := strings.Contains(out, "DISALLOWED=True")
-	if hasDis {
+	return windows.CertOpenStore(
+		certStoreProvSystemW,
+		0,
+		0,
+		flags,
+		uintptr(unsafe.Pointer(namePtr)),
+	)
+}
+
+func certContextSHA256(cc *windows.CertContext) string {
+	if cc == nil || cc.EncodedCert == nil || cc.Length == 0 {
+		return ""
+	}
+	der := unsafe.Slice(cc.EncodedCert, cc.Length)
+	sum := sha256.Sum256(der)
+	return strings.ToUpper(hex.EncodeToString(sum[:]))
+}
+
+func storeHasCert(storeName string, locationFlag uint32, targetFP string) (bool, error) {
+	store, err := openWinCertStore(storeName, locationFlag|certStoreReadOnlyFlag|certStoreOpenExistingFlag)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = windows.CertCloseStore(store, 0) }()
+
+	var prev *windows.CertContext
+	for {
+		cur, err := windows.CertEnumCertificatesInStore(store, prev)
+		if err != nil {
+			if errno, ok := err.(windows.Errno); ok && uint32(errno) == cryptErrNotFound {
+				return false, nil
+			}
+			return false, nil
+		}
+		if cur == nil {
+			return false, nil
+		}
+		if certContextSHA256(cur) == targetFP {
+			_ = windows.CertFreeCertificateContext(cur)
+			return true, nil
+		}
+		prev = cur
+	}
+}
+
+func platformInspectSystemTrust(_ context.Context, pair *CAPair) (trusted bool, untrusted bool, detail string) {
+	fp := strings.ToUpper(pair.Fingerprint)
+	disLM, _ := storeHasCert("Disallowed", certSystemStoreLocalMachine, fp)
+	disCU, _ := storeHasCert("Disallowed", certSystemStoreCurrentUser, fp)
+	if disLM || disCU {
 		return false, true, "Certificate is listed in Windows Disallowed (Untrusted) store"
 	}
-	if hasRoot {
-		return true, false, "Trusted in Windows Root Certificate Store"
+	rootLM, _ := storeHasCert("Root", certSystemStoreLocalMachine, fp)
+	rootCU, _ := storeHasCert("Root", certSystemStoreCurrentUser, fp)
+	if rootLM {
+		return true, false, "Trusted in Windows LocalMachine Root Certificate Store"
+	}
+	if rootCU {
+		return true, false, "Trusted in Windows CurrentUser Root Certificate Store"
 	}
 	return false, false, "Not installed in Windows Root Certificate Store"
 }
 
-func platformInstallSystemTrust(ctx context.Context, pair *CAPair) error {
-	certutilBin, err := platform.ResolveSystemBinary("certutil")
-	if err != nil {
-		return fmt.Errorf("resolve certutil.exe: %w", err)
+func platformInstallSystemTrust(_ context.Context, pair *CAPair) error {
+	if pair == nil || pair.Cert == nil || len(pair.Cert.Raw) == 0 {
+		return fmt.Errorf("CA certificate is empty")
 	}
-	out, err := platform.RunCommand(ctx, certutilBin, "-addstore", "-f", "Root", pair.CertPath)
+	store, err := openWinCertStore("Root", certSystemStoreLocalMachine|certStoreOpenExistingFlag)
 	if err != nil {
-		return fmt.Errorf("Windows certutil install failed (Administrator privileges required): %w (%s)", err, strings.TrimSpace(out))
+		return fmt.Errorf("open Windows LocalMachine Root store (Administrator privileges required): %w", err)
+	}
+	defer func() { _ = windows.CertCloseStore(store, 0) }()
+
+	raw := pair.Cert.Raw
+	r1, _, callErr := procCertAddEncodedCertToStore.Call(
+		uintptr(store),
+		uintptr(certEncodingX509AndPKCS7),
+		uintptr(unsafe.Pointer(&raw[0])),
+		uintptr(len(raw)),
+		uintptr(certStoreAddReplaceExisting),
+		0,
+	)
+	if r1 == 0 {
+		return fmt.Errorf("CertAddEncodedCertificateToStore failed: %w", callErr)
 	}
 	return nil
 }
 
-func platformRemoveSystemTrust(ctx context.Context, pair *CAPair) error {
-	psBin, err := platform.ResolveSystemBinary("powershell")
-	if err != nil {
-		return fmt.Errorf("resolve powershell.exe: %w", err)
+func removeCertFromStore(storeName string, locationFlag uint32, targetFP string) (removed int, err error) {
+	// First check read-only whether the certificate is present so non-elevated runs don't fail
+	// when LocalMachine does not even contain the cert.
+	present, _ := storeHasCert(storeName, locationFlag, targetFP)
+	if !present {
+		return 0, nil
 	}
-	fp := strings.ToUpper(pair.Fingerprint)
-	script := fmt.Sprintf(`
-$target = '%s'
-$removed = 0
-$errs = @()
-foreach ($loc in @('LocalMachine', 'CurrentUser')) {
-  try {
-    $s = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root', $loc)
-    $s.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
-    $toDel = @()
-    foreach ($c in $s.Certificates) {
-      $sha = [System.Security.Cryptography.SHA256]::Create().ComputeHash($c.RawData)
-      $hex = ([BitConverter]::ToString($sha) -replace '-', '').ToUpperInvariant()
-      if ($hex -eq $target) { $toDel += $c }
-    }
-    foreach ($c in $toDel) { $s.Remove($c); $removed++ }
-    $s.Close()
-  } catch {
-    $errs += ("$loc: " + $_.Exception.Message)
-  }
-}
-Write-Output "REMOVED=$removed"
-if ($removed -eq 0 -and $errs.Count -gt 0) {
-  Write-Error ($errs -join '; ')
-  exit 1
-}
-`, fp)
-	out, err := platform.RunCommand(ctx, psBin, "-NoProfile", "-NonInteractive", "-Command", script)
+	store, err := openWinCertStore(storeName, locationFlag|certStoreOpenExistingFlag)
 	if err != nil {
-		return fmt.Errorf("Windows CA removal failed: %w (%s)", err, strings.TrimSpace(out))
+		return 0, err
+	}
+	defer func() { _ = windows.CertCloseStore(store, 0) }()
+
+	var prev *windows.CertContext
+	for {
+		cur, enumErr := windows.CertEnumCertificatesInStore(store, prev)
+		if enumErr != nil || cur == nil {
+			break
+		}
+		if certContextSHA256(cur) == targetFP {
+			// Duplicate context because CertDeleteCertificateFromStore frees the context passed to it.
+			dup, _, _ := procCertDuplicateCertContext.Call(uintptr(unsafe.Pointer(cur)))
+			if dup == 0 {
+				prev = cur
+				return removed, fmt.Errorf("CertDuplicateCertificateContext failed")
+			}
+			r1, _, delErr := procCertDeleteCertFromStore.Call(dup)
+			if r1 == 0 {
+				_ = windows.CertFreeCertificateContext(cur)
+				return removed, fmt.Errorf("CertDeleteCertificateFromStore failed: %w", delErr)
+			}
+			removed++
+		}
+		prev = cur
+	}
+	return removed, nil
+}
+
+func platformRemoveSystemTrust(_ context.Context, pair *CAPair) error {
+	fp := strings.ToUpper(pair.Fingerprint)
+	var errs []string
+	if _, err := removeCertFromStore("Root", certSystemStoreLocalMachine, fp); err != nil {
+		errs = append(errs, fmt.Sprintf("LocalMachine\\Root: %v", err))
+	}
+	if _, err := removeCertFromStore("Root", certSystemStoreCurrentUser, fp); err != nil {
+		errs = append(errs, fmt.Sprintf("CurrentUser\\Root: %v", err))
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("Windows CA removal failed: %s", strings.Join(errs, "; "))
 	}
 	return nil
 }

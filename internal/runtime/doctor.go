@@ -2,11 +2,16 @@ package runtime
 
 import (
 	"context"
+	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/Codfish789/NetworkHelper-Core/internal/buildinfo"
+	"github.com/Codfish789/NetworkHelper-Core/internal/catalog"
 	"github.com/Codfish789/NetworkHelper-Core/internal/config"
 	"github.com/Codfish789/NetworkHelper-Core/internal/hosts"
 	"github.com/Codfish789/NetworkHelper-Core/internal/i18n"
@@ -14,6 +19,73 @@ import (
 	"github.com/Codfish789/NetworkHelper-Core/internal/redirect"
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
 )
+
+// ReadOnlyDoctorOptions configures standalone passive diagnostics without mutating disk or starting services.
+type ReadOnlyDoctorOptions struct {
+	DataDir      string
+	HostsPath    string
+	ExplicitLang string
+	AcceptLang   string
+	Mode         string
+}
+
+// RunReadOnlyDoctor performs purely passive diagnostics without creating directories,
+// writing config/CA/lock files, binding ports, starting background loops, or touching /etc/hosts.
+func RunReadOnlyDoctor(ctx context.Context, opts ReadOnlyDoctorOptions) (v1.DoctorReport, error) {
+	absDir := strings.TrimSpace(opts.DataDir)
+	if absDir != "" {
+		if a, err := filepath.Abs(absDir); err == nil {
+			absDir = a
+		}
+	}
+	cfgPath := filepath.Join(absDir, "config.yaml")
+	cfg, err := config.LoadFile(cfgPath)
+	if err != nil {
+		return v1.DoctorReport{}, err
+	}
+	hostsPath := strings.TrimSpace(opts.HostsPath)
+	if hostsPath == "" {
+		hostsPath = hosts.DefaultSystemPath()
+	}
+	mode := strings.TrimSpace(opts.Mode)
+	if mode == "" {
+		mode = "doctor"
+	}
+
+	var subs []v1.Subscription
+	subsPath := filepath.Join(absDir, "subscriptions.yaml")
+	if _, serr := os.Stat(subsPath); serr == nil {
+		if ss, err := catalog.OpenSubscriptionStore(subsPath); err == nil {
+			subs, _ = ss.Snapshot()
+		}
+	}
+
+	hostsMgr := hosts.NewManager(hostsPath, absDir)
+	ipSt := v1.IPAutoUpdateStatus{
+		Running:               false,
+		Enabled:               cfg.IPAutoUpdate.Enabled,
+		IntervalSec:           cfg.IPAutoUpdate.IntervalSec,
+		AttemptsPerInterval:   cfg.IPAutoUpdate.AttemptsPerInterval,
+		AttemptSpacingSec:     cfg.IPAutoUpdate.IntervalSec / max(1, cfg.IPAutoUpdate.AttemptsPerInterval),
+		RetryBackoffSec:       cfg.IPAutoUpdate.RetryBackoffSec,
+		RefreshCloudflarePool: cfg.IPAutoUpdate.RefreshCloudflarePool,
+		ProbeOnUpdate:         cfg.IPAutoUpdate.ProbeOnUpdate,
+		ApplyOnUpdate:         cfg.IPAutoUpdate.ApplyOnUpdate,
+		CustomFeedURLs:        append([]string(nil), cfg.IPAutoUpdate.CustomFeedURLs...),
+	}
+	return buildDoctorReport(ctx, doctorInput{
+		cfg:          cfg,
+		dataDir:      absDir,
+		mode:         mode,
+		hostsMgr:     hostsMgr,
+		proxyStatus:  v1.ProxyStatus{Running: false, Listen: cfg.Proxy.Listen, SNIMode: cfg.Proxy.SNIMode},
+		subs:         subs,
+		ipStatus:     ipSt,
+		explicitLang: opts.ExplicitLang,
+		acceptLang:   opts.AcceptLang,
+		passive:      true,
+	}), nil
+}
 
 // RunDoctor executes a strictly read-only multi-subsystem health diagnostic report
 // using Core's configured language.
@@ -25,7 +97,55 @@ func (d *Daemon) RunDoctor(ctx context.Context) v1.DoctorReport {
 // localized according to explicitLang / acceptLang / config.language.
 func (d *Daemon) RunDoctorLocalized(ctx context.Context, explicitLang, acceptLang string) v1.DoctorReport {
 	cfg, _ := d.cfgStore.Snapshot()
-	loc := i18n.Resolve(cfg.Language, explicitLang, acceptLang)
+	subs, _ := d.subStore.Snapshot()
+	return buildDoctorReport(ctx, doctorInput{
+		cfg:          cfg,
+		dataDir:      d.dataDir,
+		mode:         d.mode,
+		hostsMgr:     d.hostsMgr,
+		proxyStatus:  d.proxySrv.Status(),
+		subs:         subs,
+		ipStatus:     d.ipUpdater.Status(),
+		explicitLang: explicitLang,
+		acceptLang:   acceptLang,
+		passive:      false,
+	})
+}
+
+type doctorInput struct {
+	cfg          v1.Config
+	dataDir      string
+	mode         string
+	hostsMgr     *hosts.Manager
+	proxyStatus  v1.ProxyStatus
+	subs         []v1.Subscription
+	ipStatus     v1.IPAutoUpdateStatus
+	explicitLang string
+	acceptLang   string
+	passive      bool
+}
+
+func shortFingerprint(fp string) string {
+	if len(fp) > 16 {
+		return fp[:16]
+	}
+	return fp
+}
+
+func effectiveDoctorCA(mode, dataDir string, cfg v1.Config) (string, v1.ProxyConfig) {
+	p := cfg.Proxy
+	if mode == "service" {
+		p.CADir = ""
+		p.NSSUser = ""
+		p.NSSDataHome = ""
+		return filepath.Join(dataDir, "ca"), p
+	}
+	return config.ResolveCADir(dataDir, cfg), p
+}
+
+func buildDoctorReport(ctx context.Context, in doctorInput) v1.DoctorReport {
+	cfg := in.cfg
+	loc := i18n.Resolve(cfg.Language, in.explicitLang, in.acceptLang)
 	tr := func(key string, args ...any) string {
 		return i18n.T(loc, key, args...)
 	}
@@ -50,7 +170,7 @@ func (d *Daemon) RunDoctorLocalized(ctx context.Context, explicitLang, acceptLan
 	// 1. Runtime Environment & Active Operating Modes
 	modes := config.ModeStatus(cfg.Modes)
 	add("runtime", tr("doctor.runtime.name"), "ok",
-		tr("doctor.runtime.detail", buildinfo.Version, runtime.GOOS, runtime.GOARCH, buildinfo.ProtocolVersion, d.mode),
+		tr("doctor.runtime.detail", buildinfo.Version, runtime.GOOS, runtime.GOARCH, buildinfo.ProtocolVersion, in.mode),
 		"")
 	if modes.EffectiveMode == "disabled" {
 		add("modes", tr("doctor.modes.name"), "warn",
@@ -61,9 +181,19 @@ func (d *Daemon) RunDoctorLocalized(ctx context.Context, explicitLang, acceptLan
 			tr("doctor.modes.ok_detail", modes.EffectiveMode, modes.HostsOptimize, modes.SNIGuard),
 			"")
 	}
+	if cfg.Proxy.InsecureUpstream {
+		add("proxy-tls", "Proxy Upstream TLS", "warn",
+			"proxy.insecureUpstream=true disables upstream TLS certificate verification",
+			"Set proxy.insecureUpstream=false unless troubleshooting a trusted local test endpoint.")
+	}
+	if cfg.Control.AllowExternal {
+		add("control-bind", "Control Plane Exposure", "warn",
+			fmt.Sprintf("control.allowExternal=true allows non-loopback control bindings (%s)", cfg.Control.Listen),
+			"Ensure a strong Bearer secret is configured and prefer loopback or SSH tunneling.")
+	}
 
 	// 2. Hosts Writability & Marker Integrity
-	hStatus := d.hostsMgr.Inspect(cfg.Hosts)
+	hStatus := in.hostsMgr.Inspect(cfg.Hosts)
 	if hStatus.Writable {
 		add("hosts-write", tr("doctor.hosts_write.name"), "ok", tr("doctor.hosts_write.ok_detail", hStatus.Path), "")
 	} else {
@@ -71,7 +201,7 @@ func (d *Daemon) RunDoctorLocalized(ctx context.Context, explicitLang, acceptLan
 			tr("doctor.hosts_write.warn_detail", hStatus.Path, hStatus.WriteError),
 			tr("doctor.hosts_write.warn_hint"))
 	}
-	if raw, err := d.hostsMgr.Read(); err == nil {
+	if raw, err := in.hostsMgr.Read(); err == nil {
 		if _, perr := hosts.ParseManaged(raw, cfg.Hosts.Tag); perr != nil {
 			add("hosts-markers", tr("doctor.hosts_markers.name"), "fail", perr.Error(),
 				tr("doctor.hosts_markers.fail_hint"))
@@ -84,8 +214,8 @@ func (d *Daemon) RunDoctorLocalized(ctx context.Context, explicitLang, acceptLan
 	}
 
 	// 3. Proxy & MITM Allowlist
-	pStatus := d.proxySrv.Status()
-	if cfg.Hosts.Mode == "loopback" && !pStatus.Running {
+	pStatus := in.proxyStatus
+	if cfg.Hosts.Mode == "loopback" && !pStatus.Running && !in.passive {
 		add("proxy-state", tr("doctor.proxy.name"), "fail",
 			tr("doctor.proxy.loopback_stopped"),
 			tr("doctor.proxy.loopback_hint"))
@@ -96,6 +226,9 @@ func (d *Daemon) RunDoctorLocalized(ctx context.Context, explicitLang, acceptLan
 		} else {
 			add("proxy-state", tr("doctor.proxy.name"), "ok", detail, "")
 		}
+	} else if in.passive {
+		// Strictly passive check: never bind sockets during read-only CLI doctor.
+		add("proxy-state", tr("doctor.proxy.name"), "ok", tr("doctor.proxy.stopped_free", cfg.Proxy.Listen), "")
 	} else {
 		if ln, err := net.Listen("tcp", cfg.Proxy.Listen); err == nil {
 			_ = ln.Close()
@@ -133,9 +266,9 @@ func (d *Daemon) RunDoctorLocalized(ctx context.Context, explicitLang, acceptLan
 		add("redirect", tr("doctor.redirect.name"), "skip", tr("doctor.redirect.skip"), "")
 	}
 
-	// 5. Local Root CA (Strictly read-only!)
-	caDir := config.ResolveCADir(d.dataDir, cfg)
-	caSt := proxy.InspectCA(ctx, caDir, cfg.Proxy)
+	// 5. Local Root CA (Strictly read-only, respecting service-mode confinement)
+	caDir, effProxy := effectiveDoctorCA(in.mode, in.dataDir, cfg)
+	caSt := proxy.InspectCA(ctx, caDir, effProxy)
 	if !caSt.Exists {
 		st := "skip"
 		if cfg.Hosts.Mode == "loopback" || cfg.Proxy.Enabled {
@@ -145,7 +278,12 @@ func (d *Daemon) RunDoctorLocalized(ctx context.Context, explicitLang, acceptLan
 	} else if !caSt.Valid {
 		add("ca-files", tr("doctor.ca_files.name"), "fail", caSt.Error, tr("doctor.ca_files.invalid_hint"))
 	} else {
-		add("ca-files", tr("doctor.ca_files.name"), "ok", tr("doctor.ca_files.valid", caSt.FingerprintSHA256[:16]), "")
+		add("ca-files", tr("doctor.ca_files.name"), "ok", tr("doctor.ca_files.valid", shortFingerprint(caSt.FingerprintSHA256)), "")
+		if !caSt.NotAfter.IsZero() && time.Until(caSt.NotAfter) < 30*24*time.Hour {
+			add("ca-expiry", "Local Root CA Expiry", "warn",
+				fmt.Sprintf("Root CA certificate expires soon (%s)", caSt.NotAfter.Format(time.RFC3339)),
+				"Rotate the local Root CA and re-install OS trust.")
+		}
 		if caSt.SystemUntrusted {
 			add("ca-trust", tr("doctor.ca_trust.name"), "fail", caSt.SystemTrustDetail, tr("doctor.ca_trust.untrusted_hint"))
 		} else if caSt.SystemTrusted {
@@ -173,10 +311,9 @@ func (d *Daemon) RunDoctorLocalized(ctx context.Context, explicitLang, acceptLan
 	}
 
 	// 7. Cloud Subscriptions
-	subs, _ := d.subStore.Snapshot()
 	enabledSubs := 0
 	subErrors := 0
-	for _, s := range subs {
+	for _, s := range in.subs {
 		if s.Enabled {
 			enabledSubs++
 		}
@@ -184,19 +321,19 @@ func (d *Daemon) RunDoctorLocalized(ctx context.Context, explicitLang, acceptLan
 			subErrors++
 		}
 	}
-	if len(subs) == 0 {
+	if len(in.subs) == 0 {
 		add("subscriptions", tr("doctor.subs.name"), "ok", tr("doctor.subs.none"), "")
 	} else if subErrors > 0 {
 		add("subscriptions", tr("doctor.subs.name"), "warn",
-			tr("doctor.subs.warn", enabledSubs, len(subs), subErrors),
+			tr("doctor.subs.warn", enabledSubs, len(in.subs), subErrors),
 			tr("doctor.subs.warn_hint"))
 	} else {
 		add("subscriptions", tr("doctor.subs.name"), "ok",
-			tr("doctor.subs.ok", enabledSubs, len(subs)), "")
+			tr("doctor.subs.ok", enabledSubs, len(in.subs)), "")
 	}
 
 	// 8. IP-List Auto-Update
-	ipSt := d.ipUpdater.Status()
+	ipSt := in.ipStatus
 	if !ipSt.Enabled {
 		add("ip-auto-update", tr("doctor.ipupdate.name"), "ok", tr("doctor.ipupdate.disabled"), "")
 	} else if ipSt.LastError != "" {

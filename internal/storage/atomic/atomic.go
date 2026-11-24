@@ -24,10 +24,7 @@ func WriteFile(path string, data []byte, mode fs.FileMode) error {
 // with strict owner-only permissions (0600 on Unix, protected DACL on Windows applied at creation time
 // before any secret bytes are written).
 func WritePrivateFile(path string, data []byte) error {
-	if err := writeFileInternal(path, data, 0o600, true); err != nil {
-		return err
-	}
-	return hardenPrivatePermissions(path)
+	return writeFileInternal(path, data, 0o600, true)
 }
 
 func writeFileInternal(path string, data []byte, mode fs.FileMode, private bool) error {

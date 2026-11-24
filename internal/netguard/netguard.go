@@ -17,17 +17,42 @@ import (
 var ErrBlockedAddress = errors.New("outbound network target blocked by security policy")
 
 var (
-	cgnatPrefix     = netip.MustParsePrefix("100.64.0.0/10")
-	benchmarkPrefix = netip.MustParsePrefix("198.18.0.0/15")
-	docV4Prefixes   = []netip.Prefix{
-		netip.MustParsePrefix("192.0.2.0/24"),
-		netip.MustParsePrefix("198.51.100.0/24"),
-		netip.MustParsePrefix("203.0.113.0/24"),
+	blockedV4Prefixes = []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"),       // RFC 1122 "this network"
+		netip.MustParsePrefix("100.64.0.0/10"),   // RFC 6598 CGNAT
+		netip.MustParsePrefix("192.0.0.0/24"),    // RFC 6890 IETF protocol assignments
+		netip.MustParsePrefix("192.0.2.0/24"),    // RFC 5737 TEST-NET-1
+		netip.MustParsePrefix("192.88.99.0/24"),  // RFC 7526 6to4 relay anycast
+		netip.MustParsePrefix("198.18.0.0/15"),   // RFC 2544 benchmarking
+		netip.MustParsePrefix("198.51.100.0/24"), // RFC 5737 TEST-NET-2
+		netip.MustParsePrefix("203.0.113.0/24"),  // RFC 5737 TEST-NET-3
+		netip.MustParsePrefix("240.0.0.0/4"),     // RFC 1112 reserved / broadcast
 	}
-	docV6Prefix = netip.MustParsePrefix("2001:db8::/32")
+
+	// Global IPv6 unicast allocation (2000::/3) minus documentation, benchmarking,
+	// Teredo, ORCHID, and 6to4 transition ranges. Automatically excludes NAT64 (64:ff9b::/96,
+	// 64:ff9b:1::/48), IPv4-compatible (::/96), SIIT (::ffff:0:0:0/96), discard (100::/64),
+	// and deprecated site-local (fec0::/10).
+	globalUnicastV6 = netip.MustParsePrefix("2000::/3")
+	blockedV6Sub    = []netip.Prefix{
+		netip.MustParsePrefix("2001::/32"),     // RFC 4380 Teredo
+		netip.MustParsePrefix("2001:2::/48"),   // RFC 5180 benchmarking
+		netip.MustParsePrefix("2001:10::/28"),  // RFC 4843 ORCHID
+		netip.MustParsePrefix("2001:20::/28"),  // RFC 7343 ORCHIDv2
+		netip.MustParsePrefix("2001:db8::/32"), // RFC 3849 documentation
+		netip.MustParsePrefix("2002::/16"),     // RFC 3056 6to4 (embeds arbitrary IPv4)
+	}
 )
 
-// allowLoopbackForTest is strictly toggled by internal unit tests exercising local httptest servers.
+// Policy controls outbound SSRF checks without requiring global mutation.
+type Policy struct {
+	AllowLoopback bool
+}
+
+// DefaultPolicy enforces strict public-only outbound destinations.
+var DefaultPolicy = Policy{AllowLoopback: false}
+
+// allowLoopbackForTest supports cross-package unit tests targeting local httptest servers.
 var allowLoopbackForTest atomic.Bool
 
 // SetAllowLoopbackForTesting enables or disables loopback destinations exclusively for unit tests.
@@ -41,9 +66,10 @@ func SetAllowLoopbackForTesting(allow bool) func() {
 
 // IsRoutablePublicIP reports whether addr is a globally routable unicast IP address.
 // Loopback, unspecified, private (RFC1918/ULA), link-local (including cloud metadata 169.254.169.254),
-// CGNAT, multicast, benchmark, and documentation ranges are rejected.
+// CGNAT, multicast, benchmark, documentation, transition (NAT64/6to4/Teredo/SIIT/IPv4-compat),
+// and scoped IPv6 zone addresses are rejected.
 func IsRoutablePublicIP(addr netip.Addr) bool {
-	if !addr.IsValid() {
+	if !addr.IsValid() || addr.Zone() != "" {
 		return false
 	}
 	addr = addr.Unmap()
@@ -53,28 +79,23 @@ func IsRoutablePublicIP(addr netip.Addr) bool {
 		addr.IsLinkLocalUnicast() ||
 		addr.IsLinkLocalMulticast() ||
 		addr.IsMulticast() ||
-		addr.IsInterfaceLocalMulticast() {
-		return false
-	}
-	if !addr.IsGlobalUnicast() {
+		addr.IsInterfaceLocalMulticast() ||
+		!addr.IsGlobalUnicast() {
 		return false
 	}
 	if addr.Is4() {
-		if cgnatPrefix.Contains(addr) || benchmarkPrefix.Contains(addr) {
-			return false
-		}
-		for _, p := range docV4Prefixes {
+		for _, p := range blockedV4Prefixes {
 			if p.Contains(addr) {
 				return false
 			}
 		}
-		// Reject 0.0.0.0/8 ("this network") and 240.0.0.0/4 (reserved/broadcast)
-		b := addr.As4()
-		if b[0] == 0 || b[0] >= 240 {
-			return false
-		}
-	} else {
-		if docV6Prefix.Contains(addr) {
+		return true
+	}
+	if !globalUnicastV6.Contains(addr) {
+		return false
+	}
+	for _, p := range blockedV6Sub {
+		if p.Contains(addr) {
 			return false
 		}
 	}
@@ -96,6 +117,9 @@ func ParseRoutablePublicIP(raw string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
+	if addr.Zone() != "" {
+		return "", false
+	}
 	addr = addr.Unmap()
 	if !IsRoutablePublicIP(addr) {
 		return "", false
@@ -103,8 +127,28 @@ func ParseRoutablePublicIP(raw string) (string, bool) {
 	return addr.String(), true
 }
 
-// ValidateOutboundURL validates an external HTTP(S) URL for outbound fetches (subscriptions, feeds, probes).
+func (p Policy) loopbackAllowed() bool {
+	return p.AllowLoopback || allowLoopbackForTest.Load()
+}
+
+func (p Policy) isPermittedDialAddr(addr netip.Addr) bool {
+	if !addr.IsValid() || addr.Zone() != "" {
+		return false
+	}
+	addr = addr.Unmap()
+	if IsRoutablePublicIP(addr) {
+		return true
+	}
+	return p.loopbackAllowed() && addr.IsLoopback()
+}
+
+// ValidateOutboundURL validates an external HTTP(S) URL under DefaultPolicy.
 func ValidateOutboundURL(rawURL string, allowHTTP bool) (*url.URL, error) {
+	return DefaultPolicy.ValidateOutboundURL(rawURL, allowHTTP)
+}
+
+// ValidateOutboundURL validates an external HTTP(S) URL under policy p.
+func (p Policy) ValidateOutboundURL(rawURL string, allowHTTP bool) (*url.URL, error) {
 	rawURL = strings.TrimSpace(rawURL)
 	if rawURL == "" {
 		return nil, fmt.Errorf("%w: empty URL", ErrBlockedAddress)
@@ -128,10 +172,10 @@ func ValidateOutboundURL(rawURL string, allowHTTP bool) (*url.URL, error) {
 		return nil, fmt.Errorf("%w: URL missing hostname", ErrBlockedAddress)
 	}
 	if addr, err := netip.ParseAddr(strings.Trim(host, "[]")); err == nil {
-		if !isPermittedDialAddr(addr) {
+		if !p.isPermittedDialAddr(addr) {
 			return nil, fmt.Errorf("%w: destination IP %s is not publicly routable", ErrBlockedAddress, addr.Unmap())
 		}
-	} else if !allowLoopbackForTest.Load() {
+	} else if !p.loopbackAllowed() {
 		low := strings.ToLower(strings.TrimSuffix(host, "."))
 		if low == "localhost" || strings.HasSuffix(low, ".localhost") || strings.HasSuffix(low, ".local") || strings.HasSuffix(low, ".internal") {
 			return nil, fmt.Errorf("%w: local hostname %q is not permitted", ErrBlockedAddress, host)
@@ -140,17 +184,24 @@ func ValidateOutboundURL(rawURL string, allowHTTP bool) (*url.URL, error) {
 	return u, nil
 }
 
-func isPermittedDialAddr(addr netip.Addr) bool {
-	addr = addr.Unmap()
-	if IsRoutablePublicIP(addr) {
-		return true
+func lookupNetworkFor(network string) string {
+	switch strings.ToLower(network) {
+	case "tcp4", "udp4", "ip4":
+		return "ip4"
+	case "tcp6", "udp6", "ip6":
+		return "ip6"
+	default:
+		return "ip"
 	}
-	return allowLoopbackForTest.Load() && addr.IsLoopback()
 }
 
-// SafeDialContext resolves host and verifies that EVERY candidate IP is permitted before establishing a TCP connection.
-// This closes DNS-rebinding SSRF vectors where a public domain resolves to 127.0.0.1 or 169.254.169.254.
+// SafeDialContext resolves host and verifies that EVERY candidate IP is permitted before establishing a connection.
 func SafeDialContext(dialTimeout time.Duration) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return DefaultPolicy.SafeDialContext(dialTimeout)
+}
+
+// SafeDialContext resolves host and verifies all resolved IPs under policy p before dialing.
+func (p Policy) SafeDialContext(dialTimeout time.Duration) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	if dialTimeout <= 0 {
 		dialTimeout = 10 * time.Second
 	}
@@ -164,13 +215,13 @@ func SafeDialContext(dialTimeout time.Duration) func(ctx context.Context, networ
 			return nil, err
 		}
 		if ip, perr := netip.ParseAddr(strings.Trim(host, "[]")); perr == nil {
-			if !isPermittedDialAddr(ip) {
+			if !p.isPermittedDialAddr(ip) {
 				return nil, fmt.Errorf("%w: refusing connection to non-public IP %s", ErrBlockedAddress, ip.Unmap())
 			}
 			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
 		}
 
-		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		ips, err := net.DefaultResolver.LookupNetIP(ctx, lookupNetworkFor(network), host)
 		if err != nil {
 			return nil, err
 		}
@@ -178,12 +229,12 @@ func SafeDialContext(dialTimeout time.Duration) func(ctx context.Context, networ
 			return nil, fmt.Errorf("%w: hostname %q resolved to no addresses", ErrBlockedAddress, host)
 		}
 
-		var lastErr error
 		for _, ip := range ips {
-			if !isPermittedDialAddr(ip) {
+			if !p.isPermittedDialAddr(ip) {
 				return nil, fmt.Errorf("%w: hostname %q resolved to blocked IP %s", ErrBlockedAddress, host, ip.Unmap())
 			}
 		}
+		var lastErr error
 		for _, ip := range ips {
 			conn, derr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
 			if derr == nil {
@@ -198,14 +249,20 @@ func SafeDialContext(dialTimeout time.Duration) func(ctx context.Context, networ
 	}
 }
 
-// NewSafeHTTPClient builds an http.Client with SSRF-protected DialContext and validated redirect policy.
+// NewSafeHTTPClient builds an http.Client with SSRF-protected DialContext, Proxy disabled (avoiding proxy DNS-rebinding),
+// and validated redirect policy.
 func NewSafeHTTPClient(timeout time.Duration, maxRedirects int, allowHTTP bool) *http.Client {
+	return DefaultPolicy.NewSafeHTTPClient(timeout, maxRedirects, allowHTTP)
+}
+
+// NewSafeHTTPClient builds an SSRF-protected http.Client under policy p.
+func (p Policy) NewSafeHTTPClient(timeout time.Duration, maxRedirects int, allowHTTP bool) *http.Client {
 	if timeout <= 0 {
 		timeout = 15 * time.Second
 	}
 	tr := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
-		DialContext:           SafeDialContext(timeout),
+		Proxy:                 nil, // Explicitly disable ambient env proxy to prevent proxy-side DNS rebinding SSRF.
+		DialContext:           p.SafeDialContext(timeout),
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          16,
 		IdleConnTimeout:       30 * time.Second,
@@ -223,7 +280,7 @@ func NewSafeHTTPClient(timeout time.Duration, maxRedirects int, allowHTTP bool) 
 			if len(via) > maxRedirects {
 				return fmt.Errorf("stopped after %d redirects", maxRedirects)
 			}
-			if _, err := ValidateOutboundURL(req.URL.String(), allowHTTP); err != nil {
+			if _, err := p.ValidateOutboundURL(req.URL.String(), allowHTTP); err != nil {
 				return err
 			}
 			return nil

@@ -122,6 +122,16 @@ func runServe(args []string) int {
 	if ipcAddr == "" {
 		ipcAddr = strings.TrimSpace(cfg.Control.IPCPath)
 	}
+	if ipcAddr != "" {
+		d.SetIPCAddress(ipcAddr)
+	}
+
+	// Validate final effective control listen address (including --control-listen overrides).
+	if err := config.ValidateControlListen(listenAddr, cfg.Control.AllowExternal, cfg.Proxy.Listen, cfg.Proxy.HTTPListen); err != nil {
+		fmt.Fprintf(os.Stderr, "invalid control listener configuration: %v\n", err)
+		_ = d.Close(context.Background())
+		return 2
+	}
 
 	var secret string
 	if sf := strings.TrimSpace(*secretFile); sf != "" {
@@ -137,6 +147,11 @@ func runServe(args []string) int {
 			return 1
 		}
 		secret = strings.TrimSpace(string(rawSec))
+		if secret == "" {
+			fmt.Fprintf(os.Stderr, "--secret-file %s is empty\n", sf)
+			_ = d.Close(context.Background())
+			return 2
+		}
 	}
 	if secret == "" {
 		secret = strings.TrimSpace(os.Getenv("NETWORKHELPER_SECRET"))
@@ -144,9 +159,26 @@ func runServe(args []string) int {
 	if secret == "" {
 		secret = strings.TrimSpace(cfg.Control.Secret)
 	}
+
+	// Refuse unauthenticated external/non-loopback control exposure under all circumstances.
+	isExternalBind := cfg.Control.AllowExternal
+	if listenAddr != "" && listenAddr != "off" {
+		if host, _, herr := net.SplitHostPort(listenAddr); herr == nil && !config.IsLoopbackHost(host) {
+			isExternalBind = true
+		}
+	}
+	if isExternalBind && (*noSecret || secret == "") {
+		fmt.Fprintln(os.Stderr, "refusing external/non-loopback control listener without a configured Bearer secret")
+		_ = d.Close(context.Background())
+		return 2
+	}
 	if secret == "" && !*noSecret {
 		secret = config.GenerateSecret()
-		_ = atomic.WritePrivateFile(filepath.Join(absDir, "control.secret"), []byte(secret+"\n"))
+		if werr := atomic.WritePrivateFile(filepath.Join(absDir, "control.secret"), []byte(secret+"\n")); werr != nil {
+			fmt.Fprintf(os.Stderr, "write control.secret: %v\n", werr)
+			_ = d.Close(context.Background())
+			return 1
+		}
 	}
 
 	var tcpLn net.Listener
@@ -227,18 +259,22 @@ func runServe(args []string) int {
 func runDoctor(args []string) int {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	dataDir := fs.String("data-dir", defaultDataDir(), "runtime data directory")
+	hostsPath := fs.String("hosts-file", "", "override system hosts file path")
 	langFlag := fs.String("lang", "", "diagnostic language: auto | en-US | zh-CN | zh-TW | ja-JP")
 	asJSON := fs.Bool("json", false, "output JSON report")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	d, err := coreruntime.NewDaemon(coreruntime.DaemonOptions{DataDir: *dataDir, Mode: "doctor"})
+	rep, err := coreruntime.RunReadOnlyDoctor(context.Background(), coreruntime.ReadOnlyDoctorOptions{
+		DataDir:      *dataDir,
+		HostsPath:    *hostsPath,
+		ExplicitLang: *langFlag,
+		Mode:         "doctor",
+	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "init doctor: %v\n", err)
 		return 1
 	}
-	defer d.Close(context.Background())
-	rep := d.RunDoctorLocalized(context.Background(), *langFlag, "")
 	if *asJSON {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")

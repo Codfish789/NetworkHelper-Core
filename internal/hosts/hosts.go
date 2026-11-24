@@ -6,11 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"regexp"
 	"strings"
 
 	"github.com/Codfish789/NetworkHelper-Core/internal/catalog"
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
 )
+
+var safeIdentifierRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 
 // ErrMalformedMarkers indicates broken or mismatched managed block markers in hosts.
 var ErrMalformedMarkers = errors.New("malformed managed hosts markers")
@@ -23,7 +26,7 @@ func Markers(tag string) (start, end string) {
 
 func sanitizeTag(tag string) string {
 	tag = strings.TrimSpace(tag)
-	if tag == "" {
+	if tag == "" || !safeIdentifierRe.MatchString(tag) {
 		return "networkhelper"
 	}
 	return tag
@@ -96,12 +99,18 @@ func ParseManaged(raw []byte, tag string) ([]v1.HostsEntry, error) {
 // ReplaceManagedBlock updates or removes the managed section while preserving UTF-8 BOM,
 // original CRLF/LF line endings, and all unmanaged lines verbatim.
 func ReplaceManagedBlock(raw []byte, tag string, entries []v1.HostsEntry) ([]byte, error) {
+	if trimmedTag := strings.TrimSpace(tag); trimmedTag != "" && !safeIdentifierRe.MatchString(trimmedTag) {
+		return nil, fmt.Errorf("invalid hosts tag %q: must match ^[A-Za-z0-9._-]{1,64}$", tag)
+	}
 	for _, e := range entries {
 		if net.ParseIP(strings.TrimSpace(e.IP)) == nil {
 			return nil, fmt.Errorf("invalid hosts IP %q", e.IP)
 		}
 		if err := catalog.ValidateDomain(e.Domain); err != nil {
 			return nil, fmt.Errorf("invalid hosts domain %q: %w", e.Domain, err)
+		}
+		if e.RuleID != "" && !safeIdentifierRe.MatchString(e.RuleID) {
+			return nil, fmt.Errorf("invalid hosts ruleId %q: must match ^[A-Za-z0-9._-]{1,64}$", e.RuleID)
 		}
 	}
 
@@ -186,7 +195,7 @@ func ComputeDiff(oldEntries, newEntries []v1.HostsEntry) ([]v1.HostsDiffEntry, v
 		newByKey[entryKey(e)] = e
 	}
 
-	var diff []v1.HostsDiffEntry
+	diff := make([]v1.HostsDiffEntry, 0, len(newEntries))
 	var summary v1.PlanSummary
 
 	for _, ne := range newEntries {

@@ -144,6 +144,9 @@ func ValidateDomain(d string) error {
 	if net.ParseIP(d) != nil {
 		return fmt.Errorf("invalid domain %q: IP literals are not valid domains", d)
 	}
+	if d == "localhost" || strings.HasSuffix(d, ".localhost") || strings.HasSuffix(d, ".local") || strings.HasSuffix(d, ".internal") {
+		return fmt.Errorf("invalid domain %q: reserved local/internal domains are not permitted", d)
+	}
 	labels := strings.Split(d, ".")
 	if len(labels) < 2 {
 		return fmt.Errorf("invalid domain %q: must contain at least one dot", d)
@@ -492,6 +495,7 @@ func (s *Store) ReplaceSubscriptionRules(ctx context.Context, subID string, inco
 		}
 		prepared[i] = r
 	}
+	builtinIDs := builtinIDMap()
 	return s.transact(ctx, func(ov []OverlayRecord) ([]OverlayRecord, error) {
 		kept := make([]OverlayRecord, 0, len(ov)+len(prepared))
 		idx := make(map[string]int, len(ov)+len(prepared))
@@ -503,13 +507,16 @@ func (s *Store) ReplaceSubscriptionRules(ctx context.Context, subID string, inco
 			kept = append(kept, rec)
 		}
 		for _, r := range prepared {
-			rec := fullOverlayFromRule(r)
-			if pos, ok := idx[r.ID]; ok {
-				kept[pos] = rec
-			} else {
-				idx[r.ID] = len(kept)
-				kept = append(kept, rec)
+			// Prevent a subscription from hijacking built-in rules or rules owned by the user / another subscription.
+			if builtinIDs[r.ID] {
+				return nil, fmt.Errorf("subscription %q rule %q collides with built-in rule ID", subID, r.ID)
 			}
+			if _, ownedElsewhere := idx[r.ID]; ownedElsewhere {
+				return nil, fmt.Errorf("subscription %q rule %q collides with an existing rule owned by another source", subID, r.ID)
+			}
+			rec := fullOverlayFromRule(r)
+			idx[r.ID] = len(kept)
+			kept = append(kept, rec)
 		}
 		return kept, nil
 	})

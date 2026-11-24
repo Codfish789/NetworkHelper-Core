@@ -5,14 +5,24 @@ import (
 	"context"
 	"errors"
 	"os/exec"
+	"time"
 )
 
 const defaultMaxOutputBytes = 256 * 1024
 
-// RunCommand executes a command with hidden console window (on Windows) and bounded output capture.
+// RunCommand executes a command with hidden console window (on Windows), bounded WaitDelay, and bounded output capture.
 func RunCommand(ctx context.Context, name string, args ...string) (string, error) {
+	return RunCommandWithStdin(ctx, "", name, args...)
+}
+
+// RunCommandWithStdin executes a command with optional stdin input, hidden window on Windows, and bounded output.
+func RunCommandWithStdin(ctx context.Context, stdin string, name string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.WaitDelay = 2 * time.Second
 	configureHiddenProcess(cmd)
+	if stdin != "" {
+		cmd.Stdin = bytes.NewBufferString(stdin)
+	}
 	var out limitedBuffer
 	out.limit = defaultMaxOutputBytes
 	cmd.Stdout = &out

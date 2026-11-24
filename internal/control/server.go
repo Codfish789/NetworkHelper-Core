@@ -72,10 +72,23 @@ func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(s.serveWithSecurity)
 }
 
+func setAPISecurityHeaders(w http.ResponseWriter) {
+	h := w.Header()
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Content-Security-Policy", "default-src 'none'")
+	h.Set("Referrer-Policy", "no-referrer")
+}
+
 // HandlerIPC returns a handler for already OS-authenticated local IPC transports (Unix socket / Named Pipe).
 func (s *Server) HandlerIPC() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.secret != "" && r.URL.Path != "/api/v1/healthz" {
+		setAPISecurityHeaders(w)
+		if r.URL.Path == "/api/v1/healthz" && r.Method == http.MethodGet {
+			writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+			return
+		}
+		if s.secret != "" {
 			if !s.validAuth(r) {
 				writeAPIError(w, v1.NewAPIError(v1.ErrCodeUnauthorized, "missing or invalid bearer token", false, nil))
 				return
@@ -86,20 +99,21 @@ func (s *Server) HandlerIPC() http.Handler {
 }
 
 func (s *Server) serveWithSecurity(w http.ResponseWriter, r *http.Request) {
+	setAPISecurityHeaders(w)
 	// Liveness probe requires no auth.
 	if r.URL.Path == "/api/v1/healthz" && r.Method == http.MethodGet {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 		return
 	}
 
-	// 1. DNS-rebinding defense: verify Host header is loopback unless external access explicitly enabled.
+	// 1. DNS-rebinding defense: verify non-empty Host header is loopback unless external access explicitly enabled.
 	if !s.allowExternal {
-		host := r.Host
+		host := strings.TrimSpace(r.Host)
 		if h, _, err := net.SplitHostPort(host); err == nil {
 			host = h
 		}
-		if host != "" && !config.IsLoopbackHost(host) {
-			writeAPIError(w, v1.NewAPIError(v1.ErrCodeForbidden, "non-loopback Host header rejected", false, nil))
+		if host == "" || !config.IsLoopbackHost(host) {
+			writeAPIError(w, v1.NewAPIError(v1.ErrCodeForbidden, "non-loopback or empty Host header rejected", false, nil))
 			return
 		}
 	}
@@ -153,9 +167,11 @@ func (s *Server) validAuth(r *http.Request) bool {
 	return false
 }
 
-func (s *Server) issueSSETicket() v1.SSETicketResponse {
+func (s *Server) issueSSETicket() (v1.SSETicketResponse, error) {
 	var raw [24]byte
-	_, _ = rand.Read(raw[:])
+	if _, err := rand.Read(raw[:]); err != nil {
+		return v1.SSETicketResponse{}, fmt.Errorf("generate SSE ticket: %w", err)
+	}
 	tok := hex.EncodeToString(raw[:])
 	now := time.Now().UTC()
 	exp := now.Add(sseTicketTTL)
@@ -167,9 +183,16 @@ func (s *Server) issueSSETicket() v1.SSETicketResponse {
 		}
 	}
 	for len(s.tickets) >= maxActiveTickets {
-		for k := range s.tickets {
-			delete(s.tickets, k)
-			break
+		var oldestKey string
+		var oldestExp time.Time
+		for k, t := range s.tickets {
+			if oldestKey == "" || t.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = t
+			}
+		}
+		if oldestKey != "" {
+			delete(s.tickets, oldestKey)
 		}
 	}
 	s.tickets[tok] = exp
@@ -178,7 +201,7 @@ func (s *Server) issueSSETicket() v1.SSETicketResponse {
 	return v1.SSETicketResponse{
 		Ticket:    tok,
 		ExpiresAt: exp,
-	}
+	}, nil
 }
 
 func (s *Server) consumeSSETicket(ticket string) bool {
@@ -194,7 +217,7 @@ func (s *Server) consumeSSETicket(ticket string) bool {
 }
 
 func (s *Server) isAllowedOrigin(origin, reqHost string) bool {
-	if origin == "tauri://localhost" || origin == "http://tauri.localhost" || origin == "https://tauri.localhost" {
+	if origin == "tauri://localhost" || origin == "https://tauri.localhost" {
 		return true
 	}
 	if s.allowedOrigins[origin] {
@@ -205,6 +228,9 @@ func (s *Server) isAllowedOrigin(origin, reqHost string) bool {
 		return false
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	if u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 		return false
 	}
 	// Only permit exact same host:port origin as this control listener (no wildcard arbitrary localhost ports).
@@ -262,6 +288,8 @@ func ServeListeners(ctx context.Context, tcpLn, ipcLn net.Listener, srv *Server)
 		hs := &http.Server{
 			Handler:           srv.Handler(),
 			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       60 * time.Second,
+			MaxHeaderBytes:    1 << 20,
 		}
 		servers = append(servers, hs)
 		go func() {
@@ -275,6 +303,8 @@ func ServeListeners(ctx context.Context, tcpLn, ipcLn net.Listener, srv *Server)
 		hs := &http.Server{
 			Handler:           srv.HandlerIPC(),
 			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       60 * time.Second,
+			MaxHeaderBytes:    1 << 20,
 		}
 		servers = append(servers, hs)
 		go func() {
@@ -289,7 +319,9 @@ func ServeListeners(ctx context.Context, tcpLn, ipcLn net.Listener, srv *Server)
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		for _, hs := range servers {
-			_ = hs.Shutdown(shutCtx)
+			if err := hs.Shutdown(shutCtx); err != nil {
+				_ = hs.Close()
+			}
 		}
 		return nil
 	case err := <-errCh:

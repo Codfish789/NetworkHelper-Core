@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: NetworkHelper-Core Control API
-  version: "1.0.0"
+  version: "1.1.0"
   description: >
     Canonical machine-readable Control API v1 contract for NetworkHelper-Core.
     All clients (NetworkHelper-Desktop, NetworkHelper-TUI, CLI, and embedded WebUI)
@@ -122,7 +122,7 @@ components:
         language: { type: string }
         hostsOptimize: { type: boolean }
         sniGuard: { type: boolean }
-        hostsMode: { type: string, enum: [ip, loopback] }
+        hostsMode: { type: string, enum: [direct, loopback] }
         loopbackIP: { type: string }
         refreshIntervalSec: { type: integer }
         healthCheckSec: { type: integer }
@@ -154,7 +154,7 @@ components:
         timestamp: { type: string, format: date-time }
         action: { type: string }
         actor: { type: string }
-        outcome: { type: string, enum: [ok, error] }
+        outcome: { type: string, enum: [ok, error, partial] }
         detail: { type: string }
         meta: { type: object, additionalProperties: true }
     SSETicketResponse:
@@ -254,7 +254,11 @@ paths:
     get:
       summary: Export rules catalog as YAML
       responses:
-        "200": { description: text/yaml }
+        "200":
+          description: YAML rule catalog
+          content:
+            application/yaml; charset=utf-8:
+              schema: { type: string }
   /api/v1/subscriptions:
     get:
       summary: List configured cloud acceleration subscriptions
@@ -401,6 +405,11 @@ paths:
           schema: { type: string }
       responses:
         "200": { description: ApplyOutcome }
+  /api/v1/proxy/status:
+    get:
+      summary: Inspect local anti-SNI reverse proxy status
+      responses:
+        "200": { description: ProxyStatus }
   /api/v1/proxy/start:
     post:
       summary: Start local anti-SNI reverse proxy
@@ -416,6 +425,11 @@ paths:
       summary: Restart local anti-SNI reverse proxy
       responses:
         "200": { description: ProxyStatus }
+  /api/v1/ca/status:
+    get:
+      summary: Inspect local Root CA and OS trust status
+      responses:
+        "200": { description: CAStatus }
   /api/v1/ca/init:
     post:
       summary: Generate local Root CA keypair inside dataDir/ca
@@ -431,6 +445,11 @@ paths:
       summary: Remove local Root CA from OS trust store
       responses:
         "200": { description: CAStatus }
+  /api/v1/redirect/status:
+    get:
+      summary: Inspect loopback port-443 NAT redirect status
+      responses:
+        "200": { description: RedirectStatus }
   /api/v1/redirect/install:
     post:
       summary: Install Linux loopback port-443 NAT redirect (iptables/ip6tables/nftables)
@@ -441,6 +460,11 @@ paths:
       summary: Remove Linux loopback port-443 NAT redirect
       responses:
         "200": { description: RedirectStatus }
+  /api/v1/scheduler/status:
+    get:
+      summary: Inspect background refresh and health scheduler status
+      responses:
+        "200": { description: SchedulerStatus }
   /api/v1/scheduler/start:
     post:
       summary: Start background refresh and health scheduler

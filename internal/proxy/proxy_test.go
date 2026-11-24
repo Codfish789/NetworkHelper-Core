@@ -178,3 +178,66 @@ func TestMITMProxyRandomSNIAndAllowlistTunnel(t *testing.T) {
 		t.Fatalf("unexpected proxy stats: %+v", st)
 	}
 }
+
+func TestAllowlistRejectsIPLiteralEvenWhenAllowAll(t *testing.T) {
+	al := NewAllowlist(true, nil)
+	if al.Allowed("127.0.0.1") || al.Allowed("1.1.1.1") || al.Allowed("2606:4700::1") {
+		t.Fatal("allowlist must never permit raw IP literals even when allowAll=true")
+	}
+	if !al.Allowed("example.com") {
+		t.Fatal("expected hostname allowed when allowAll=true")
+	}
+}
+
+func TestHTTPProxyRejectsCONNECTMethod(t *testing.T) {
+	caDir := filepath.Join(t.TempDir(), "ca")
+	srv := NewServer(ServerOptions{
+		UpstreamResolver: staticUpstream{ips: []string{"127.0.0.1"}},
+	})
+	cfg := v1.ProxyConfig{
+		Enabled:        true,
+		Listen:         "127.0.0.1:0",
+		HTTPListen:     "127.0.0.1:0",
+		SNIMode:        "random",
+		IdleTimeoutSec: 15,
+		MaxConnections: 16,
+	}
+	if err := srv.Start(cfg, caDir, []string{"allowed.example.test"}); err != nil {
+		t.Fatalf("start proxy: %v", err)
+	}
+	defer srv.Stop()
+
+	conn, err := net.DialTimeout("tcp", srv.Status().HTTPListen, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial http proxy: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = io.WriteString(conn, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+	br := bufio.NewReader(conn)
+	line, err := br.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read response status: %v", err)
+	}
+	if !strings.Contains(line, "405") {
+		t.Fatalf("expected 405 Method Not Allowed for CONNECT, got %q", line)
+	}
+}
+
+func TestDialUpstreamTCPCancelDoesNotDeadlock(t *testing.T) {
+	srv := NewServer(ServerOptions{
+		UpstreamResolver: staticUpstream{ips: []string{"127.0.0.1", "127.0.0.2"}},
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	done := make(chan struct{})
+	go func() {
+		_, _, _ = srv.dialUpstreamTCP(ctx, "example.test", 1)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("dialUpstreamTCP deadlocked on canceled context")
+	}
+}

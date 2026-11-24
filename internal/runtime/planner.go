@@ -3,6 +3,7 @@ package runtime
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
 	"sync"
 	"time"
 
@@ -35,7 +36,9 @@ func NewPlanRegistry(ttl time.Duration) *PlanRegistry {
 // Store saves a newly generated preview plan and assigns its ID and expiration timestamp.
 func (p *PlanRegistry) Store(plan v1.ApplyPlan) v1.ApplyPlan {
 	var b [8]byte
-	_, _ = rand.Read(b[:])
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(fmt.Sprintf("crypto/rand failure generating plan id: %v", err))
+	}
 	now := time.Now().UTC()
 	plan.PlanID = "plan-" + hex.EncodeToString(b[:])
 	plan.CreatedAt = now
@@ -64,7 +67,7 @@ func (p *PlanRegistry) Store(plan v1.ApplyPlan) v1.ApplyPlan {
 	return plan
 }
 
-// Get returns a preview plan if it exists.
+// Get returns a non-expired preview plan if it exists.
 func (p *PlanRegistry) Get(planID string) (v1.ApplyPlan, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -72,7 +75,27 @@ func (p *PlanRegistry) Get(planID string) (v1.ApplyPlan, bool) {
 	if !ok {
 		return v1.ApplyPlan{}, false
 	}
+	if time.Now().UTC().After(pl.ExpiresAt) {
+		delete(p.plans, planID)
+		return v1.ApplyPlan{}, false
+	}
 	return *pl, true
+}
+
+// ValidateForCommit validates TTL, single-use status, and config/rules version match without marking consumed.
+func (p *PlanRegistry) ValidateForCommit(planID string, curConfigVer, curRulesVer int64) (v1.ApplyPlan, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.validateLocked(planID, curConfigVer, curRulesVer, false)
+}
+
+// MarkConsumed marks planID as consumed after a commit succeeds.
+func (p *PlanRegistry) MarkConsumed(planID string) {
+	p.mu.Lock()
+	if pl, ok := p.plans[planID]; ok {
+		pl.Consumed = true
+	}
+	p.mu.Unlock()
 }
 
 // Consume atomically validates TTL, single-use status, and config/rules version match,
@@ -80,7 +103,10 @@ func (p *PlanRegistry) Get(planID string) (v1.ApplyPlan, bool) {
 func (p *PlanRegistry) Consume(planID string, curConfigVer, curRulesVer int64) (v1.ApplyPlan, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.validateLocked(planID, curConfigVer, curRulesVer, true)
+}
 
+func (p *PlanRegistry) validateLocked(planID string, curConfigVer, curRulesVer int64, markConsumed bool) (v1.ApplyPlan, error) {
 	pl, ok := p.plans[planID]
 	if !ok {
 		return v1.ApplyPlan{}, v1.NewAPIError(v1.ErrCodeNotFound, "preview plan not found", false, nil)
@@ -100,7 +126,9 @@ func (p *PlanRegistry) Consume(planID string, curConfigVer, curRulesVer int64) (
 			"currentRulesVersion":  curRulesVer,
 		})
 	}
-	pl.Consumed = true
+	if markConsumed {
+		pl.Consumed = true
+	}
 	return *pl, nil
 }
 

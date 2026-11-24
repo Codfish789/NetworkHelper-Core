@@ -66,9 +66,10 @@ func (s *Scheduler) Start(req v1.SchedulerStartRequest) (v1.SchedulerStatus, err
 		return st, nil
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	myDone := make(chan struct{})
 	s.running = true
 	s.cancel = cancel
-	s.doneCh = make(chan struct{})
+	s.doneCh = myDone
 	s.refreshSec = refreshSec
 	s.healthSec = healthSec
 	s.refreshOnStartup = onStartup
@@ -82,7 +83,7 @@ func (s *Scheduler) Start(req v1.SchedulerStartRequest) (v1.SchedulerStatus, err
 	s.mu.Unlock()
 
 	s.daemon.bus.Publish("scheduler.started", "", st)
-	go s.loop(ctx, refreshSec, healthSec, onStartup)
+	go s.loop(ctx, myDone, refreshSec, healthSec, onStartup)
 	return st, nil
 }
 
@@ -96,6 +97,12 @@ func (s *Scheduler) Stop() v1.SchedulerStatus {
 	}
 	cancel := s.cancel
 	doneCh := s.doneCh
+	s.running = false
+	s.cancel = nil
+	s.doneCh = nil
+	s.nextRefreshAt = time.Time{}
+	s.recordLocked("stopped", "Scheduler stopped")
+	st := s.statusLocked()
 	s.mu.Unlock()
 
 	if cancel != nil {
@@ -107,13 +114,6 @@ func (s *Scheduler) Stop() v1.SchedulerStatus {
 		case <-time.After(3 * time.Second):
 		}
 	}
-
-	s.mu.Lock()
-	s.running = false
-	s.nextRefreshAt = time.Time{}
-	s.recordLocked("stopped", "Scheduler stopped")
-	st := s.statusLocked()
-	s.mu.Unlock()
 
 	s.daemon.bus.Publish("scheduler.stopped", "", st)
 	return st
@@ -159,15 +159,16 @@ func (s *Scheduler) recordLocked(kind, msg string) {
 	}
 }
 
-func (s *Scheduler) loop(ctx context.Context, refreshSec, healthSec int, onStartup bool) {
+func (s *Scheduler) loop(ctx context.Context, myDone chan struct{}, refreshSec, healthSec int, onStartup bool) {
 	defer func() {
 		s.mu.Lock()
-		s.running = false
-		if s.doneCh != nil {
-			close(s.doneCh)
+		if s.doneCh == myDone {
+			s.running = false
+			s.cancel = nil
 			s.doneCh = nil
 		}
 		s.mu.Unlock()
+		close(myDone)
 	}()
 
 	if onStartup {

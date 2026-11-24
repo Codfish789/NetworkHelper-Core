@@ -50,27 +50,29 @@ func replaceFile(tmpPath, targetPath string, _ fs.FileMode, private bool) error 
 	var savedAttrs uint32
 	hasExisting := false
 
-	if targetPtr, err := windows.UTF16PtrFromString(targetPath); err == nil {
-		if attrs, aerr := windows.GetFileAttributes(targetPtr); aerr == nil && attrs != windows.INVALID_FILE_ATTRIBUTES {
-			hasExisting = true
-			savedAttrs = attrs
-			if !private {
-				if sd, serr := windows.GetNamedSecurityInfo(
-					targetPath,
-					windows.SE_FILE_OBJECT,
-					windows.DACL_SECURITY_INFORMATION,
-				); serr == nil {
-					savedSD = sd
-				}
+	toPtr, err := windows.UTF16PtrFromString(targetPath)
+	if err != nil {
+		return err
+	}
+	if attrs, aerr := windows.GetFileAttributes(toPtr); aerr == nil && attrs != windows.INVALID_FILE_ATTRIBUTES {
+		hasExisting = true
+		savedAttrs = attrs
+		if !private {
+			if sd, serr := windows.GetNamedSecurityInfo(
+				targetPath,
+				windows.SE_FILE_OBJECT,
+				windows.DACL_SECURITY_INFORMATION,
+			); serr == nil {
+				savedSD = sd
 			}
+		}
+		// MoveFileEx fails with ERROR_ACCESS_DENIED when replacing a FILE_ATTRIBUTE_READONLY file.
+		if attrs&windows.FILE_ATTRIBUTE_READONLY != 0 {
+			_ = windows.SetFileAttributes(toPtr, attrs&^windows.FILE_ATTRIBUTE_READONLY)
 		}
 	}
 
 	fromPtr, err := windows.UTF16PtrFromString(tmpPath)
-	if err != nil {
-		return err
-	}
-	toPtr, err := windows.UTF16PtrFromString(targetPath)
 	if err != nil {
 		return err
 	}
@@ -82,10 +84,14 @@ func replaceFile(tmpPath, targetPath string, _ fs.FileMode, private bool) error 
 	if hasExisting {
 		if !private && savedSD != nil {
 			if dacl, _, derr := savedSD.DACL(); derr == nil && dacl != nil {
+				secFlags := windows.SECURITY_INFORMATION(windows.DACL_SECURITY_INFORMATION)
+				if ctrl, _, cerr := savedSD.Control(); cerr == nil && ctrl&windows.SE_DACL_PROTECTED != 0 {
+					secFlags |= windows.PROTECTED_DACL_SECURITY_INFORMATION
+				}
 				_ = windows.SetNamedSecurityInfo(
 					targetPath,
 					windows.SE_FILE_OBJECT,
-					windows.DACL_SECURITY_INFORMATION,
+					secFlags,
 					nil,
 					nil,
 					dacl,
@@ -104,26 +110,6 @@ func replaceFile(tmpPath, targetPath string, _ fs.FileMode, private bool) error 
 	return nil
 }
 
-func hardenPrivatePermissions(path string) error {
-	sd, err := windows.SecurityDescriptorFromString(privateSDDL)
-	if err != nil {
-		return fmt.Errorf("build private SDDL: %w", err)
-	}
-	dacl, _, err := sd.DACL()
-	if err != nil {
-		return fmt.Errorf("extract DACL: %w", err)
-	}
-	return windows.SetNamedSecurityInfo(
-		path,
-		windows.SE_FILE_OBJECT,
-		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
-		nil,
-		nil,
-		dacl,
-		nil,
-	)
-}
-
 type aceHeader struct {
 	AceType  byte
 	AceFlags byte
@@ -135,6 +121,13 @@ type accessAllowedAce struct {
 	Mask     uint32
 	SidStart uint32
 }
+
+const (
+	aceTypeAccessAllowed               = 0
+	aceTypeAccessAllowedObject         = 5
+	aceTypeAccessAllowedCallback       = 9
+	aceTypeAccessAllowedCallbackObject = 11
+)
 
 var (
 	advapi32DLL = windows.NewLazySystemDLL("advapi32.dll")
@@ -149,6 +142,13 @@ func verifyPrivatePermissions(path string, _ fs.FileInfo) error {
 	)
 	if err != nil {
 		return fmt.Errorf("inspect DACL on %s: %w", path, err)
+	}
+	ctrl, _, err := sd.Control()
+	if err != nil {
+		return fmt.Errorf("inspect security descriptor control on %s: %w", path, err)
+	}
+	if ctrl&windows.SE_DACL_PROTECTED == 0 {
+		return fmt.Errorf("insecure Windows DACL on private file %s: inheritance is not disabled (SE_DACL_PROTECTED unset)", path)
 	}
 	dacl, defaulted, err := sd.DACL()
 	if err != nil || dacl == nil || defaulted {
@@ -169,23 +169,39 @@ func verifyPrivatePermissions(path string, _ fs.FileInfo) error {
 	}
 	ownerRightsSID, _ := windows.CreateWellKnownSid(windows.WinCreatorOwnerRightsSid)
 
-	// Enumerate every ACE in the DACL and reject any ACCESS_ALLOWED_ACE granted to unauthorized principals
-	// (such as Everyone, Users, Authenticated Users, or other non-owner accounts).
+	var currentUserSID *windows.SID
+	if tokUser, terr := windows.GetCurrentProcessToken().GetTokenUser(); terr == nil && tokUser != nil {
+		currentUserSID = tokUser.User.Sid
+	}
+
+	// Verify file owner is the current process user, LocalSystem, or Builtin Administrators.
+	ownerTrusted := ownerSID.Equals(systemSID) || ownerSID.Equals(adminsSID) ||
+		(currentUserSID != nil && ownerSID.Equals(currentUserSID))
+	if !ownerTrusted {
+		return fmt.Errorf("unsafe owner SID %s on private file %s", ownerSID.String(), path)
+	}
+
+	// Enumerate every ACE in the DACL and reject any ACCESS_ALLOWED* ACE granted to unauthorized principals.
 	for i := uint32(0); i < uint32(dacl.AceCount); i++ {
 		var ace *accessAllowedAce
 		r1, _, callErr := procGetAce.Call(uintptr(unsafe.Pointer(dacl)), uintptr(i), uintptr(unsafe.Pointer(&ace)))
 		if r1 == 0 || ace == nil {
 			return fmt.Errorf("GetAce(%d) on %s failed: %w", i, path, callErr)
 		}
-		// ACCESS_ALLOWED_ACE_TYPE == 0
-		if ace.Header.AceType != 0 {
-			continue
+		switch ace.Header.AceType {
+		case aceTypeAccessAllowed, aceTypeAccessAllowedCallback:
+			sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
+			if sid.Equals(systemSID) || sid.Equals(adminsSID) || sid.Equals(ownerSID) ||
+				(currentUserSID != nil && sid.Equals(currentUserSID)) ||
+				(ownerRightsSID != nil && sid.Equals(ownerRightsSID)) {
+				continue
+			}
+			return fmt.Errorf("insecure Windows DACL on private file %s: grants access to unauthorized principal %s", path, sid.String())
+		case aceTypeAccessAllowedObject, aceTypeAccessAllowedCallbackObject:
+			return fmt.Errorf("insecure Windows DACL on private file %s: unexpected object allow ACE type %d", path, ace.Header.AceType)
+		default:
+			// Deny/audit ACEs do not grant access.
 		}
-		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
-		if sid.Equals(systemSID) || sid.Equals(adminsSID) || sid.Equals(ownerSID) || (ownerRightsSID != nil && sid.Equals(ownerRightsSID)) {
-			continue
-		}
-		return fmt.Errorf("insecure Windows DACL on private file %s: grants access to unauthorized principal %s", path, sid.String())
 	}
 	return nil
 }

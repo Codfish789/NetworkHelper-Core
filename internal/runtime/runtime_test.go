@@ -13,7 +13,10 @@ func TestEventBusBacklogAndGapDetection(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		bus.Publish("test.tick", "", i)
 	}
-	backlog, gap, _, cancel := bus.Subscribe(7)
+	backlog, gap, _, cancel, err := bus.Subscribe(7)
+	if err != nil {
+		t.Fatalf("Subscribe failed: %v", err)
+	}
 	defer cancel()
 	if gap || len(backlog) != 3 || backlog[0].Seq != 8 || backlog[2].Seq != 10 {
 		t.Fatalf("unexpected backlog: gap=%v len=%d", gap, len(backlog))
@@ -23,7 +26,10 @@ func TestEventBusBacklogAndGapDetection(t *testing.T) {
 	for i := 0; i < defaultEventRingCap+20; i++ {
 		bus.Publish("test.fill", "", i)
 	}
-	_, gap2, _, cancel2 := bus.Subscribe(1)
+	_, gap2, _, cancel2, err := bus.Subscribe(1)
+	if err != nil {
+		t.Fatalf("Subscribe 2 failed: %v", err)
+	}
 	defer cancel2()
 	if !gap2 {
 		t.Fatalf("expected resync gap=true when cursor fell behind ring buffer")

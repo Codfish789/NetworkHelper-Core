@@ -10,20 +10,21 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/netip"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/Codfish789/NetworkHelper-Core/internal/dns/wire"
+	"github.com/Codfish789/NetworkHelper-Core/internal/netguard"
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
 )
 
 const (
-	minCacheTTL    = 30 * time.Second
-	maxCacheTTL    = 5 * time.Minute
-	maxDNSBodySize = 64 * 1024
+	minCacheTTL     = 30 * time.Second
+	maxCacheTTL     = 5 * time.Minute
+	maxDNSBodySize  = 64 * 1024
+	maxCacheEntries = 2048
 )
 
 // Result holds merged deduplicated public IPs and per-resolver telemetry.
@@ -55,7 +56,10 @@ type Cascade struct {
 	nodeTimeout      time.Duration
 	earlyExit        time.Duration
 	httpClient       *http.Client
+	customHTTP       bool
+	dialContext      func(ctx context.Context, network, addr string) (net.Conn, error)
 	dotTLSConfig     *tls.Config // overridable in tests
+	policy           netguard.Policy
 
 	mu       sync.Mutex
 	cache    map[string]cacheEntry
@@ -70,10 +74,12 @@ type Options struct {
 	NodeTimeout      time.Duration
 	EarlyExit        time.Duration
 	HTTPClient       *http.Client
+	DialContext      func(ctx context.Context, network, addr string) (net.Conn, error)
 	DoTTLSConfig     *tls.Config
+	AllowLoopback    bool // test-only policy override for local mock DNS servers
 }
 
-// NewCascade builds a tiered DNS resolver cascade.
+// NewCascade builds a tiered DNS resolver cascade protected by netguard SSRF controls.
 func NewCascade(opts Options) *Cascade {
 	if opts.Concurrency <= 0 {
 		opts.Concurrency = 8
@@ -84,16 +90,16 @@ func NewCascade(opts Options) *Cascade {
 	if opts.EarlyExit < 0 {
 		opts.EarlyExit = 0
 	}
+	policy := netguard.Policy{AllowLoopback: opts.AllowLoopback}
 	hc := opts.HTTPClient
+	customHTTP := hc != nil
 	if hc == nil {
-		hc = &http.Client{
-			Timeout: opts.NodeTimeout,
-			Transport: &http.Transport{
-				MaxIdleConns:        32,
-				MaxIdleConnsPerHost: 8,
-				IdleConnTimeout:     60 * time.Second,
-			},
-		}
+		// Strict SSRF-protected DoH client with zero redirects and HTTPS-only policy (unless loopback test policy enabled).
+		hc = policy.NewSafeHTTPClient(opts.NodeTimeout, 0, opts.AllowLoopback)
+	}
+	dialFn := opts.DialContext
+	if dialFn == nil {
+		dialFn = policy.SafeDialContext(opts.NodeTimeout)
 	}
 	return &Cascade{
 		resolvers:        append([]v1.ResolverConfig(nil), opts.Resolvers...),
@@ -102,7 +108,10 @@ func NewCascade(opts Options) *Cascade {
 		nodeTimeout:      opts.NodeTimeout,
 		earlyExit:        opts.EarlyExit,
 		httpClient:       hc,
+		customHTTP:       customHTTP,
+		dialContext:      dialFn,
 		dotTLSConfig:     opts.DoTTLSConfig,
+		policy:           policy,
 		cache:            make(map[string]cacheEntry),
 		inflight:         make(map[string]*inflightCall),
 	}
@@ -115,7 +124,7 @@ func (c *Cascade) ClearCache() {
 	c.mu.Unlock()
 }
 
-// Resolve resolves domain through configured tiers with singleflight coalescing and caching.
+// Resolve resolves domain through configured tiers with singleflight coalescing and bounded caching.
 func (c *Cascade) Resolve(ctx context.Context, domain string) (Result, error) {
 	domain = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
 	if domain == "" {
@@ -142,22 +151,63 @@ func (c *Cascade) Resolve(ctx context.Context, domain string) (Result, error) {
 	c.inflight[domain] = call
 	c.mu.Unlock()
 
-	res, ttl, err := c.resolveUncached(ctx, domain)
+	// Decouple singleflight execution from the initiating caller's cancellation so other
+	// coalesced waiters are not aborted if Caller A cancels early.
+	go func() {
+		sfTimeout := c.nodeTimeout * 4
+		if sfTimeout < 10*time.Second {
+			sfTimeout = 10 * time.Second
+		}
+		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sfTimeout)
+		defer cancel()
 
-	c.mu.Lock()
-	delete(c.inflight, domain)
-	if err == nil && len(res.IPs) > 0 {
-		c.cache[domain] = cacheEntry{
-			result:    cloneResult(res),
-			expiresAt: time.Now().Add(clampTTL(ttl)),
+		res, ttl, err := c.resolveUncached(sfCtx, domain)
+
+		c.mu.Lock()
+		delete(c.inflight, domain)
+		if err == nil && len(res.IPs) > 0 {
+			c.putCacheLocked(domain, res, ttl)
+		}
+		call.res = res
+		call.err = err
+		close(call.done)
+		c.mu.Unlock()
+	}()
+
+	select {
+	case <-ctx.Done():
+		return Result{}, ctx.Err()
+	case <-call.done:
+		return cloneResult(call.res), call.err
+	}
+}
+
+func (c *Cascade) putCacheLocked(domain string, res Result, ttl time.Duration) {
+	now := time.Now()
+	if len(c.cache) >= maxCacheEntries {
+		for k, v := range c.cache {
+			if !now.Before(v.expiresAt) {
+				delete(c.cache, k)
+			}
+		}
+		if len(c.cache) >= maxCacheEntries {
+			var oldestKey string
+			var oldestExp time.Time
+			for k, v := range c.cache {
+				if oldestKey == "" || v.expiresAt.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = v.expiresAt
+				}
+			}
+			if oldestKey != "" {
+				delete(c.cache, oldestKey)
+			}
 		}
 	}
-	call.res = res
-	call.err = err
-	close(call.done)
-	c.mu.Unlock()
-
-	return cloneResult(res), err
+	c.cache[domain] = cacheEntry{
+		result:    cloneResult(res),
+		expiresAt: now.Add(clampTTL(ttl)),
+	}
 }
 
 // Benchmark queries every enabled configured resolver independently without early-exit.
@@ -213,6 +263,7 @@ func (c *Cascade) resolveUncached(ctx context.Context, domain string) (Result, t
 			return Result{Domain: domain, IPs: ips, Stats: allStats}, ttl, nil
 		}
 	}
+
 	if len(plaintext) > 0 {
 		ips, stats, ttl := c.queryTier(ctx, plaintext, domain)
 		allStats = append(allStats, stats...)
@@ -220,23 +271,31 @@ func (c *Cascade) resolveUncached(ctx context.Context, domain string) (Result, t
 			return Result{Domain: domain, IPs: ips, Stats: allStats}, ttl, nil
 		}
 	}
-	if c.fallbackToSystem {
-		sysNode := v1.ResolverConfig{Type: "system", Address: "system", Name: "System Resolver"}
-		if len(systemNodes) > 0 {
-			sysNode = systemNodes[0]
+
+	if len(systemNodes) > 0 || c.fallbackToSystem {
+		start := time.Now()
+		ips, ttl, err := c.querySystem(ctx, domain)
+		stat := v1.ResolverNodeResult{
+			Name:      "System DNS",
+			Type:      "system",
+			Address:   "os-default",
+			Success:   err == nil && len(ips) > 0,
+			LatencyMs: float64(time.Since(start).Microseconds()) / 1000.0,
+			IPs:       ips,
 		}
-		stat, ttl := c.queryNode(ctx, sysNode, domain)
+		if err != nil {
+			stat.Error = err.Error()
+		}
 		allStats = append(allStats, stat)
-		if len(stat.IPs) > 0 {
-			return Result{
-				Domain:         domain,
-				IPs:            stat.IPs,
-				SystemFallback: true,
-				Stats:          allStats,
-			}, ttl, nil
+		if len(ips) > 0 {
+			return Result{Domain: domain, IPs: ips, SystemFallback: true, Stats: allStats}, ttl, nil
+		}
+		if err != nil {
+			return Result{Domain: domain, Stats: allStats}, 0, err
 		}
 	}
-	return Result{Domain: domain, Stats: allStats}, 0, fmt.Errorf("no usable IPs resolved for %s across %d nodes", domain, len(allStats))
+
+	return Result{Domain: domain, Stats: allStats}, 0, fmt.Errorf("no public IPs resolved for %s", domain)
 }
 
 func (c *Cascade) queryTier(ctx context.Context, nodes []v1.ResolverConfig, domain string) ([]string, []v1.ResolverNodeResult, time.Duration) {
@@ -254,13 +313,13 @@ func (c *Cascade) queryTier(ctx context.Context, nodes []v1.ResolverConfig, doma
 		go func(node v1.ResolverConfig) {
 			select {
 			case sem <- struct{}{}:
+				defer func() { <-sem }()
 			case <-tierCtx.Done():
 				return
 			}
-			defer func() { <-sem }()
-			stat, ttl := c.queryNode(tierCtx, node, domain)
+			st, ttl := c.queryNode(tierCtx, node, domain)
 			select {
-			case ch <- nodeOut{stat: stat, ttl: ttl}:
+			case ch <- nodeOut{stat: st, ttl: ttl}:
 			case <-tierCtx.Done():
 			}
 		}(n)
@@ -269,54 +328,65 @@ func (c *Cascade) queryTier(ctx context.Context, nodes []v1.ResolverConfig, doma
 	seen := make(map[string]bool)
 	var ips []string
 	var stats []v1.ResolverNodeResult
-	var bestTTL time.Duration
+	var minTTL time.Duration
 	var earlyTimer *time.Timer
 	var earlyCh <-chan time.Time
+	successCount := 0
 
-	remaining := len(nodes)
-	for remaining > 0 {
+	defer func() {
+		if earlyTimer != nil {
+			earlyTimer.Stop()
+		}
+	}()
+
+	for received := 0; received < len(nodes); received++ {
 		select {
-		case <-ctx.Done():
-			remaining = 0
-		case <-earlyCh:
-			cancel()
-			remaining = 0
 		case out := <-ch:
-			remaining--
 			stats = append(stats, out.stat)
-			if len(out.stat.IPs) > 0 {
+			if out.stat.Success && len(out.stat.IPs) > 0 {
+				successCount++
 				for _, ip := range out.stat.IPs {
 					if !seen[ip] {
 						seen[ip] = true
 						ips = append(ips, ip)
 					}
 				}
-				if out.ttl > 0 && (bestTTL == 0 || out.ttl < bestTTL) {
-					bestTTL = out.ttl
+				if out.ttl > 0 && (minTTL == 0 || out.ttl < minTTL) {
+					minTTL = out.ttl
 				}
-				if earlyTimer == nil && c.earlyExit > 0 && remaining > 0 {
+				if successCount == 1 && c.earlyExit > 0 && earlyTimer == nil && len(nodes) > 1 {
 					earlyTimer = time.NewTimer(c.earlyExit)
 					earlyCh = earlyTimer.C
 				}
+				if successCount >= 2 && len(ips) >= 4 {
+					cancel()
+					sort.Strings(ips)
+					return ips, stats, minTTL
+				}
 			}
+		case <-earlyCh:
+			cancel()
+			sort.Strings(ips)
+			return ips, stats, minTTL
+		case <-ctx.Done():
+			cancel()
+			sort.Strings(ips)
+			return ips, stats, minTTL
 		}
 	}
-	if earlyTimer != nil {
-		earlyTimer.Stop()
-	}
 	sort.Strings(ips)
-	return ips, stats, bestTTL
+	return ips, stats, minTTL
 }
 
 func (c *Cascade) queryNode(ctx context.Context, node v1.ResolverConfig, domain string) (v1.ResolverNodeResult, time.Duration) {
-	name := node.Name
-	if name == "" {
-		name = strings.ToUpper(node.Type) + " " + node.Address
-	}
-	start := time.Now()
-	qCtx, cancel := context.WithTimeout(ctx, c.nodeTimeout)
+	qctx, cancel := context.WithTimeout(ctx, c.nodeTimeout)
 	defer cancel()
 
+	name := node.Name
+	if name == "" {
+		name = node.Address
+	}
+	start := time.Now()
 	var (
 		ips []string
 		ttl time.Duration
@@ -324,20 +394,19 @@ func (c *Cascade) queryNode(ctx context.Context, node v1.ResolverConfig, domain 
 	)
 	switch strings.ToLower(node.Type) {
 	case "doh":
-		ips, ttl, err = c.queryDoH(qCtx, node.Address, domain)
+		ips, ttl, err = c.queryDoH(qctx, node.Address, domain)
 	case "dot":
-		ips, ttl, err = c.queryDoT(qCtx, node.Address, node.ServerName, domain)
+		ips, ttl, err = c.queryDoT(qctx, node.Address, node.ServerName, domain)
 	case "udp":
-		ips, ttl, err = c.queryUDP(qCtx, node.Address, domain)
+		ips, ttl, err = c.queryUDP(qctx, node.Address, domain)
 	case "system":
-		ips, ttl, err = c.querySystem(qCtx, domain)
+		ips, ttl, err = c.querySystem(qctx, domain)
 	default:
 		err = fmt.Errorf("unsupported resolver type %q", node.Type)
 	}
-
 	stat := v1.ResolverNodeResult{
 		Name:      name,
-		Type:      node.Type,
+		Type:      strings.ToLower(node.Type),
 		Address:   node.Address,
 		LatencyMs: float64(time.Since(start).Microseconds()) / 1000.0,
 		IPs:       ips,
@@ -346,7 +415,7 @@ func (c *Cascade) queryNode(ctx context.Context, node v1.ResolverConfig, domain 
 		stat.Error = err.Error()
 		stat.Success = false
 	} else if len(ips) == 0 {
-		stat.Error = "no usable public IPs returned"
+		stat.Error = "no public IP answers"
 		stat.Success = false
 	} else {
 		stat.Success = true
@@ -354,9 +423,32 @@ func (c *Cascade) queryNode(ctx context.Context, node v1.ResolverConfig, domain 
 	return stat, ttl
 }
 
+func ensureHostPort(addr, defaultPort string) string {
+	addr = strings.TrimSpace(addr)
+	if _, _, err := net.SplitHostPort(addr); err == nil {
+		return addr
+	}
+	return net.JoinHostPort(strings.Trim(addr, "[]"), defaultPort)
+}
+
+func validateResponseQuestion(parsed wire.Response, domain string) error {
+	if parsed.QuestionName != "" && !strings.EqualFold(parsed.QuestionName, domain) {
+		return fmt.Errorf("DNS question mismatch: got %q want %q", parsed.QuestionName, domain)
+	}
+	return nil
+}
+
 func (c *Cascade) queryDoH(ctx context.Context, endpoint, domain string) ([]string, time.Duration, error) {
+	if !c.customHTTP {
+		if _, err := c.policy.ValidateOutboundURL(endpoint, c.policy.AllowLoopback); err != nil {
+			return nil, 0, fmt.Errorf("blocked DoH endpoint %q: %w", endpoint, err)
+		}
+	}
 	return c.queryBothFamilies(ctx, domain, func(ctx context.Context, qtype uint16) ([]wire.Answer, error) {
-		txID := randomTxID()
+		txID, err := randomTxID()
+		if err != nil {
+			return nil, err
+		}
 		pkt, err := wire.BuildQuery(txID, domain, qtype)
 		if err != nil {
 			return nil, err
@@ -383,6 +475,9 @@ func (c *Cascade) queryDoH(ctx context.Context, endpoint, domain string) ([]stri
 		if err != nil {
 			return nil, err
 		}
+		if err := validateResponseQuestion(parsed, domain); err != nil {
+			return nil, err
+		}
 		if parsed.RCode != 0 {
 			return nil, fmt.Errorf("DNS RCODE %d", parsed.RCode)
 		}
@@ -391,15 +486,16 @@ func (c *Cascade) queryDoH(ctx context.Context, endpoint, domain string) ([]stri
 }
 
 func (c *Cascade) queryDoT(ctx context.Context, addr, serverName, domain string) ([]string, time.Duration, error) {
-	if !strings.Contains(addr, ":") {
-		addr += ":853"
-	}
+	addr = ensureHostPort(addr, "853")
 	host, _, _ := net.SplitHostPort(addr)
 	if serverName == "" {
 		serverName = host
 	}
 	return c.queryBothFamilies(ctx, domain, func(ctx context.Context, qtype uint16) ([]wire.Answer, error) {
-		txID := randomTxID()
+		txID, err := randomTxID()
+		if err != nil {
+			return nil, err
+		}
 		pkt, err := wire.BuildQuery(txID, domain, qtype)
 		if err != nil {
 			return nil, err
@@ -413,56 +509,34 @@ func (c *Cascade) queryDoT(ctx context.Context, addr, serverName, domain string)
 		} else {
 			tlsCfg = &tls.Config{ServerName: serverName, MinVersion: tls.VersionTLS12}
 		}
-		dialer := &tls.Dialer{Config: tlsCfg}
-		conn, err := dialer.DialContext(ctx, "tcp", addr)
+		rawConn, err := c.dialContext(ctx, "tcp", addr)
 		if err != nil {
 			return nil, err
 		}
-		defer conn.Close()
+		tlsConn := tls.Client(rawConn, tlsCfg)
+		defer tlsConn.Close()
 		if dl, ok := ctx.Deadline(); ok {
-			_ = conn.SetDeadline(dl)
+			_ = tlsConn.SetDeadline(dl)
 		}
-		framed := make([]byte, 2+len(pkt))
-		binary.BigEndian.PutUint16(framed[0:2], uint16(len(pkt)))
-		copy(framed[2:], pkt)
-		if _, err := conn.Write(framed); err != nil {
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			return nil, err
 		}
-		var lenBuf [2]byte
-		if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
-			return nil, err
-		}
-		respLen := int(binary.BigEndian.Uint16(lenBuf[:]))
-		if respLen == 0 || respLen > maxDNSBodySize {
-			return nil, fmt.Errorf("invalid DoT response length %d", respLen)
-		}
-		raw := make([]byte, respLen)
-		if _, err := io.ReadFull(conn, raw); err != nil {
-			return nil, err
-		}
-		parsed, err := wire.ParseResponse(raw, txID)
-		if err != nil {
-			return nil, err
-		}
-		if parsed.RCode != 0 {
-			return nil, fmt.Errorf("DNS RCODE %d", parsed.RCode)
-		}
-		return parsed.Answers, nil
+		return exchangeStreamDNS(tlsConn, pkt, txID, domain)
 	})
 }
 
 func (c *Cascade) queryUDP(ctx context.Context, addr, domain string) ([]string, time.Duration, error) {
-	if !strings.Contains(addr, ":") {
-		addr += ":53"
-	}
+	addr = ensureHostPort(addr, "53")
 	return c.queryBothFamilies(ctx, domain, func(ctx context.Context, qtype uint16) ([]wire.Answer, error) {
-		txID := randomTxID()
+		txID, err := randomTxID()
+		if err != nil {
+			return nil, err
+		}
 		pkt, err := wire.BuildQuery(txID, domain, qtype)
 		if err != nil {
 			return nil, err
 		}
-		var d net.Dialer
-		conn, err := d.DialContext(ctx, "udp", addr)
+		conn, err := c.dialContext(ctx, "udp", addr)
 		if err != nil {
 			return nil, err
 		}
@@ -482,11 +556,57 @@ func (c *Cascade) queryUDP(ctx context.Context, addr, domain string) ([]string, 
 		if err != nil {
 			return nil, err
 		}
+		if err := validateResponseQuestion(parsed, domain); err != nil {
+			return nil, err
+		}
+		if parsed.Truncated {
+			// Fallback to DNS-over-TCP on TC=1 per RFC 1035.
+			tcpConn, terr := c.dialContext(ctx, "tcp", addr)
+			if terr == nil {
+				defer tcpConn.Close()
+				if dl, ok := ctx.Deadline(); ok {
+					_ = tcpConn.SetDeadline(dl)
+				}
+				return exchangeStreamDNS(tcpConn, pkt, txID, domain)
+			}
+		}
 		if parsed.RCode != 0 {
 			return nil, fmt.Errorf("DNS RCODE %d", parsed.RCode)
 		}
 		return parsed.Answers, nil
 	})
+}
+
+func exchangeStreamDNS(conn net.Conn, pkt []byte, txID uint16, domain string) ([]wire.Answer, error) {
+	framed := make([]byte, 2+len(pkt))
+	binary.BigEndian.PutUint16(framed[0:2], uint16(len(pkt)))
+	copy(framed[2:], pkt)
+	if _, err := conn.Write(framed); err != nil {
+		return nil, err
+	}
+	var lenBuf [2]byte
+	if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
+		return nil, err
+	}
+	respLen := int(binary.BigEndian.Uint16(lenBuf[:]))
+	if respLen == 0 || respLen > maxDNSBodySize {
+		return nil, fmt.Errorf("invalid DNS stream response length %d", respLen)
+	}
+	raw := make([]byte, respLen)
+	if _, err := io.ReadFull(conn, raw); err != nil {
+		return nil, err
+	}
+	parsed, err := wire.ParseResponse(raw, txID)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateResponseQuestion(parsed, domain); err != nil {
+		return nil, err
+	}
+	if parsed.RCode != 0 {
+		return nil, fmt.Errorf("DNS RCODE %d", parsed.RCode)
+	}
+	return parsed.Answers, nil
 }
 
 func (c *Cascade) querySystem(ctx context.Context, domain string) ([]string, time.Duration, error) {
@@ -498,7 +618,7 @@ func (c *Cascade) querySystem(ctx context.Context, domain string) ([]string, tim
 	var ips []string
 	for _, a := range addrs {
 		a = a.Unmap()
-		if !isUsablePublicIP(a) {
+		if !netguard.IsRoutablePublicIP(a) {
 			continue
 		}
 		s := a.String()
@@ -535,7 +655,7 @@ func (c *Cascade) queryBothFamilies(ctx context.Context, _ string, queryFn func(
 		}
 		for _, a := range out.answers {
 			addr := a.Addr.Unmap()
-			if !isUsablePublicIP(addr) {
+			if !netguard.IsRoutablePublicIP(addr) {
 				continue
 			}
 			s := addr.String()
@@ -556,17 +676,6 @@ func (c *Cascade) queryBothFamilies(ctx context.Context, _ string, queryFn func(
 	return ips, minTTL, nil
 }
 
-func isUsablePublicIP(a netip.Addr) bool {
-	if !a.IsValid() || a.IsUnspecified() || a.IsLoopback() || a.IsMulticast() || a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() {
-		return false
-	}
-	// Reject bogon 0.0.0.0/8 and RFC 1918/private poisoned DNS answers.
-	if a.IsPrivate() {
-		return false
-	}
-	return true
-}
-
 func isResolverEnabled(r v1.ResolverConfig) bool {
 	return r.Enabled == nil || *r.Enabled
 }
@@ -581,10 +690,12 @@ func clampTTL(d time.Duration) time.Duration {
 	return d
 }
 
-func randomTxID() uint16 {
+func randomTxID() (uint16, error) {
 	var b [2]byte
-	_, _ = rand.Read(b[:])
-	return binary.BigEndian.Uint16(b[:])
+	if _, err := rand.Read(b[:]); err != nil {
+		return 0, fmt.Errorf("generate DNS txID: %w", err)
+	}
+	return binary.BigEndian.Uint16(b[:]), nil
 }
 
 func cloneResult(r Result) Result {

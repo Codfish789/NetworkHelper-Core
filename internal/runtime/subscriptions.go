@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -42,12 +43,13 @@ func (m *SubscriptionManager) Start() {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	myDone := make(chan struct{})
 	m.running = true
 	m.cancel = cancel
-	m.doneCh = make(chan struct{})
+	m.doneCh = myDone
 	m.mu.Unlock()
 
-	go m.loop(ctx)
+	go m.loop(ctx, myDone)
 }
 
 // Stop halts the background subscription polling loop cleanly.
@@ -59,6 +61,9 @@ func (m *SubscriptionManager) Stop() {
 	}
 	cancel := m.cancel
 	doneCh := m.doneCh
+	m.running = false
+	m.cancel = nil
+	m.doneCh = nil
 	m.mu.Unlock()
 
 	if cancel != nil {
@@ -72,15 +77,16 @@ func (m *SubscriptionManager) Stop() {
 	}
 }
 
-func (m *SubscriptionManager) loop(ctx context.Context) {
+func (m *SubscriptionManager) loop(ctx context.Context, myDone chan struct{}) {
 	defer func() {
 		m.mu.Lock()
-		m.running = false
-		if m.doneCh != nil {
-			close(m.doneCh)
+		if m.doneCh == myDone {
+			m.running = false
+			m.cancel = nil
 			m.doneCh = nil
 		}
 		m.mu.Unlock()
+		close(myDone)
 	}()
 
 	ticker := time.NewTicker(subscriptionCheckInterval)
@@ -153,8 +159,10 @@ func (m *SubscriptionManager) List() v1.SubscriptionsResponse {
 func (m *SubscriptionManager) Upsert(ctx context.Context, sub v1.Subscription) (v1.SubscriptionsResponse, error) {
 	subs, ver, err := m.daemon.subStore.Upsert(ctx, sub)
 	if err != nil {
+		m.daemon.auditLog.Record("subscription.upsert", "api", "error", err.Error(), nil)
 		return v1.SubscriptionsResponse{}, v1.NewAPIError(v1.ErrCodeValidationFailed, err.Error(), false, nil)
 	}
+	m.daemon.auditLog.Record("subscription.upsert", "api", "ok", fmt.Sprintf("id=%s version=%d", sub.ID, ver), nil)
 	resp := v1.SubscriptionsResponse{Version: ver, Subscriptions: subs}
 	m.daemon.bus.Publish("subscriptions.updated", "", resp)
 	return resp, nil
@@ -168,8 +176,10 @@ func (m *SubscriptionManager) Patch(ctx context.Context, id string, patch v1.Sub
 		if errors.Is(err, catalog.ErrSubscriptionNotFound) {
 			code = v1.ErrCodeNotFound
 		}
+		m.daemon.auditLog.Record("subscription.patch", "api", "error", err.Error(), nil)
 		return v1.SubscriptionsResponse{}, v1.NewAPIError(code, err.Error(), false, nil)
 	}
+	m.daemon.auditLog.Record("subscription.patch", "api", "ok", fmt.Sprintf("id=%s version=%d", id, ver), nil)
 	resp := v1.SubscriptionsResponse{Version: ver, Subscriptions: subs}
 	m.daemon.bus.Publish("subscriptions.updated", "", resp)
 	return resp, nil
@@ -183,15 +193,22 @@ func (m *SubscriptionManager) Delete(ctx context.Context, id string, removeRules
 		if errors.Is(err, catalog.ErrSubscriptionNotFound) {
 			code = v1.ErrCodeNotFound
 		}
+		m.daemon.auditLog.Record("subscription.delete", "api", "error", err.Error(), nil)
 		return v1.SubscriptionsResponse{}, v1.NewAPIError(code, err.Error(), false, nil)
 	}
 	m.daemon.cfPool.SetSubscriptionIPs(id, nil)
 	if removeRules {
-		if rules, groups, rver, rerr := m.daemon.ruleStore.DeleteSubscriptionRules(ctx, id); rerr == nil {
+		rules, groups, rver, rerr := m.daemon.ruleStore.DeleteSubscriptionRules(ctx, id)
+		if rerr != nil {
+			m.daemon.logs.Warn("subscriptions", fmt.Sprintf("Failed to delete rules owned by removed subscription %s: %v", id, rerr), nil)
+			m.daemon.auditLog.Record("subscription.delete", "api", "partial", fmt.Sprintf("id=%s removeRulesErr=%v", id, rerr), nil)
+		} else {
 			m.daemon.planner.InvalidateAll()
+			m.daemon.SyncProxyAllowlist()
 			m.daemon.bus.Publish("rules.updated", "", v1.RulesResponse{Version: rver, Rules: rules, Groups: groups})
 		}
 	}
+	m.daemon.auditLog.Record("subscription.delete", "api", "ok", fmt.Sprintf("id=%s removeRules=%v", id, removeRules), nil)
 	resp := v1.SubscriptionsResponse{Version: ver, Subscriptions: subs}
 	m.daemon.bus.Publish("subscriptions.updated", "", resp)
 	return resp, nil
@@ -221,6 +238,12 @@ func (m *SubscriptionManager) SyncOne(ctx context.Context, id string, req v1.Sub
 		ifNoneMatch = ""
 	}
 
+	recordSync := func(fn func(*v1.Subscription)) {
+		rCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_, _, _ = m.daemon.subStore.RecordSync(rCtx, id, fn)
+	}
+
 	pack, etag, hashHex, _, notModified, err := catalog.FetchCloudPackURLVerified(ctx, sub.URL, ifNoneMatch, catalog.PackVerifyOptions{
 		ExpectedSHA256:   sub.ExpectedSHA256,
 		Ed25519PublicKey: sub.Ed25519PublicKey,
@@ -228,7 +251,7 @@ func (m *SubscriptionManager) SyncOne(ctx context.Context, id string, req v1.Sub
 	})
 	if err != nil {
 		m.daemon.auditLog.Record("subscription.sync", "subscription:"+id, "error", err.Error(), nil)
-		_, _, _ = m.daemon.subStore.RecordSync(ctx, id, func(s *v1.Subscription) {
+		recordSync(func(s *v1.Subscription) {
 			s.LastSyncAt = now
 			s.NextSyncAt = nextSync
 			s.LastError = err.Error()
@@ -259,7 +282,7 @@ func (m *SubscriptionManager) SyncOne(ctx context.Context, id string, req v1.Sub
 				res.ApplyOutcome = &outcome
 			}
 		}
-		_, _, _ = m.daemon.subStore.RecordSync(ctx, id, func(s *v1.Subscription) {
+		recordSync(func(s *v1.Subscription) {
 			s.LastSyncAt = now
 			s.LastSuccessAt = now
 			s.NextSyncAt = nextSync
@@ -292,7 +315,7 @@ func (m *SubscriptionManager) SyncOne(ctx context.Context, id string, req v1.Sub
 
 	rules, groups, rver, rerr := m.daemon.ruleStore.ReplaceSubscriptionRules(ctx, id, incoming)
 	if rerr != nil {
-		_, _, _ = m.daemon.subStore.RecordSync(ctx, id, func(s *v1.Subscription) {
+		recordSync(func(s *v1.Subscription) {
 			s.LastSyncAt = now
 			s.NextSyncAt = nextSync
 			s.LastError = rerr.Error()
@@ -307,6 +330,7 @@ func (m *SubscriptionManager) SyncOne(ctx context.Context, id string, req v1.Sub
 
 	m.daemon.cfPool.SetSubscriptionIPs(id, pack.CloudflareCustomIPs)
 	m.daemon.planner.InvalidateAll()
+	m.daemon.SyncProxyAllowlist()
 	m.daemon.bus.Publish("rules.updated", "", v1.RulesResponse{Version: rver, Rules: rules, Groups: groups})
 
 	res := v1.SubscriptionSyncResult{
@@ -326,7 +350,7 @@ func (m *SubscriptionManager) SyncOne(ctx context.Context, id string, req v1.Sub
 		}
 	}
 
-	_, _, _ = m.daemon.subStore.RecordSync(ctx, id, func(s *v1.Subscription) {
+	recordSync(func(s *v1.Subscription) {
 		s.LastSyncAt = now
 		s.LastSuccessAt = now
 		s.NextSyncAt = nextSync
@@ -386,6 +410,9 @@ func (m *SubscriptionManager) Preview(ctx context.Context, id string) (v1.Subscr
 			removed = append(removed, oldID)
 		}
 	}
+	sort.Strings(added)
+	sort.Strings(updated)
+	sort.Strings(removed)
 
 	res := v1.SubscriptionPreviewResult{
 		SubscriptionID: id,

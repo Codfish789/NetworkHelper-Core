@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -91,7 +92,12 @@ func platformStatus(ctx context.Context, cfg v1.Config) v1.RedirectStatus {
 	}
 	st.Command = nftCommandString(ip, port)
 	out, cerr := platform.RunCommand(ctx, nftBin, "list", "table", "inet", nftTableName)
-	if cerr == nil && strings.Contains(out, ip) && strings.Contains(out, fmt.Sprintf(":%d", port)) {
+	family := "ip"
+	if isIPv6(ip) {
+		family = "ip6"
+	}
+	rulePattern := regexp.MustCompile(fmt.Sprintf(`(?m)\b%s\s+daddr\s+%s\s+tcp\s+dport\s+443\s+redirect\s+to\s+:%d\b`, family, regexp.QuoteMeta(ip), port))
+	if cerr == nil && rulePattern.MatchString(out) {
 		st.Installed = true
 		st.Detail = fmt.Sprintf("active via nftables (%s:443 -> %d)", ip, port)
 		return st
@@ -103,6 +109,15 @@ func platformStatus(ctx context.Context, cfg v1.Config) v1.RedirectStatus {
 		st.Detail = "not installed"
 	}
 	return st
+}
+
+func wrapFirewallErr(prefix string, err error, out string) error {
+	trimmed := strings.TrimSpace(out)
+	low := strings.ToLower(trimmed)
+	if strings.Contains(low, "permission denied") || strings.Contains(low, "operation not permitted") || strings.Contains(low, "must be root") {
+		return fmt.Errorf("%w: %s: %v (%s)", ErrPermissionDenied, prefix, err, trimmed)
+	}
+	return fmt.Errorf("%s: %w (%s)", prefix, err, trimmed)
 }
 
 func platformInstall(ctx context.Context, cfg v1.Config) (v1.RedirectStatus, error) {
@@ -120,29 +135,25 @@ func platformInstall(ctx context.Context, cfg v1.Config) (v1.RedirectStatus, err
 		}
 		out, err := platform.RunCommand(ctx, iptBin, ruleArgs("-A", ip, port)...)
 		if err != nil {
-			return platformStatus(ctx, cfg), fmt.Errorf("%s install failed: %w (%s)", name, err, strings.TrimSpace(out))
+			return platformStatus(ctx, cfg), wrapFirewallErr(name+" install failed", err, out)
 		}
 		return platformStatus(ctx, cfg), nil
 	}
 
 	nftBin, nftErr := platform.ResolveSystemBinary("nft")
 	if nftErr != nil {
-		return platformStatus(ctx, cfg), fmt.Errorf("no supported Linux firewall binary (iptables/nft) found")
+		return platformStatus(ctx, cfg), fmt.Errorf("%w: no supported Linux firewall binary (iptables/nft) found", ErrUnsupportedPlatform)
 	}
 	family := "ip"
 	if isIPv6(ip) {
 		family = "ip6"
 	}
-	_, _ = platform.RunCommand(ctx, nftBin, "delete", "table", "inet", nftTableName)
-	steps := [][]string{
-		{"add", "table", "inet", nftTableName},
-		{"add", "chain", "inet", nftTableName, "output", "{ type nat hook output priority -100; }"},
-		{"add", "rule", "inet", nftTableName, "output", family, "daddr", ip, "tcp", "dport", "443", "redirect", "to", fmt.Sprintf(":%d", port)},
-	}
-	for _, args := range steps {
-		if out, err := platform.RunCommand(ctx, nftBin, args...); err != nil {
-			return platformStatus(ctx, cfg), fmt.Errorf("nftables install failed: %w (%s)", err, strings.TrimSpace(out))
-		}
+	script := fmt.Sprintf(
+		"table inet %s\ndelete table inet %s\ntable inet %s {\n\tchain output {\n\t\ttype nat hook output priority -100; policy accept;\n\t\t%s daddr %s tcp dport 443 redirect to :%d\n\t}\n}\n",
+		nftTableName, nftTableName, nftTableName, family, ip, port,
+	)
+	if out, err := platform.RunCommandWithStdin(ctx, script, nftBin, "-f", "-"); err != nil {
+		return platformStatus(ctx, cfg), wrapFirewallErr("nftables install failed", err, out)
 	}
 	return platformStatus(ctx, cfg), nil
 }
@@ -154,13 +165,13 @@ func platformRemove(ctx context.Context, cfg v1.Config) (v1.RedirectStatus, erro
 	}
 
 	if name, iptBin, iptErr := iptablesBinary(isIPv6(ip)); iptErr == nil {
-		for i := 0; i < 4; i++ {
+		for i := 0; i < 32; i++ {
 			if _, cerr := platform.RunCommand(ctx, iptBin, ruleArgs("-C", ip, port)...); cerr != nil {
 				break
 			}
 			out, derr := platform.RunCommand(ctx, iptBin, ruleArgs("-D", ip, port)...)
 			if derr != nil {
-				return platformStatus(ctx, cfg), fmt.Errorf("%s remove failed: %w (%s)", name, derr, strings.TrimSpace(out))
+				return platformStatus(ctx, cfg), wrapFirewallErr(name+" remove failed", derr, out)
 			}
 		}
 		return platformStatus(ctx, cfg), nil
@@ -172,7 +183,7 @@ func platformRemove(ctx context.Context, cfg v1.Config) (v1.RedirectStatus, erro
 	}
 	out, err := platform.RunCommand(ctx, nftBin, "delete", "table", "inet", nftTableName)
 	if err != nil && !strings.Contains(strings.ToLower(out), "no such file") {
-		return platformStatus(ctx, cfg), fmt.Errorf("nftables remove failed: %w (%s)", err, strings.TrimSpace(out))
+		return platformStatus(ctx, cfg), wrapFirewallErr("nftables remove failed", err, out)
 	}
 	return platformStatus(ctx, cfg), nil
 }

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -74,7 +75,7 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 	if opts.DataDir == "" {
 		return nil, fmt.Errorf("dataDir is required")
 	}
-	if err := os.MkdirAll(opts.DataDir, 0o755); err != nil {
+	if err := os.MkdirAll(opts.DataDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create dataDir: %w", err)
 	}
 	if opts.Mode == "" {
@@ -168,11 +169,41 @@ func (d *Daemon) Close(ctx context.Context) error {
 		cfg, _ := d.cfgStore.Snapshot()
 		_ = d.proxySrv.Stop()
 		if cfg.Hosts.Mode == "loopback" {
-			// Prevent stranding hosts at 127.0.0.1 when proxy exits.
-			_, _ = d.RestoreHosts(ctx, false)
+			// Prevent stranding hosts at 127.0.0.1 when proxy exits, even if caller ctx is already canceled.
+			restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			defer cancel()
+			_, _ = d.RestoreHosts(restoreCtx, false)
 		}
 	}
 	return nil
+}
+
+// SetIPCAddress updates the effective IPC listener address reported by Info() and Snapshot().
+func (d *Daemon) SetIPCAddress(addr string) {
+	d.snapMu.Lock()
+	d.ipcAddr = strings.TrimSpace(addr)
+	d.snapMu.Unlock()
+}
+
+func (d *Daemon) ipcAddress() string {
+	d.snapMu.RLock()
+	defer d.snapMu.RUnlock()
+	return d.ipcAddr
+}
+
+// RecordAudit writes a structured audit entry to the daemon audit log.
+func (d *Daemon) RecordAudit(action, actor, status, detail string, meta map[string]any) {
+	d.auditLog.Record(action, actor, status, detail, meta)
+}
+
+// SyncProxyAllowlist hot-reloads the running proxy's effective MITM allowlist after rule or config changes.
+func (d *Daemon) SyncProxyAllowlist() {
+	if !d.proxySrv.Status().Running {
+		return
+	}
+	cfg, _ := d.cfgStore.Snapshot()
+	allowed := d.effectiveProxyAllowlist(cfg)
+	d.proxySrv.UpdateAllowlist(cfg.Proxy.AllowAll, allowed)
 }
 
 // TriggerShutdown invokes the daemon's shutdown callback (used by POST /api/v1/shutdown).
@@ -186,6 +217,7 @@ func (d *Daemon) TriggerShutdown() {
 //   - Combined mode (HostsOptimize + SNIGuard): prioritizes probed fastest IPs first, then static/DNS fallback.
 //   - SNI Guard only (!HostsOptimize): skips optimization overrides and uses standard DNS/static IPs only.
 func (d *Daemon) CandidatesForDomain(ctx context.Context, domain string) ([]string, error) {
+	domain = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
 	cfg, _ := d.cfgStore.Snapshot()
 	seen := map[string]bool{}
 	var ips []string
@@ -211,8 +243,11 @@ func (d *Daemon) CandidatesForDomain(ctx context.Context, domain string) ([]stri
 
 	rules, _, _ := d.ruleStore.Snapshot()
 	for _, r := range rules {
+		if !r.Enabled {
+			continue
+		}
 		for _, dom := range r.Domains {
-			if dom == domain {
+			if strings.EqualFold(strings.TrimSuffix(strings.TrimSpace(dom), "."), domain) {
 				for _, sip := range r.StaticIPs {
 					add(sip)
 				}
@@ -291,6 +326,7 @@ func (d *Daemon) RuleStore() *catalog.Store           { return d.ruleStore }
 // Info returns Core metadata and host capabilities.
 func (d *Daemon) Info() v1.CoreInfo {
 	cfg, _ := d.cfgStore.Snapshot()
+	caDir, _ := d.effectiveCAProxyConfig(cfg)
 	return v1.CoreInfo{
 		Version:            buildinfo.Version,
 		Commit:             buildinfo.Commit,
@@ -316,9 +352,9 @@ func (d *Daemon) Info() v1.CoreInfo {
 			ConfigFile: d.cfgStore.Path(),
 			RulesFile:  d.ruleStore.Path(),
 			StateFile:  d.stateStore.Path(),
-			CADir:      config.ResolveCADir(d.dataDir, cfg),
+			CADir:      caDir,
 			HostsFile:  d.hostsMgr.Path(),
-			IPCAddress: d.ipcAddr,
+			IPCAddress: d.ipcAddress(),
 		},
 	}
 }
@@ -347,7 +383,7 @@ func (d *Daemon) Snapshot(ctx context.Context) v1.Snapshot {
 	lastApplied := d.lastAppliedAt
 	d.snapMu.RUnlock()
 
-	caDir := config.ResolveCADir(d.dataDir, cfg)
+	caDir, proxyCfg := d.effectiveCAProxyConfig(cfg)
 	return v1.Snapshot{
 		Info:          d.Info(),
 		ActiveLocale:  string(i18n.Resolve(cfg.Language, "", "")),
@@ -360,7 +396,7 @@ func (d *Daemon) Snapshot(ctx context.Context) v1.Snapshot {
 		Groups:        groups,
 		Hosts:         d.hostsMgr.Inspect(cfg.Hosts),
 		Proxy:         d.proxySrv.Status(),
-		CA:            proxy.InspectCA(ctx, caDir, cfg.Proxy),
+		CA:            proxy.InspectCA(ctx, caDir, proxyCfg),
 		Redirect:      redirect.Status(ctx, cfg),
 		Scheduler:     d.scheduler.Status(),
 		IPAutoUpdate:  d.ipUpdater.Status(),
@@ -382,8 +418,12 @@ func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v
 			c.Language = *req.Language
 		}
 		if req.HostsMode != nil {
-			c.Hosts.Mode = *req.HostsMode
-			c.Modes.SNIGuard = (*req.HostsMode == "loopback")
+			mode := strings.ToLower(strings.TrimSpace(*req.HostsMode))
+			if mode != "direct" && mode != "loopback" {
+				return fmt.Errorf("invalid hostsMode %q (expected direct or loopback)", *req.HostsMode)
+			}
+			c.Hosts.Mode = mode
+			c.Modes.SNIGuard = (mode == "loopback")
 		}
 		if req.HostsOptimize != nil {
 			c.Modes.HostsOptimize = *req.HostsOptimize
@@ -452,9 +492,10 @@ func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v
 
 	d.rebuildRuntimeSnapshot()
 	d.planner.InvalidateAll()
-	if proxyConfigChanged(before.Proxy, updated.Proxy) {
+	if proxyConfigChanged(before.Proxy, updated.Proxy) || before.Modes.SNIGuard != updated.Modes.SNIGuard {
 		d.proxySrv.MarkRestartRequired()
 	}
+	d.SyncProxyAllowlist()
 	if ipAutoUpdateConfigChanged(before.IPAutoUpdate, updated.IPAutoUpdate) {
 		d.ipUpdater.Reconfigure(updated.IPAutoUpdate)
 	}
@@ -474,8 +515,7 @@ func (d *Daemon) StartProxy() error {
 		return nil
 	}
 	allowed := d.effectiveProxyAllowlist(cfg)
-	caDir := config.ResolveCADir(d.dataDir, cfg)
-	proxyCfg := cfg.Proxy
+	caDir, proxyCfg := d.effectiveCAProxyConfig(cfg)
 	// When SNI Guard is enabled, never allow plain "real" SNI; default to active anti-SNI evasion.
 	if cfg.Modes.SNIGuard && proxyCfg.SNIMode == "real" {
 		proxyCfg.SNIMode = "auto"
@@ -496,7 +536,9 @@ func (d *Daemon) StopProxy(ctx context.Context) error {
 		return err
 	}
 	if cfg.Hosts.Mode == "loopback" {
-		_, _ = d.RestoreHosts(ctx, false)
+		restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		_, _ = d.RestoreHosts(restoreCtx, false)
 	}
 	st := d.proxySrv.Status()
 	d.logs.Info("proxy", "Local proxy stopped", nil)
@@ -573,12 +615,23 @@ func (d *Daemon) RedirectStatus(ctx context.Context) v1.RedirectStatus {
 	return redirect.Status(ctx, cfg)
 }
 
+func mapRedirectAPIError(err error) error {
+	switch {
+	case errors.Is(err, redirect.ErrUnsupportedPlatform):
+		return v1.NewAPIError(v1.ErrCodeUnsupportedPlatform, err.Error(), false, nil)
+	case errors.Is(err, redirect.ErrPermissionDenied):
+		return v1.NewAPIError(v1.ErrCodeHostsPermissionDenied, err.Error(), false, nil)
+	default:
+		return v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), false, nil)
+	}
+}
+
 func (d *Daemon) RedirectInstall(ctx context.Context) (v1.RedirectStatus, error) {
 	cfg, _ := d.cfgStore.Snapshot()
 	st, err := redirect.Install(ctx, cfg)
 	if err != nil {
 		d.auditLog.Record("redirect.install", "api", "error", err.Error(), nil)
-		return st, v1.NewAPIError(v1.ErrCodeUnsupportedPlatform, err.Error(), false, nil)
+		return st, mapRedirectAPIError(err)
 	}
 	d.auditLog.Record("redirect.install", "api", "ok", st.Detail, nil)
 	return st, nil
@@ -589,7 +642,7 @@ func (d *Daemon) RedirectRemove(ctx context.Context) (v1.RedirectStatus, error) 
 	st, err := redirect.Remove(ctx, cfg)
 	if err != nil {
 		d.auditLog.Record("redirect.remove", "api", "error", err.Error(), nil)
-		return st, v1.NewAPIError(v1.ErrCodeUnsupportedPlatform, err.Error(), false, nil)
+		return st, mapRedirectAPIError(err)
 	}
 	d.auditLog.Record("redirect.remove", "api", "ok", st.Detail, nil)
 	return st, nil

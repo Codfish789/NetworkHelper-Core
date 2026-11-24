@@ -123,7 +123,12 @@ func (s *SubscriptionStore) Upsert(ctx context.Context, sub v1.Subscription) ([]
 		for i := range list {
 			if list[i].ID == sub.ID {
 				prev := list[i]
-				if prev.URL == sub.URL {
+				// Only preserve ETag/hash cache when URL, verification pins, and groupPrefix are all unchanged.
+				if prev.URL == sub.URL &&
+					prev.ExpectedSHA256 == sub.ExpectedSHA256 &&
+					prev.Ed25519PublicKey == sub.Ed25519PublicKey &&
+					prev.Signature == sub.Signature &&
+					prev.GroupPrefix == sub.GroupPrefix {
 					sub.LastSyncAt = prev.LastSyncAt
 					sub.LastSuccessAt = prev.LastSuccessAt
 					sub.LastAppliedAt = prev.LastAppliedAt
@@ -160,14 +165,14 @@ func (s *SubscriptionStore) Patch(ctx context.Context, id string, p v1.Subscript
 				continue
 			}
 			cur := list[i]
-			urlChanged := false
+			invalidateCache := false
 			if p.Name != nil {
 				cur.Name = *p.Name
 			}
 			if p.URL != nil {
 				newURL := strings.TrimSpace(*p.URL)
 				if newURL != cur.URL {
-					urlChanged = true
+					invalidateCache = true
 					cur.URL = newURL
 				}
 			}
@@ -180,23 +185,27 @@ func (s *SubscriptionStore) Patch(ctx context.Context, id string, p v1.Subscript
 			if p.AutoApply != nil {
 				cur.AutoApply = *p.AutoApply
 			}
-			if p.GroupPrefix != nil {
+			if p.GroupPrefix != nil && strings.TrimSpace(*p.GroupPrefix) != cur.GroupPrefix {
+				invalidateCache = true
 				cur.GroupPrefix = *p.GroupPrefix
 			}
-			if p.ExpectedSHA256 != nil {
+			if p.ExpectedSHA256 != nil && !strings.EqualFold(strings.TrimSpace(*p.ExpectedSHA256), cur.ExpectedSHA256) {
+				invalidateCache = true
 				cur.ExpectedSHA256 = *p.ExpectedSHA256
 			}
-			if p.Ed25519PublicKey != nil {
+			if p.Ed25519PublicKey != nil && strings.TrimSpace(*p.Ed25519PublicKey) != cur.Ed25519PublicKey {
+				invalidateCache = true
 				cur.Ed25519PublicKey = *p.Ed25519PublicKey
 			}
-			if p.Signature != nil {
+			if p.Signature != nil && strings.TrimSpace(*p.Signature) != cur.Signature {
+				invalidateCache = true
 				cur.Signature = *p.Signature
 			}
 			normalizeSubscription(&cur)
 			if err := ValidateSubscription(cur); err != nil {
 				return nil, err
 			}
-			if urlChanged {
+			if invalidateCache {
 				cur.LastETag = ""
 				cur.LastHash = ""
 			}
@@ -309,5 +318,5 @@ func saveSubscriptions(path string, list []v1.Subscription) error {
 		return fmt.Errorf("marshal subscriptions: %w", err)
 	}
 	header := "# NetworkHelper-Core cloud subscription acceleration sources\n\n"
-	return atomic.WriteFile(path, append([]byte(header), raw...), 0o600)
+	return atomic.WritePrivateFile(path, append([]byte(header), raw...))
 }

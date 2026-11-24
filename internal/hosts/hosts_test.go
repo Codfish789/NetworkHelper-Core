@@ -89,3 +89,17 @@ func TestManagerDigestAndBackupRestore(t *testing.T) {
 		t.Fatalf("expected 0 managed entries after restore, got %d", st3.EntryCount)
 	}
 }
+
+func TestHostsInjectionGuardsAndNonNilDiff(t *testing.T) {
+	if _, err := ReplaceManagedBlock([]byte("127.0.0.1 localhost\n"), "bad\ntag", nil); err == nil {
+		t.Fatal("expected invalid tag with newline to fail")
+	}
+	badEntry := []v1.HostsEntry{{Domain: "example.com", IP: "1.1.1.1", RuleID: "r1\n127.0.0.1 evil.com"}}
+	if _, err := ReplaceManagedBlock([]byte("127.0.0.1 localhost\n"), "networkhelper", badEntry); err == nil {
+		t.Fatal("expected invalid RuleID with newline to fail")
+	}
+	diff, _ := ComputeDiff(nil, nil)
+	if diff == nil {
+		t.Fatal("expected ComputeDiff to return non-nil slice")
+	}
+}

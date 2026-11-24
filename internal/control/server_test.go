@@ -184,4 +184,65 @@ func TestControlPlaneEndToEnd(t *testing.T) {
 		t.Fatalf("expected 401 for replayed SSE ticket, got %d", replayResp.StatusCode)
 	}
 	_ = replayResp.Body.Close()
+
+	// 12. Security headers & tauri HTTP origin rejection & SDK parity methods
+	if tkt2, err := client.IssueSSETicket(ctx); err != nil || tkt2.Ticket == "" {
+		t.Fatalf("SDK IssueSSETicket failed: %+v err=%v", tkt2, err)
+	}
+	if _, err := client.ListHostsBackups(ctx); err != nil {
+		t.Fatalf("SDK ListHostsBackups failed: %v", err)
+	}
+	if entries, err := client.AuditEntries(ctx, 20); err != nil || len(entries) == 0 {
+		t.Fatalf("SDK AuditEntries failed: len=%d err=%v", len(entries), err)
+	}
+	if bundle, err := client.SupportBundle(ctx); err != nil || bundle["info"] == nil {
+		t.Fatalf("SDK SupportBundle failed: err=%v", err)
+	}
+	if met, err := client.Metrics(ctx); err != nil || !strings.Contains(met, "networkhelper_rules_total") {
+		t.Fatalf("SDK Metrics failed: err=%v", err)
+	}
+
+	hReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/healthz", nil)
+	hReq.Header.Set("Origin", "http://tauri.localhost")
+	hResp, err := http.DefaultClient.Do(hReq)
+	if err != nil {
+		t.Fatalf("healthz check err: %v", err)
+	}
+	_ = hResp.Body.Close()
+	if hResp.Header.Get("X-Content-Type-Options") != "nosniff" || hResp.Header.Get("X-Frame-Options") != "DENY" {
+		t.Fatalf("missing security headers: %+v", hResp.Header)
+	}
+	if hResp.Header.Get("Access-Control-Allow-Origin") != "" {
+		t.Fatalf("http://tauri.localhost must NOT receive CORS allow header")
+	}
+}
+
+func TestOpenAPIContractIncludesCoreRoutes(t *testing.T) {
+	specRaw, err := os.ReadFile(filepath.Join("..", "..", "api", "openapi-v1.yaml"))
+	if err != nil {
+		t.Fatalf("read openapi-v1.yaml: %v", err)
+	}
+	spec := string(specRaw)
+	requiredPaths := []string{
+		"/api/v1/healthz:",
+		"/api/v1/info:",
+		"/api/v1/snapshot:",
+		"/api/v1/events/ticket:",
+		"/api/v1/events:",
+		"/api/v1/proxy/status:",
+		"/api/v1/ca/status:",
+		"/api/v1/redirect/status:",
+		"/api/v1/scheduler/status:",
+		"/api/v1/subscriptions/{id}/preview:",
+		"/api/v1/hosts/backups:",
+		"/api/v1/hosts/restore/{backupId}:",
+		"/api/v1/audit:",
+		"/api/v1/support-bundle:",
+		"/api/v1/metrics:",
+	}
+	for _, p := range requiredPaths {
+		if !strings.Contains(spec, p) {
+			t.Fatalf("openapi-v1.yaml missing path %s", p)
+		}
+	}
 }

@@ -2,6 +2,19 @@
 
 All notable changes to `NetworkHelper-Core` follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
 
+## [1.1.0] - 2026-11-24
+
+### Security
+- Fixed Windows Named Pipe overlapped I/O stack use-after-free on cancellation/deadline and enforced anonymous SQOS impersonation flags plus listener first-instance ownership.
+- Hardened `netguard` SSRF defenses across IPv6 (`2000::/3` allowlist blocking NAT64, Teredo, 6to4, SIIT, and scoped zones), IPv4 reserved/CGNAT blocks, DoH/DoT/UDP resolver URLs, and outbound HTTP transports (`Proxy: nil`).
+- Replaced Windows PowerShell/`certutil` CA trust operations with native Win32 CryptoAPI (`crypt32.dll`), hardened Linux NSS fingerprint verification and macOS CA deletion, and enforced OS system directory resolution via `GetSystemDirectory`.
+- Hardened atomic private file persistence (Windows protected DACL verification, Unix owner UID & bind-mount handling, lock file reparse-point checks) and prevented cloud subscriptions from hijacking built-in or foreign rule IDs.
+- Hardened reverse proxy against CONNECT tunneling, SNI/Host mismatch, IP-literal MITM, response hop-by-hop smuggling, and upstream dial cancellation deadlocks; hardened Control API headers, Host validation, SSE subscriber limits, and external-bind secret fail-closed enforcement.
+- Converted CLI `doctor` to a strictly passive, read-only diagnostic command that never mutates files, directories, hosts, or listeners.
+
+### Changed
+- Completed Control API v1 Go SDK (`pkg/api/v1`) and OpenAPI 3.1 contract parity (`api/openapi-v1.yaml`), including hot-reloaded proxy allowlists, canonical job fingerprints, panic-safe job execution, IPv6 CIDR sampling, IPv6 ICMP ping, atomic Linux `nft -f -` redirect install, and race-free scheduler/updater lifecycles.
+
 ## [1.0.0-alpha.1] - 2026-11-24
 
 ### Added

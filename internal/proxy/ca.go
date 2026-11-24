@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/Codfish789/NetworkHelper-Core/internal/storage/atomic"
+	"github.com/Codfish789/NetworkHelper-Core/internal/storage/lock"
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
 )
 
@@ -181,9 +182,20 @@ func LoadCA(caDir string) (*CAPair, error) {
 	}, nil
 }
 
-// InitCA explicitly generates a new local Root CA pair when neither file exists.
+// InitCA explicitly generates a new local Root CA pair under a cross-process lock when neither file exists.
 // Existing valid pairs are returned unchanged; partial or corrupt pairs fail safely instead of silently replacing.
 func InitCA(caDir string) (*CAPair, error) {
+	if err := os.MkdirAll(caDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create CA dir: %w", err)
+	}
+	lockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	lh, err := lock.Acquire(lockCtx, filepath.Join(caDir, "ca.nh.lock"), lock.DefaultOptions())
+	if err != nil {
+		return nil, fmt.Errorf("acquire CA lock: %w", err)
+	}
+	defer lh.Release()
+
 	certPath, keyPath := CAPaths(caDir)
 	_, certErr := os.Lstat(certPath)
 	_, keyErr := os.Lstat(keyPath)
@@ -197,10 +209,6 @@ func InitCA(caDir string) (*CAPair, error) {
 		return nil, fmt.Errorf("incomplete CA files in %s: refuse to overwrite partial state", caDir)
 	}
 
-	if err := os.MkdirAll(caDir, 0o700); err != nil {
-		return nil, fmt.Errorf("create CA dir: %w", err)
-	}
-
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, fmt.Errorf("generate CA key: %w", err)
@@ -209,6 +217,11 @@ func InitCA(caDir string) (*CAPair, error) {
 	if err != nil {
 		return nil, err
 	}
+	spki, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
+	if err != nil {
+		return nil, fmt.Errorf("marshal CA public key: %w", err)
+	}
+	skiHash := sha256.Sum256(spki)
 	now := time.Now().UTC()
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
@@ -216,12 +229,14 @@ func InitCA(caDir string) (*CAPair, error) {
 			CommonName:   "NetworkHelper Local Root CA",
 			Organization: []string{"NetworkHelper"},
 		},
+		SubjectKeyId:          skiHash[:20],
 		NotBefore:             now.Add(-1 * time.Hour),
 		NotAfter:              now.AddDate(10, 0, 0),
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature,
 		BasicConstraintsValid: true,
 		IsCA:                  true,
-		MaxPathLen:            1,
+		MaxPathLen:            0,
+		MaxPathLenZero:        true,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
 	if err != nil {
@@ -238,6 +253,7 @@ func InitCA(caDir string) (*CAPair, error) {
 		return nil, fmt.Errorf("write CA key: %w", err)
 	}
 	if err := atomic.WriteFile(certPath, certPEM, 0o644); err != nil {
+		_ = os.Remove(keyPath)
 		return nil, fmt.Errorf("write CA cert: %w", err)
 	}
 	return LoadCA(caDir)
@@ -269,14 +285,21 @@ func RemoveCATrust(ctx context.Context, caDir string, cfg v1.ProxyConfig) (v1.CA
 	return InspectCA(ctx, caDir, cfg), nil
 }
 
+type leafInflight struct {
+	done chan struct{}
+	cert *tls.Certificate
+	err  error
+}
+
 // LeafCertCache dynamically issues and LRU-caches per-hostname TLS leaf certificates signed by CAPair.
 type LeafCertCache struct {
 	ca       *CAPair
 	capacity int
 
-	mu    sync.Mutex
-	order *list.List
-	items map[string]*list.Element
+	mu       sync.Mutex
+	order    *list.List
+	items    map[string]*list.Element
+	inflight map[string]*leafInflight
 }
 
 type leafCacheItem struct {
@@ -295,6 +318,7 @@ func NewLeafCertCache(ca *CAPair, capacity int) *LeafCertCache {
 		capacity: capacity,
 		order:    list.New(),
 		items:    make(map[string]*list.Element, capacity),
+		inflight: make(map[string]*leafInflight),
 	}
 }
 
@@ -305,11 +329,14 @@ func (c *LeafCertCache) Size() int {
 	return c.order.Len()
 }
 
-// CertificateFor returns a cached or freshly signed leaf certificate for host.
+// CertificateFor returns a cached or freshly signed leaf certificate for host (with singleflight deduplication).
 func (c *LeafCertCache) CertificateFor(host string) (*tls.Certificate, error) {
 	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
 	if host == "" {
 		return nil, fmt.Errorf("empty SNI host")
+	}
+	if net.ParseIP(strings.Trim(host, "[]")) != nil {
+		return nil, fmt.Errorf("refusing to sign leaf certificate for raw IP literal %q", host)
 	}
 
 	c.mu.Lock()
@@ -324,32 +351,42 @@ func (c *LeafCertCache) CertificateFor(host string) (*tls.Certificate, error) {
 		c.order.Remove(elem)
 		delete(c.items, host)
 	}
+	if call, ok := c.inflight[host]; ok {
+		c.mu.Unlock()
+		<-call.done
+		return call.cert, call.err
+	}
+	call := &leafInflight{done: make(chan struct{})}
+	c.inflight[host] = call
 	c.mu.Unlock()
 
 	leaf, expires, err := c.signLeaf(host)
-	if err != nil {
-		return nil, err
-	}
 
 	c.mu.Lock()
-	if existing, ok := c.items[host]; ok {
-		c.order.MoveToFront(existing)
-		existing.Value.(*leafCacheItem).cert = leaf
-		existing.Value.(*leafCacheItem).expiresAt = expires
-	} else {
-		elem := c.order.PushFront(&leafCacheItem{host: host, cert: leaf, expiresAt: expires})
-		c.items[host] = elem
-		for c.order.Len() > c.capacity {
-			oldest := c.order.Back()
-			if oldest == nil {
-				break
+	delete(c.inflight, host)
+	if err == nil {
+		if existing, ok := c.items[host]; ok {
+			c.order.MoveToFront(existing)
+			existing.Value.(*leafCacheItem).cert = leaf
+			existing.Value.(*leafCacheItem).expiresAt = expires
+		} else {
+			elem := c.order.PushFront(&leafCacheItem{host: host, cert: leaf, expiresAt: expires})
+			c.items[host] = elem
+			for c.order.Len() > c.capacity {
+				oldest := c.order.Back()
+				if oldest == nil {
+					break
+				}
+				c.order.Remove(oldest)
+				delete(c.items, oldest.Value.(*leafCacheItem).host)
 			}
-			c.order.Remove(oldest)
-			delete(c.items, oldest.Value.(*leafCacheItem).host)
 		}
 	}
+	call.cert = leaf
+	call.err = err
+	close(call.done)
 	c.mu.Unlock()
-	return leaf, nil
+	return leaf, err
 }
 
 func (c *LeafCertCache) signLeaf(host string) (*tls.Certificate, time.Time, error) {
@@ -363,6 +400,9 @@ func (c *LeafCertCache) signLeaf(host string) (*tls.Certificate, time.Time, erro
 	}
 	now := time.Now().UTC()
 	exp := now.AddDate(0, 6, 0)
+	if !c.ca.Cert.NotAfter.IsZero() && exp.After(c.ca.Cert.NotAfter) {
+		exp = c.ca.Cert.NotAfter
+	}
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
 		Subject: pkix.Name{
@@ -373,11 +413,7 @@ func (c *LeafCertCache) signLeaf(host string) (*tls.Certificate, time.Time, erro
 		NotAfter:    exp,
 		KeyUsage:    x509.KeyUsageDigitalSignature,
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		tmpl.IPAddresses = []net.IP{ip}
-	} else {
-		tmpl.DNSNames = []string{host}
+		DNSNames:    []string{host},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, c.ca.Cert, &priv.PublicKey, c.ca.Key)
 	if err != nil {
@@ -394,5 +430,12 @@ func (c *LeafCertCache) signLeaf(host string) (*tls.Certificate, time.Time, erro
 
 func randomSerial() (*big.Int, error) {
 	limit := new(big.Int).Lsh(big.NewInt(1), 128)
-	return rand.Int(rand.Reader, limit)
+	n, err := rand.Int(rand.Reader, limit)
+	if err != nil {
+		return nil, err
+	}
+	if n.Sign() <= 0 {
+		n = big.NewInt(1)
+	}
+	return n, nil
 }

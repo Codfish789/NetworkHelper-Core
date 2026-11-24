@@ -7,12 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 
 	"github.com/Codfish789/NetworkHelper-Core/internal/i18n"
+	"github.com/Codfish789/NetworkHelper-Core/internal/netguard"
 	"github.com/Codfish789/NetworkHelper-Core/internal/storage/atomic"
 	"github.com/Codfish789/NetworkHelper-Core/internal/storage/lock"
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
@@ -27,6 +30,8 @@ const (
 	DefaultProxyHTTPListen = "127.0.0.1:80"
 	ProxyHTTPOff           = "off"
 )
+
+var validTagRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 
 // ErrVersionConflict is returned when an optimistic config update encounters a stale version.
 var ErrVersionConflict = errors.New("config version conflict")
@@ -222,14 +227,20 @@ func validateRaw(c v1.Config) error {
 	if c.IPAutoUpdate.AttemptsPerInterval > 120 {
 		return fmt.Errorf("ipAutoUpdate.attemptsPerInterval %d exceeds maximum of 120", c.IPAutoUpdate.AttemptsPerInterval)
 	}
+	if len(c.IPAutoUpdate.CustomFeedURLs) > 32 {
+		return fmt.Errorf("ipAutoUpdate.customFeedUrls count %d exceeds maximum of 32", len(c.IPAutoUpdate.CustomFeedURLs))
+	}
 	for _, rawURL := range c.IPAutoUpdate.CustomFeedURLs {
 		u := strings.TrimSpace(rawURL)
 		if u == "" {
 			continue
 		}
-		if !strings.HasPrefix(u, "https://") && !strings.HasPrefix(u, "http://") {
-			return fmt.Errorf("invalid ipAutoUpdate.customFeedUrls entry %q: must use http:// or https://", rawURL)
+		if _, err := netguard.ValidateOutboundURL(u, true); err != nil {
+			return fmt.Errorf("invalid ipAutoUpdate.customFeedUrls entry %q: %w", rawURL, err)
 		}
+	}
+	if strings.ContainsAny(c.Proxy.NSSDataHome, "\r\n\x00") {
+		return fmt.Errorf("proxy.nssDataHome must not contain control characters")
 	}
 	return nil
 }
@@ -260,6 +271,8 @@ func normalize(c *v1.Config) {
 	}
 	if c.Hosts.FlushTimes <= 0 {
 		c.Hosts.FlushTimes = d.Hosts.FlushTimes
+	} else if c.Hosts.FlushTimes > 10 {
+		c.Hosts.FlushTimes = 10
 	}
 
 	if strings.TrimSpace(c.Proxy.Listen) == "" {
@@ -279,9 +292,13 @@ func normalize(c *v1.Config) {
 	}
 	if c.Proxy.IdleTimeoutSec <= 0 {
 		c.Proxy.IdleTimeoutSec = d.Proxy.IdleTimeoutSec
+	} else if c.Proxy.IdleTimeoutSec > 3600 {
+		c.Proxy.IdleTimeoutSec = 3600
 	}
 	if c.Proxy.MaxConnections <= 0 {
 		c.Proxy.MaxConnections = d.Proxy.MaxConnections
+	} else if c.Proxy.MaxConnections > 4096 {
+		c.Proxy.MaxConnections = 4096
 	}
 
 	seen := map[string]bool{}
@@ -299,36 +316,56 @@ func normalize(c *v1.Config) {
 	p := &c.Probe
 	if p.TimeoutMs <= 0 {
 		p.TimeoutMs = d.Probe.TimeoutMs
+	} else if p.TimeoutMs > 30000 {
+		p.TimeoutMs = 30000
 	}
 	if p.Concurrency <= 0 {
 		p.Concurrency = d.Probe.Concurrency
+	} else if p.Concurrency > 128 {
+		p.Concurrency = 128
 	}
 	if p.Samples <= 0 {
 		p.Samples = d.Probe.Samples
+	} else if p.Samples > 16 {
+		p.Samples = 16
 	}
 	if p.Rounds <= 0 {
 		p.Rounds = d.Probe.Rounds
+	} else if p.Rounds > 10 {
+		p.Rounds = 10
 	}
 	if p.ResolveConcurrency <= 0 {
 		p.ResolveConcurrency = d.Probe.ResolveConcurrency
+	} else if p.ResolveConcurrency > 32 {
+		p.ResolveConcurrency = 32
 	}
 	if p.ResolveTimeoutMs <= 0 {
 		p.ResolveTimeoutMs = d.Probe.ResolveTimeoutMs
+	} else if p.ResolveTimeoutMs > 15000 {
+		p.ResolveTimeoutMs = 15000
 	}
 	if p.ResolveEarlyExitMs < 0 {
 		p.ResolveEarlyExitMs = d.Probe.ResolveEarlyExitMs
 	}
 	if p.ICMPTimeoutMs <= 0 {
 		p.ICMPTimeoutMs = d.Probe.ICMPTimeoutMs
+	} else if p.ICMPTimeoutMs > 10000 {
+		p.ICMPTimeoutMs = 10000
 	}
 	if p.MaxCandidatesPerRule <= 0 {
 		p.MaxCandidatesPerRule = d.Probe.MaxCandidatesPerRule
+	} else if p.MaxCandidatesPerRule > 128 {
+		p.MaxCandidatesPerRule = 128
 	}
 	if p.MaxTLSProbes <= 0 {
 		p.MaxTLSProbes = d.Probe.MaxTLSProbes
+	} else if p.MaxTLSProbes > 64 {
+		p.MaxTLSProbes = 64
 	}
 	if p.MaxRescueTLSProbes <= 0 {
 		p.MaxRescueTLSProbes = d.Probe.MaxRescueTLSProbes
+	} else if p.MaxRescueTLSProbes > 128 {
+		p.MaxRescueTLSProbes = 128
 	}
 	if p.ReuseWithinMinutes < 0 {
 		p.ReuseWithinMinutes = 0
@@ -350,9 +387,13 @@ func normalize(c *v1.Config) {
 
 	if c.Speed.Seconds <= 0 {
 		c.Speed.Seconds = d.Speed.Seconds
+	} else if c.Speed.Seconds > 30 {
+		c.Speed.Seconds = 30
 	}
 	if c.Speed.MaxBytes <= 0 {
 		c.Speed.MaxBytes = d.Speed.MaxBytes
+	} else if c.Speed.MaxBytes > 32<<20 {
+		c.Speed.MaxBytes = 32 << 20
 	}
 	if strings.TrimSpace(c.Speed.ProbeURL) == "" {
 		c.Speed.ProbeURL = d.Speed.ProbeURL
@@ -400,15 +441,102 @@ func normalize(c *v1.Config) {
 	}
 }
 
+// ValidateControlListen checks loopback constraints, reserved ports, and proxy port conflicts.
+func ValidateControlListen(listenAddr string, allowExternal bool, proxyListen, proxyHTTPListen string) error {
+	listenAddr = strings.TrimSpace(listenAddr)
+	if listenAddr == "" || listenAddr == "off" {
+		return nil
+	}
+	cHost, cPort, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return fmt.Errorf("invalid control.listen %q: %w", listenAddr, err)
+	}
+	if !allowExternal && !IsLoopbackHost(cHost) {
+		return fmt.Errorf("control.listen %q must bind loopback unless allowExternal=true", listenAddr)
+	}
+	if cPort == "443" || cPort == "80" {
+		return fmt.Errorf("control.listen port %s is reserved for the local reverse proxy", cPort)
+	}
+	if _, pPort, perr := net.SplitHostPort(proxyListen); perr == nil && cPort == pPort {
+		return fmt.Errorf("control.listen port %s conflicts with proxy listener", cPort)
+	}
+	if proxyHTTPListen != "" && proxyHTTPListen != ProxyHTTPOff {
+		if _, pHTTPPort, herr := net.SplitHostPort(proxyHTTPListen); herr == nil && cPort == pHTTPPort {
+			return fmt.Errorf("control.listen port %s conflicts with proxy HTTP listener", cPort)
+		}
+	}
+	return nil
+}
+
+func validateResolver(r v1.ResolverConfig) error {
+	switch r.Type {
+	case "system":
+		return nil
+	case "doh":
+		if _, err := netguard.ValidateOutboundURL(r.Address, false); err != nil {
+			return fmt.Errorf("invalid DoH resolver %q: %w", r.Address, err)
+		}
+		return nil
+	case "dot", "udp":
+		addr := strings.TrimSpace(r.Address)
+		if addr == "" || strings.ContainsAny(addr, "\r\n\x00") {
+			return fmt.Errorf("invalid %s resolver address %q", r.Type, r.Address)
+		}
+		host := addr
+		if h, _, err := net.SplitHostPort(addr); err == nil {
+			host = h
+		}
+		host = strings.Trim(host, "[]")
+		if ip, err := netip.ParseAddr(host); err == nil {
+			if !netguard.IsRoutablePublicIP(ip) {
+				return fmt.Errorf("resolver %s address %q must be a publicly routable IP", r.Type, r.Address)
+			}
+			return nil
+		}
+		low := strings.ToLower(strings.TrimSuffix(host, "."))
+		if low == "" || low == "localhost" || strings.HasSuffix(low, ".localhost") || strings.HasSuffix(low, ".local") || strings.HasSuffix(low, ".internal") {
+			return fmt.Errorf("resolver %s host %q is not permitted", r.Type, host)
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported resolver type %q (use doh, dot, udp, or system)", r.Type)
+	}
+}
+
 func validateNormalized(c v1.Config) error {
+	// Validate hosts tag against line/marker injection
+	if !validTagRe.MatchString(c.Hosts.Tag) {
+		return fmt.Errorf("hosts.tag %q must match ^[A-Za-z0-9._-]{1,64}$", c.Hosts.Tag)
+	}
+
 	// Validate loopback IP
 	lbIP := net.ParseIP(c.Hosts.LoopbackIP)
 	if lbIP == nil || !lbIP.IsLoopback() {
 		return fmt.Errorf("hosts.loopbackIP %q must be a valid loopback IP", c.Hosts.LoopbackIP)
 	}
 
+	// Validate outbound URLs against SSRF
+	if strings.TrimSpace(c.Probe.CloudflareSource) != "" {
+		if _, err := netguard.ValidateOutboundURL(c.Probe.CloudflareSource, true); err != nil {
+			return fmt.Errorf("invalid probe.cloudflareSource %q: %w", c.Probe.CloudflareSource, err)
+		}
+	}
+	if strings.TrimSpace(c.Speed.ProbeURL) != "" {
+		sample := strings.ReplaceAll(c.Speed.ProbeURL, "{domain}", "example.com")
+		if _, err := netguard.ValidateOutboundURL(sample, true); err != nil {
+			return fmt.Errorf("invalid speed.probeUrl %q: %w", c.Speed.ProbeURL, err)
+		}
+	}
+
+	// Validate DNS resolvers against SSRF
+	for _, r := range c.Resolvers {
+		if err := validateResolver(r); err != nil {
+			return err
+		}
+	}
+
 	// Validate proxy listen (strictly loopback!)
-	pHost, pPort, err := net.SplitHostPort(c.Proxy.Listen)
+	pHost, _, err := net.SplitHostPort(c.Proxy.Listen)
 	if err != nil {
 		return fmt.Errorf("invalid proxy.listen %q: %w", c.Proxy.Listen, err)
 	}
@@ -416,39 +544,25 @@ func validateNormalized(c v1.Config) error {
 		return fmt.Errorf("proxy.listen %q must bind a loopback address", c.Proxy.Listen)
 	}
 
-	var pHTTPPort string
 	if c.Proxy.HTTPListen != ProxyHTTPOff {
-		hHost, hPort, err := net.SplitHostPort(c.Proxy.HTTPListen)
+		hHost, _, err := net.SplitHostPort(c.Proxy.HTTPListen)
 		if err != nil {
 			return fmt.Errorf("invalid proxy.httpListen %q: %w", c.Proxy.HTTPListen, err)
 		}
 		if !IsLoopbackHost(hHost) {
 			return fmt.Errorf("proxy.httpListen %q must bind a loopback address", c.Proxy.HTTPListen)
 		}
-		pHTTPPort = hPort
 	}
 
 	// Validate control listen
-	if c.Control.Listen != "" && c.Control.Listen != "off" {
-		cHost, cPort, err := net.SplitHostPort(c.Control.Listen)
-		if err != nil {
-			return fmt.Errorf("invalid control.listen %q: %w", c.Control.Listen, err)
-		}
-		if !c.Control.AllowExternal && !IsLoopbackHost(cHost) {
-			return fmt.Errorf("control.listen %q must bind loopback unless allowExternal=true", c.Control.Listen)
-		}
-		if cPort == "443" || cPort == "80" {
-			return fmt.Errorf("control.listen port %s is reserved for the local reverse proxy", cPort)
-		}
-		if cPort == pPort || (pHTTPPort != "" && cPort == pHTTPPort) {
-			return fmt.Errorf("control.listen port %s conflicts with proxy listener", cPort)
-		}
+	if err := ValidateControlListen(c.Control.Listen, c.Control.AllowExternal, c.Proxy.Listen, c.Proxy.HTTPListen); err != nil {
+		return err
 	}
 	return nil
 }
 
 // ResolveCADir resolves the effective absolute CA directory strictly contained inside dataDir.
-// Absolute paths or parent-directory traversals outside dataDir are rejected and fall back to <dataDir>/ca.
+// Absolute paths, Windows drive-relative paths, or parent-directory traversals outside dataDir fall back to <dataDir>/ca.
 func ResolveCADir(dataDir string, c v1.Config) string {
 	baseAbs, err := filepath.Abs(dataDir)
 	if err != nil {
@@ -456,7 +570,8 @@ func ResolveCADir(dataDir string, c v1.Config) string {
 	}
 	defaultCA := filepath.Join(baseAbs, "ca")
 	caDir := strings.TrimSpace(c.Proxy.CADir)
-	if caDir == "" || filepath.IsAbs(caDir) || strings.HasPrefix(caDir, "/") || strings.HasPrefix(caDir, `\`) {
+	if caDir == "" || filepath.IsAbs(caDir) || filepath.VolumeName(caDir) != "" ||
+		strings.HasPrefix(caDir, "/") || strings.HasPrefix(caDir, `\`) || strings.ContainsAny(caDir, "\r\n\x00") {
 		return defaultCA
 	}
 	joined := filepath.Clean(filepath.Join(baseAbs, caDir))
@@ -470,7 +585,9 @@ func ResolveCADir(dataDir string, c v1.Config) string {
 // GenerateSecret returns a cryptographically random 32-byte hex control token.
 func GenerateSecret() string {
 	var buf [32]byte
-	_, _ = rand.Read(buf[:])
+	if _, err := rand.Read(buf[:]); err != nil {
+		panic(fmt.Sprintf("crypto/rand failure generating control secret: %v", err))
+	}
 	return hex.EncodeToString(buf[:])
 }
 
@@ -543,11 +660,15 @@ func (s *Store) Update(ctx context.Context, expectedVersion *int64, mutate func(
 	}
 	defer h.Release()
 
-	candidate := Clone(s.current)
-	if err := mutate(&candidate); err != nil {
+	// Reload from disk under the cross-process lock so concurrent external edits are preserved.
+	base := Clone(s.current)
+	if diskCfg, rerr := LoadFile(s.path); rerr == nil {
+		base = diskCfg
+	}
+	if err := mutate(&base); err != nil {
 		return v1.Config{}, s.version, err
 	}
-	prepared, err := Prepare(candidate)
+	prepared, err := Prepare(base)
 	if err != nil {
 		return v1.Config{}, s.version, err
 	}
@@ -583,5 +704,5 @@ func writeYAML(path string, cfg v1.Config) error {
 		return fmt.Errorf("marshal config yaml: %w", err)
 	}
 	header := "# NetworkHelper-Core configuration\n# Managed transactionally by networkhelper-core.\n\n"
-	return atomic.WriteFile(path, append([]byte(header), body...), 0o600)
+	return atomic.WritePrivateFile(path, append([]byte(header), body...))
 }

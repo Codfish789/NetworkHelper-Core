@@ -78,6 +78,57 @@ func NewClient(baseURL string, opts ...ClientOption) *Client {
 	}
 }
 
+// Close releases idle HTTP connections held by the client transports.
+func (c *Client) Close() {
+	if c == nil {
+		return
+	}
+	if c.httpClient != nil {
+		c.httpClient.CloseIdleConnections()
+	}
+	if c.sseClient != nil {
+		c.sseClient.CloseIdleConnections()
+	}
+}
+
+func (c *Client) doRaw(ctx context.Context, method, path, accept string, limit int64) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	if accept != "" {
+		req.Header.Set("Accept", accept)
+	}
+	if method != http.MethodGet && method != http.MethodHead {
+		req.Header.Set("X-NH-Control", "1")
+	}
+	if c.secret != "" {
+		req.Header.Set("Authorization", "Bearer "+c.secret)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+	if err != nil {
+		return nil, fmt.Errorf("read response: %w", err)
+	}
+	if resp.StatusCode >= 400 {
+		var env ErrorEnvelope
+		if json.Unmarshal(raw, &env) == nil && env.Error.Code != "" {
+			env.Error.Status = resp.StatusCode
+			return nil, &env.Error
+		}
+		return nil, &APIError{
+			Code:    ErrCodeInternalError,
+			Message: strings.TrimSpace(string(raw)),
+			Status:  resp.StatusCode,
+		}
+	}
+	return raw, nil
+}
+
 func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, dst any) error {
 	var bodyReader io.Reader
 	if reqBody != nil {
@@ -147,6 +198,12 @@ func (c *Client) Snapshot(ctx context.Context) (Snapshot, error) {
 	return out, err
 }
 
+func (c *Client) IssueSSETicket(ctx context.Context) (SSETicketResponse, error) {
+	var out SSETicketResponse
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/events/ticket", map[string]any{}, &out)
+	return out, err
+}
+
 func (c *Client) ListJobs(ctx context.Context) ([]JobSnapshot, error) {
 	var out []JobSnapshot
 	err := c.doJSON(ctx, http.MethodGet, "/api/v1/jobs", nil, &out)
@@ -186,6 +243,18 @@ func (c *Client) CommitPreview(ctx context.Context, planID string) (ApplyOutcome
 func (c *Client) StartApply(ctx context.Context, req ProbeJobRequest) (JobSnapshot, error) {
 	var out JobSnapshot
 	err := c.doJSON(ctx, http.MethodPost, "/api/v1/hosts/apply", req, &out)
+	return out, err
+}
+
+func (c *Client) ListHostsBackups(ctx context.Context) ([]HostsBackupInfo, error) {
+	var out []HostsBackupInfo
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/hosts/backups", nil, &out)
+	return out, err
+}
+
+func (c *Client) RestoreHostsBackupByID(ctx context.Context, backupID string) (ApplyOutcome, error) {
+	var out ApplyOutcome
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/hosts/restore/"+url.PathEscape(backupID), map[string]any{}, &out)
 	return out, err
 }
 
@@ -250,22 +319,7 @@ func (c *Client) ImportRules(ctx context.Context, req RuleImportRequest) (RuleIm
 }
 
 func (c *Client) ExportRulesYAML(ctx context.Context) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/v1/rules/export", nil)
-	if err != nil {
-		return nil, err
-	}
-	if c.secret != "" {
-		req.Header.Set("Authorization", "Bearer "+c.secret)
-	}
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("export rules failed with HTTP %d", resp.StatusCode)
-	}
-	return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	return c.doRaw(ctx, http.MethodGet, "/api/v1/rules/export", "application/yaml", 8<<20)
 }
 
 func (c *Client) GetConfig(ctx context.Context) (ConfigResponse, error) {
@@ -404,6 +458,12 @@ func (c *Client) DeleteSubscription(ctx context.Context, id string, removeRules 
 	return out, err
 }
 
+func (c *Client) PreviewSubscription(ctx context.Context, id string) (SubscriptionPreviewResult, error) {
+	var out SubscriptionPreviewResult
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/subscriptions/"+url.PathEscape(id)+"/preview", map[string]any{}, &out)
+	return out, err
+}
+
 func (c *Client) SyncSubscription(ctx context.Context, id string, req SubscriptionSyncRequest) (SubscriptionSyncResult, error) {
 	var out SubscriptionSyncResult
 	err := c.doJSON(ctx, http.MethodPost, "/api/v1/subscriptions/"+url.PathEscape(id)+"/sync", req, &out)
@@ -472,6 +532,30 @@ func (c *Client) Logs(ctx context.Context, level string, limit int, sinceSeq int
 	return out, err
 }
 
+func (c *Client) AuditEntries(ctx context.Context, limit int) ([]AuditEntry, error) {
+	path := "/api/v1/audit"
+	if limit > 0 {
+		path += "?limit=" + strconv.Itoa(limit)
+	}
+	var out []AuditEntry
+	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
+	return out, err
+}
+
+func (c *Client) SupportBundle(ctx context.Context) (map[string]any, error) {
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/support-bundle", nil, &out)
+	return out, err
+}
+
+func (c *Client) Metrics(ctx context.Context) (string, error) {
+	raw, err := c.doRaw(ctx, http.MethodGet, "/api/v1/metrics", "text/plain", 4<<20)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
 func (c *Client) Shutdown(ctx context.Context) error {
 	return c.doJSON(ctx, http.MethodPost, "/api/v1/shutdown", map[string]any{}, nil)
 }
@@ -526,7 +610,9 @@ func (c *Client) StreamEvents(ctx context.Context, cursor int64, handler func(Ev
 			if dataBuf.Len() > 0 {
 				dataBuf.WriteByte('\n')
 			}
-			dataBuf.WriteString(strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+			val := strings.TrimPrefix(line, "data:")
+			val = strings.TrimPrefix(val, " ")
+			dataBuf.WriteString(val)
 		}
 	}
 	return scanner.Err()

@@ -1,6 +1,9 @@
 package proxy
 
-import "strings"
+import (
+	"net"
+	"strings"
+)
 
 // Allowlist implements fail-closed MITM domain matching.
 type Allowlist struct {
@@ -48,7 +51,10 @@ func (a *Allowlist) Allowed(host string) bool {
 	}
 	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
 	if host == "" {
-		// Fail-closed when SNI/Host is absent unless explicit allowAll? Even with allowAll, no SNI cannot sign leaf cert.
+		return false
+	}
+	// Never MITM or sign leaf certificates for raw IP literals.
+	if net.ParseIP(strings.Trim(host, "[]")) != nil {
 		return false
 	}
 	if a.allowAll {

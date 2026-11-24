@@ -3,6 +3,7 @@ package runtime
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
 	"sync"
 	"time"
 
@@ -34,7 +35,9 @@ type EventBus struct {
 // NewEventBus constructs a new EventBus with a unique instance identifier.
 func NewEventBus() *EventBus {
 	var b [6]byte
-	_, _ = rand.Read(b[:])
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(fmt.Sprintf("crypto/rand failure generating instance id: %v", err))
+	}
 	return &EventBus{
 		instanceID: "nhc-" + hex.EncodeToString(b[:]),
 		generation: 1,
@@ -85,24 +88,13 @@ func (b *EventBus) Publish(eventType, jobID string, payload any) v1.EventEnvelop
 }
 
 // Subscribe registers an SSE consumer starting after afterSeq.
-// If the concurrent subscriber limit is reached, the oldest subscriber channel is evicted.
-func (b *EventBus) Subscribe(afterSeq int64) (backlog []v1.EventEnvelope, gap bool, ch <-chan v1.EventEnvelope, cancel func()) {
+// Returns ErrTooManySubscribers instead of evicting existing active subscribers when full.
+func (b *EventBus) Subscribe(afterSeq int64) (backlog []v1.EventEnvelope, gap bool, ch <-chan v1.EventEnvelope, cancel func(), err error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
 	if len(b.subs) >= maxSubscribers {
-		var oldestID uint64
-		for sid := range b.subs {
-			if oldestID == 0 || sid < oldestID {
-				oldestID = sid
-			}
-		}
-		if oldestID != 0 {
-			if oldCh, ok := b.subs[oldestID]; ok {
-				delete(b.subs, oldestID)
-				close(oldCh)
-			}
-		}
+		return nil, false, nil, nil, ErrTooManySubscribers
 	}
 
 	if afterSeq > 0 {
@@ -137,5 +129,5 @@ func (b *EventBus) Subscribe(afterSeq int64) (backlog []v1.EventEnvelope, gap bo
 		}
 		b.mu.Unlock()
 	}
-	return backlog, gap, subCh, unsub
+	return backlog, gap, subCh, unsub, nil
 }

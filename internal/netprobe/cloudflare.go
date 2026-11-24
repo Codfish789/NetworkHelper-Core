@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Codfish789/NetworkHelper-Core/internal/buildinfo"
 	"github.com/Codfish789/NetworkHelper-Core/internal/netguard"
 	"github.com/Codfish789/NetworkHelper-Core/internal/storage/atomic"
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
@@ -381,8 +382,9 @@ func fetchBoundedText(ctx context.Context, rawURL string, limit int64) (string, 
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("User-Agent", "NetworkHelper-Core/1.0")
+	req.Header.Set("User-Agent", "NetworkHelper-Core/"+buildinfo.Version)
 	cli := netguard.NewSafeHTTPClient(cfFetchTimeout, 4, true)
+	defer cli.CloseIdleConnections()
 	resp, err := cli.Do(req)
 	if err != nil {
 		return "", err
@@ -439,6 +441,26 @@ func sampleCIDRList(text string, maxCount int) []string {
 					cand[3] = base[3] | (off & ((1 << (32 - bits)) - 1))
 				}
 				a := netip.AddrFrom4(cand)
+				if prefix.Contains(a) && netguard.IsRoutablePublicIP(a) {
+					ips = append(ips, a.String())
+				}
+			}
+			if len(ips) > 0 {
+				buckets = append(buckets, ips)
+			}
+		} else if prefix.Addr().Is6() {
+			base := prefix.Masked().Addr().As16()
+			bits := prefix.Bits()
+			var ips []string
+			offsets := []byte{1, 17, 65, 129}
+			for _, off := range offsets {
+				cand := base
+				if bits <= 120 {
+					cand[15] = off
+				} else if bits < 128 {
+					cand[15] = base[15] | (off & ((1 << (128 - bits)) - 1))
+				}
+				a := netip.AddrFrom16(cand)
 				if prefix.Contains(a) && netguard.IsRoutablePublicIP(a) {
 					ips = append(ips, a.String())
 				}

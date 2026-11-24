@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -28,7 +29,12 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, http.StatusOK, s.daemon.Snapshot(r.Context()))
 	})
 	m.HandleFunc("POST /api/v1/events/ticket", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, s.issueSSETicket())
+		tkt, err := s.issueSSETicket()
+		if err != nil {
+			writeAPIError(w, v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), false, nil))
+			return
+		}
+		writeJSON(w, http.StatusOK, tkt)
 	})
 	m.HandleFunc("GET /api/v1/events", s.handleSSE)
 
@@ -117,6 +123,8 @@ func (s *Server) registerRoutes() {
 			return
 		}
 		s.daemon.Planner().InvalidateAll()
+		s.daemon.SyncProxyAllowlist()
+		s.daemon.RecordAudit("rules.upsert", "api", "ok", fmt.Sprintf("rule=%s version=%d", rule.ID, ver), nil)
 		resp := v1.RulesResponse{Version: ver, Rules: rules, Groups: groups}
 		s.daemon.Bus().Publish("rules.updated", "", resp)
 		writeJSON(w, http.StatusOK, resp)
@@ -127,7 +135,8 @@ func (s *Server) registerRoutes() {
 			writeAPIError(w, err)
 			return
 		}
-		rules, groups, ver, err := s.daemon.RuleStore().Patch(r.Context(), r.PathValue("id"), patch)
+		ruleID := r.PathValue("id")
+		rules, groups, ver, err := s.daemon.RuleStore().Patch(r.Context(), ruleID, patch)
 		if err != nil {
 			code := v1.ErrCodeValidationFailed
 			if errors.Is(err, catalog.ErrRuleNotFound) {
@@ -137,12 +146,15 @@ func (s *Server) registerRoutes() {
 			return
 		}
 		s.daemon.Planner().InvalidateAll()
+		s.daemon.SyncProxyAllowlist()
+		s.daemon.RecordAudit("rules.patch", "api", "ok", fmt.Sprintf("rule=%s version=%d", ruleID, ver), nil)
 		resp := v1.RulesResponse{Version: ver, Rules: rules, Groups: groups}
 		s.daemon.Bus().Publish("rules.updated", "", resp)
 		writeJSON(w, http.StatusOK, resp)
 	})
 	m.HandleFunc("DELETE /api/v1/rules/{id}", func(w http.ResponseWriter, r *http.Request) {
-		rules, groups, ver, err := s.daemon.RuleStore().Delete(r.Context(), r.PathValue("id"))
+		ruleID := r.PathValue("id")
+		rules, groups, ver, err := s.daemon.RuleStore().Delete(r.Context(), ruleID)
 		if err != nil {
 			code := v1.ErrCodeValidationFailed
 			if errors.Is(err, catalog.ErrRuleNotFound) {
@@ -152,6 +164,8 @@ func (s *Server) registerRoutes() {
 			return
 		}
 		s.daemon.Planner().InvalidateAll()
+		s.daemon.SyncProxyAllowlist()
+		s.daemon.RecordAudit("rules.delete", "api", "ok", fmt.Sprintf("rule=%s version=%d", ruleID, ver), nil)
 		resp := v1.RulesResponse{Version: ver, Rules: rules, Groups: groups}
 		s.daemon.Bus().Publish("rules.updated", "", resp)
 		writeJSON(w, http.StatusOK, resp)
@@ -168,6 +182,8 @@ func (s *Server) registerRoutes() {
 			return
 		}
 		s.daemon.Planner().InvalidateAll()
+		s.daemon.SyncProxyAllowlist()
+		s.daemon.RecordAudit("rules.group_toggle", "api", "ok", fmt.Sprintf("group=%s enabled=%v changed=%d", req.Group, req.Enabled, changed), nil)
 		resp := v1.GroupToggleResponse{Version: ver, Changed: changed, Total: total}
 		s.daemon.Bus().Publish("rules.updated", "", resp)
 		writeJSON(w, http.StatusOK, resp)
@@ -195,6 +211,8 @@ func (s *Server) registerRoutes() {
 			return
 		}
 		s.daemon.Planner().InvalidateAll()
+		s.daemon.SyncProxyAllowlist()
+		s.daemon.RecordAudit("rules.import", "api", "ok", fmt.Sprintf("imported=%d total=%d version=%d", imported, total, ver), nil)
 		resp := v1.RuleImportResponse{Version: ver, Imported: imported, Total: total}
 		s.daemon.Bus().Publish("rules.updated", "", resp)
 		writeJSON(w, http.StatusOK, resp)
@@ -207,6 +225,7 @@ func (s *Server) registerRoutes() {
 		}
 		w.Header().Set("Content-Type", "application/yaml; charset=utf-8")
 		w.Header().Set("Content-Disposition", `attachment; filename="networkhelper-rules.yaml"`)
+		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(raw)
 	})
@@ -455,13 +474,20 @@ func (s *Server) registerRoutes() {
 	})
 }
 
+func canonicalProbeFingerprint(kind string, req v1.ProbeJobRequest) string {
+	ids := append([]string(nil), req.RuleIDs...)
+	sort.Strings(ids)
+	raw, _ := json.Marshal([]any{kind, ids, req.Fresh, req.WithSpeed})
+	return string(raw)
+}
+
 func (s *Server) handleStartProbe(w http.ResponseWriter, r *http.Request) {
 	var req v1.ProbeJobRequest
 	if err := decodeJSON(r, &req, 256*1024); err != nil {
 		writeAPIError(w, err)
 		return
 	}
-	fp := fmt.Sprintf("probe|%v|%v|%v", req.RuleIDs, req.Fresh, req.WithSpeed)
+	fp := canonicalProbeFingerprint("probe", req)
 	snap, err := s.daemon.Jobs().Start("probe", req.Source, req.RequestID, fp, func(ctx context.Context, rep runtime.JobReporter) (any, error) {
 		return s.daemon.EvaluateRules(ctx, req.RuleIDs, req.Fresh, req.WithSpeed, rep)
 	})
@@ -478,7 +504,7 @@ func (s *Server) handleStartPreview(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, err)
 		return
 	}
-	fp := fmt.Sprintf("preview|%v|%v|%v", req.RuleIDs, req.Fresh, req.WithSpeed)
+	fp := canonicalProbeFingerprint("preview", req)
 	snap, err := s.daemon.Jobs().Start("preview", req.Source, req.RequestID, fp, func(ctx context.Context, rep runtime.JobReporter) (any, error) {
 		return s.daemon.BuildApplyPreview(ctx, req, rep)
 	})
@@ -495,7 +521,7 @@ func (s *Server) handleDirectApply(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, err)
 		return
 	}
-	fp := fmt.Sprintf("apply|%v|%v|%v", req.RuleIDs, req.Fresh, req.WithSpeed)
+	fp := canonicalProbeFingerprint("apply", req)
 	snap, err := s.daemon.Jobs().Start("apply", req.Source, req.RequestID, fp, func(ctx context.Context, rep runtime.JobReporter) (any, error) {
 		return s.daemon.DirectApply(ctx, req, rep)
 	})
@@ -559,6 +585,13 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		afterSeq, _ = strconv.ParseInt(raw, 10, 64)
 	}
 
+	backlog, gap, ch, unsub, err := s.daemon.Bus().Subscribe(afterSeq)
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	defer unsub()
+
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -578,9 +611,6 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		flusher.Flush()
 		return true
 	}
-
-	backlog, gap, ch, unsub := s.daemon.Bus().Subscribe(afterSeq)
-	defer unsub()
 
 	if gap {
 		_ = writeEvent(v1.EventEnvelope{

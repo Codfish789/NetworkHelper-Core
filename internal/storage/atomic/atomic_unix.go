@@ -3,21 +3,56 @@
 package atomic
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"syscall"
 )
 
 func createPrivateTempFile(tmpPath string) (*os.File, error) {
-	return os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	// Explicitly enforce 0600 on the open fd regardless of umask.
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return nil, err
+	}
+	return f, nil
 }
 
-func replaceFile(tmpPath, targetPath string, mode fs.FileMode, _ bool) error {
+func replaceFile(tmpPath, targetPath string, mode fs.FileMode, private bool) error {
 	if err := os.Chmod(tmpPath, mode); err != nil {
 		return err
 	}
 	if err := os.Rename(tmpPath, targetPath); err != nil {
+		// On Linux containers (Docker/Kubernetes), /etc/hosts is often bind-mounted so rename returns EBUSY or EXDEV.
+		// For non-private files, fall back safely to locked O_NOFOLLOW in-place truncate + write + fsync.
+		if !private && (errors.Is(err, syscall.EBUSY) || errors.Is(err, syscall.EXDEV)) {
+			data, rerr := os.ReadFile(tmpPath)
+			if rerr != nil {
+				return err
+			}
+			f, oerr := os.OpenFile(targetPath, os.O_WRONLY|os.O_TRUNC|syscall.O_NOFOLLOW, mode)
+			if oerr != nil {
+				return err
+			}
+			_, werr := f.Write(data)
+			serr := f.Sync()
+			cerr := f.Close()
+			_ = os.Remove(tmpPath)
+			if werr != nil {
+				return werr
+			}
+			if serr != nil {
+				return serr
+			}
+			return cerr
+		}
 		return err
 	}
 	// Best-effort directory fsync for crash durability.
@@ -28,14 +63,16 @@ func replaceFile(tmpPath, targetPath string, mode fs.FileMode, _ bool) error {
 	return nil
 }
 
-func hardenPrivatePermissions(path string) error {
-	return os.Chmod(path, 0o600)
-}
-
 func verifyPrivatePermissions(path string, info fs.FileInfo) error {
 	perm := info.Mode().Perm()
 	if perm&0o077 != 0 {
 		return fmt.Errorf("insecure permissions %04o on private file %s (must not be group/world accessible)", perm, path)
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		uid := os.Geteuid()
+		if int(st.Uid) != uid && st.Uid != 0 {
+			return fmt.Errorf("unsafe owner uid %d on private file %s (expected current uid %d or root)", st.Uid, path, uid)
+		}
 	}
 	return nil
 }

@@ -4,6 +4,9 @@ package proxy
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/pem"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -21,6 +24,10 @@ func linuxAnchorPath() (anchorPath, updateBin, updateName string) {
 		return "/usr/local/share/ca-certificates/networkhelper-ca.crt", p, "update-ca-certificates"
 	}
 	if p, err := platform.ResolveSystemBinary("update-ca-trust"); err == nil {
+		// Arch Linux uses /etc/ca-certificates/trust-source/anchors/; RHEL/Fedora use /etc/pki/ca-trust/source/anchors/.
+		if info, err := os.Stat("/etc/ca-certificates/trust-source/anchors"); err == nil && info.IsDir() {
+			return "/etc/ca-certificates/trust-source/anchors/networkhelper-ca.crt", p, "update-ca-trust"
+		}
 		return "/etc/pki/ca-trust/source/anchors/networkhelper-ca.pem", p, "update-ca-trust"
 	}
 	return "/usr/local/share/ca-certificates/networkhelper-ca.crt", "", ""
@@ -105,7 +112,7 @@ func resolveNSSDir(cfg v1.ProxyConfig) string {
 	return ""
 }
 
-func platformInspectNSSTrust(ctx context.Context, _ *CAPair, cfg v1.ProxyConfig) (bool, string) {
+func platformInspectNSSTrust(ctx context.Context, pair *CAPair, cfg v1.ProxyConfig) (bool, string) {
 	certutilBin, err := platform.ResolveSystemBinary("certutil")
 	if err != nil {
 		return false, "certutil (libnss3-tools) not installed"
@@ -114,12 +121,16 @@ func platformInspectNSSTrust(ctx context.Context, _ *CAPair, cfg v1.ProxyConfig)
 	if nssDir == "" {
 		return false, "no existing Chromium NSS database found"
 	}
-	out, err := platform.RunCommand(ctx, certutilBin, "-d", "sql:"+nssDir, "-L", "-n", nssNickname)
+	out, err := platform.RunCommand(ctx, certutilBin, "-d", "sql:"+nssDir, "-L", "-n", nssNickname, "-a")
 	if err != nil {
 		return false, fmt.Sprintf("not installed in NSS db %s", nssDir)
 	}
-	if strings.Contains(out, "NetworkHelper") {
-		return true, fmt.Sprintf("installed in NSS db %s", nssDir)
+	if block, _ := pem.Decode([]byte(out)); block != nil {
+		sum := sha256.Sum256(block.Bytes)
+		if strings.EqualFold(hex.EncodeToString(sum[:]), pair.Fingerprint) {
+			return true, fmt.Sprintf("verified in NSS db %s", nssDir)
+		}
+		return false, fmt.Sprintf("NSS db %s contains a different certificate under %s", nssDir, nssNickname)
 	}
 	return false, fmt.Sprintf("not verified in NSS db %s", nssDir)
 }

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Codfish789/NetworkHelper-Core/internal/buildinfo"
 	"github.com/Codfish789/NetworkHelper-Core/internal/netguard"
 	"github.com/Codfish789/NetworkHelper-Core/internal/platform"
 )
@@ -385,7 +386,7 @@ func MeasureThroughput(ctx context.Context, lim *Limiter, ip string, port int, d
 		return 0
 	}
 	req.Host = domain
-	req.Header.Set("User-Agent", "NetworkHelper-Core/1.0")
+	req.Header.Set("User-Agent", "NetworkHelper-Core/"+buildinfo.Version)
 
 	start := time.Now()
 	client := &http.Client{
@@ -409,15 +410,21 @@ func MeasureThroughput(ctx context.Context, lim *Limiter, ip string, port int, d
 	return float64(n) / elapsed
 }
 
-var icmpRTTRegex = regexp.MustCompile(`(?i)(?:time|时间|zeit|temps)\s*[=<]\s*(\d+(?:\.\d+)?)\s*ms`)
+var icmpRTTRegex = regexp.MustCompile(`(?i)(?:time|时间|時間|zeit|temps)\s*[=<]\s*(\d+(?:\.\d+)?)\s*ms`)
 
 // MeasureICMP invokes the resolved OS ping utility (hidden window on Windows) and parses RTT in milliseconds.
 // Returns 0, false if ping is unavailable, IP is invalid, or target is unreachable.
 func MeasureICMP(ctx context.Context, ip string, timeout time.Duration) (float64, bool) {
-	if net.ParseIP(strings.TrimSpace(ip)) == nil {
+	parsed := net.ParseIP(strings.TrimSpace(ip))
+	if parsed == nil {
 		return 0, false
 	}
-	pingBin, err := platform.ResolveSystemBinary("ping")
+	isV6 := parsed.To4() == nil
+	binName := "ping"
+	if runtime.GOOS == "darwin" && isV6 {
+		binName = "ping6"
+	}
+	pingBin, err := platform.ResolveSystemBinary(binName)
 	if err != nil {
 		return 0, false
 	}
@@ -439,11 +446,23 @@ func MeasureICMP(ctx context.Context, ip string, timeout time.Duration) (float64
 	var args []string
 	switch runtime.GOOS {
 	case "windows":
-		args = []string{"-n", "1", "-w", strconv.Itoa(ms), ip}
+		if isV6 {
+			args = []string{"-6", "-n", "1", "-w", strconv.Itoa(ms), parsed.String()}
+		} else {
+			args = []string{"-4", "-n", "1", "-w", strconv.Itoa(ms), parsed.String()}
+		}
 	case "darwin":
-		args = []string{"-c", "1", "-W", strconv.Itoa(ms), ip}
+		if isV6 {
+			args = []string{"-c", "1", "-i", strconv.Itoa(sec), parsed.String()}
+		} else {
+			args = []string{"-c", "1", "-W", strconv.Itoa(ms), parsed.String()}
+		}
 	default:
-		args = []string{"-c", "1", "-W", strconv.Itoa(sec), ip}
+		if isV6 {
+			args = []string{"-6", "-c", "1", "-W", strconv.Itoa(sec), parsed.String()}
+		} else {
+			args = []string{"-4", "-c", "1", "-W", strconv.Itoa(sec), parsed.String()}
+		}
 	}
 
 	out, err := platform.RunCommand(pCtx, pingBin, args...)

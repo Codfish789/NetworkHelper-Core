@@ -2,14 +2,18 @@ package audit
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/Codfish789/NetworkHelper-Core/internal/storage/atomic"
+	atomicfs "github.com/Codfish789/NetworkHelper-Core/internal/storage/atomic"
+	"github.com/Codfish789/NetworkHelper-Core/internal/storage/lock"
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
 )
 
@@ -19,11 +23,13 @@ const (
 )
 
 // Logger writes structured JSONL audit records for privileged Core mutations
-// with private file permissions and an in-memory ring for fast API inspection.
+// with private file permissions, symlink checks, cross-process locking, and an in-memory ring.
 type Logger struct {
-	mu   sync.Mutex
-	path string
-	ring []v1.AuditEntry
+	mu           sync.Mutex
+	path         string
+	ring         []v1.AuditEntry
+	writeErrors  atomic.Int64
+	lastWriteErr atomic.Value
 }
 
 // NewLogger opens or initializes an audit log file at path.
@@ -34,6 +40,14 @@ func NewLogger(path string) *Logger {
 	}
 	l.loadExisting()
 	return l
+}
+
+// WriteErrors returns the count of disk audit persistence failures observed.
+func (l *Logger) WriteErrors() int64 {
+	if l == nil {
+		return 0
+	}
+	return l.writeErrors.Load()
 }
 
 // Record appends a structured audit entry to memory and disk.
@@ -65,13 +79,16 @@ func (l *Logger) Record(action, actor, outcome, detail string, meta map[string]a
 	} else {
 		l.ring = append(l.ring, ev)
 	}
-	l.appendDiskLocked(ev)
+	if err := l.appendDiskLocked(ev); err != nil {
+		l.writeErrors.Add(1)
+		l.lastWriteErr.Store(err.Error())
+	}
 }
 
 // Recent returns up to limit recent audit entries (oldest -> newest).
 func (l *Logger) Recent(limit int) []v1.AuditEntry {
 	if l == nil {
-		return nil
+		return []v1.AuditEntry{}
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -86,6 +103,10 @@ func (l *Logger) Recent(limit int) []v1.AuditEntry {
 
 func (l *Logger) loadExisting() {
 	if l.path == "" {
+		return
+	}
+	info, err := os.Lstat(l.path)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return
 	}
 	f, err := os.Open(l.path)
@@ -109,29 +130,62 @@ func (l *Logger) loadExisting() {
 	}
 }
 
-func (l *Logger) appendDiskLocked(ev v1.AuditEntry) {
+func (l *Logger) appendDiskLocked(ev v1.AuditEntry) error {
 	if l.path == "" {
-		return
+		return nil
 	}
 	line, err := json.Marshal(ev)
 	if err != nil {
-		return
+		return err
 	}
 	line = append(line, '\n')
 
-	if info, err := os.Stat(l.path); err == nil && info.Size()+int64(len(line)) > maxFileBytes {
-		_ = os.Rename(l.path, l.path+".1")
+	if err := os.MkdirAll(filepath.Dir(l.path), 0o700); err != nil {
+		return err
 	}
 
-	if _, err := os.Stat(l.path); os.IsNotExist(err) {
-		_ = os.MkdirAll(filepath.Dir(l.path), 0o700)
-		_ = atomic.WritePrivateFile(l.path, line)
-		return
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	h, err := lock.Acquire(ctx, lock.LockPath(l.path), lock.Options{
+		Timeout:      2 * time.Second,
+		PollInterval: 20 * time.Millisecond,
+	})
+	if err != nil {
+		return err
+	}
+	defer h.Release()
+
+	if info, serr := os.Lstat(l.path); serr == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return fmt.Errorf("refusing unsafe audit target %s", l.path)
+		}
+		if info.Size()+int64(len(line)) > maxFileBytes {
+			rotated := l.path + ".1"
+			_ = os.Remove(rotated)
+			if rerr := os.Rename(l.path, rotated); rerr != nil {
+				// Fallback: start fresh private file if rename is blocked on Windows.
+				return atomicfs.WritePrivateFile(l.path, line)
+			}
+		}
+	} else if !os.IsNotExist(serr) {
+		return serr
+	}
+
+	if _, serr := os.Lstat(l.path); os.IsNotExist(serr) {
+		return atomicfs.WritePrivateFile(l.path, line)
 	}
 	f, err := os.OpenFile(l.path, os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
-		return
+		return err
 	}
-	_, _ = f.Write(line)
-	_ = f.Close()
+	_, werr := f.Write(line)
+	serr := f.Sync()
+	cerr := f.Close()
+	if werr != nil {
+		return werr
+	}
+	if serr != nil {
+		return serr
+	}
+	return cerr
 }

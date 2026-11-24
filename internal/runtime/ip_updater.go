@@ -17,6 +17,7 @@ const maxIPUpdateEvents = 50
 type IPUpdater struct {
 	daemon *Daemon
 
+	opMu             sync.Mutex
 	mu               sync.Mutex
 	running          bool
 	cancel           context.CancelFunc
@@ -59,6 +60,12 @@ func computeAttemptSpacing(cfg v1.IPAutoUpdateConfig) (spacing time.Duration, sp
 
 // Start activates the periodic IP-list update & probe scheduler using current config.
 func (u *IPUpdater) Start() v1.IPAutoUpdateStatus {
+	u.opMu.Lock()
+	defer u.opMu.Unlock()
+	return u.startLocked()
+}
+
+func (u *IPUpdater) startLocked() v1.IPAutoUpdateStatus {
 	cfg, _ := u.daemon.cfgStore.Snapshot()
 	ipCfg := cfg.IPAutoUpdate
 	spacing, spacingSec := computeAttemptSpacing(ipCfg)
@@ -70,10 +77,11 @@ func (u *IPUpdater) Start() v1.IPAutoUpdateStatus {
 		return st
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	myDone := make(chan struct{})
 	now := time.Now().UTC()
 	u.running = true
 	u.cancel = cancel
-	u.doneCh = make(chan struct{})
+	u.doneCh = myDone
 	u.windowStart = now
 	u.attemptsInWindow = 0
 	u.nextAttemptAt = now.Add(spacing)
@@ -82,21 +90,33 @@ func (u *IPUpdater) Start() v1.IPAutoUpdateStatus {
 	u.mu.Unlock()
 
 	u.daemon.bus.Publish("ip_update.started", "", st)
-	go u.loop(ctx, spacing)
+	go u.loop(ctx, myDone, spacing)
 	return st
 }
 
 // Stop cleanly halts the IP auto-update background scheduler.
 func (u *IPUpdater) Stop() v1.IPAutoUpdateStatus {
+	u.opMu.Lock()
+	defer u.opMu.Unlock()
+	return u.stopLocked()
+}
+
+func (u *IPUpdater) stopLocked() v1.IPAutoUpdateStatus {
+	cfg, _ := u.daemon.cfgStore.Snapshot()
 	u.mu.Lock()
 	if !u.running {
-		cfg, _ := u.daemon.cfgStore.Snapshot()
 		st := u.statusLocked(cfg.IPAutoUpdate)
 		u.mu.Unlock()
 		return st
 	}
 	cancel := u.cancel
 	doneCh := u.doneCh
+	u.running = false
+	u.cancel = nil
+	u.doneCh = nil
+	u.nextAttemptAt = time.Time{}
+	u.recordLocked("stopped", 0, u.lastPoolSize, "IP auto-update stopped")
+	st := u.statusLocked(cfg.IPAutoUpdate)
 	u.mu.Unlock()
 
 	if cancel != nil {
@@ -109,34 +129,29 @@ func (u *IPUpdater) Stop() v1.IPAutoUpdateStatus {
 		}
 	}
 
-	cfg, _ := u.daemon.cfgStore.Snapshot()
-	u.mu.Lock()
-	u.running = false
-	u.nextAttemptAt = time.Time{}
-	u.recordLocked("stopped", 0, u.lastPoolSize, "IP auto-update stopped")
-	st := u.statusLocked(cfg.IPAutoUpdate)
-	u.mu.Unlock()
-
 	u.daemon.bus.Publish("ip_update.stopped", "", st)
 	return st
 }
 
 // Reconfigure applies updated IPAutoUpdateConfig dynamically (restarting or stopping the loop).
 func (u *IPUpdater) Reconfigure(ipCfg v1.IPAutoUpdateConfig) {
+	u.opMu.Lock()
+	defer u.opMu.Unlock()
+
 	u.mu.Lock()
 	wasRunning := u.running
 	u.mu.Unlock()
 
 	if !ipCfg.Enabled {
 		if wasRunning {
-			u.Stop()
+			u.stopLocked()
 		}
 		return
 	}
 	if wasRunning {
-		u.Stop()
+		u.stopLocked()
 	}
-	u.Start()
+	u.startLocked()
 }
 
 // RunNow executes one immediate IP-list refresh and optional probe/apply attempt synchronously.
@@ -193,15 +208,16 @@ func (u *IPUpdater) recordLocked(kind string, attemptNum, poolSize int, msg stri
 	}
 }
 
-func (u *IPUpdater) loop(ctx context.Context, spacing time.Duration) {
+func (u *IPUpdater) loop(ctx context.Context, myDone chan struct{}, spacing time.Duration) {
 	defer func() {
 		u.mu.Lock()
-		u.running = false
-		if u.doneCh != nil {
-			close(u.doneCh)
+		if u.doneCh == myDone {
+			u.running = false
+			u.cancel = nil
 			u.doneCh = nil
 		}
 		u.mu.Unlock()
+		close(myDone)
 	}()
 
 	ticker := time.NewTicker(spacing)

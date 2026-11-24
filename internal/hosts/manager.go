@@ -2,6 +2,8 @@ package hosts
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -11,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Codfish789/NetworkHelper-Core/internal/platform"
 	"github.com/Codfish789/NetworkHelper-Core/internal/storage/atomic"
 	"github.com/Codfish789/NetworkHelper-Core/internal/storage/lock"
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
@@ -22,14 +25,10 @@ var ErrDigestMismatch = errors.New("hosts file modified externally since preview
 // ErrNoBackup indicates no backup file is available for restore.
 var ErrNoBackup = errors.New("no hosts backup file found")
 
-// DefaultSystemPath returns the OS canonical hosts file path.
+// DefaultSystemPath returns the OS canonical hosts file path without trusting %SystemRoot%.
 func DefaultSystemPath() string {
 	if runtime.GOOS == "windows" {
-		root := os.Getenv("SystemRoot")
-		if root == "" {
-			root = `C:\Windows`
-		}
-		return filepath.Join(root, "System32", "drivers", "etc", "hosts")
+		return filepath.Join(platform.SystemDirectory(), "drivers", "etc", "hosts")
 	}
 	return "/etc/hosts"
 }
@@ -63,8 +62,15 @@ func (m *Manager) CanWrite() error {
 	return f.Close()
 }
 
-// Read returns the raw hosts file bytes.
+// Read returns the raw hosts file bytes after rejecting symlinks.
 func (m *Manager) Read() ([]byte, error) {
+	info, err := os.Lstat(m.hostsPath)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("unsafe hosts file target %s", m.hostsPath)
+	}
 	return os.ReadFile(m.hostsPath)
 }
 
@@ -108,7 +114,7 @@ func (m *Manager) Apply(ctx context.Context, tag string, entries []v1.HostsEntry
 		return err
 	}
 
-	raw, err := os.ReadFile(m.hostsPath)
+	raw, err := m.Read()
 	if err != nil {
 		return fmt.Errorf("read hosts: %w", err)
 	}
@@ -148,6 +154,13 @@ func (m *Manager) RestoreLatestBackup(ctx context.Context) error {
 		return ErrNoBackup
 	}
 	latest := backups[len(backups)-1]
+	info, err := os.Lstat(latest)
+	if err != nil {
+		return fmt.Errorf("stat backup %s: %w", latest, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return fmt.Errorf("unsafe backup file %s", filepath.Base(latest))
+	}
 	raw, err := os.ReadFile(latest)
 	if err != nil {
 		return fmt.Errorf("read backup %s: %w", latest, err)
@@ -229,11 +242,13 @@ func (m *Manager) backupDirectory() string {
 
 func (m *Manager) writeBackup(raw []byte) error {
 	dir := m.backupDirectory()
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	name := fmt.Sprintf("hosts.orig-%s.bak", time.Now().UTC().Format("20060102-150405.000"))
-	if err := atomic.WriteFile(filepath.Join(dir, name), raw, 0o600); err != nil {
+	var rnd [4]byte
+	_, _ = rand.Read(rnd[:])
+	name := fmt.Sprintf("hosts.orig-%s-%s.bak", time.Now().UTC().Format("20060102-150405.000"), hex.EncodeToString(rnd[:]))
+	if err := atomic.WritePrivateFile(filepath.Join(dir, name), raw); err != nil {
 		return err
 	}
 	// Retain at most 10 historical backups.

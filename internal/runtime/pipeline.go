@@ -13,8 +13,8 @@ import (
 
 	"github.com/Codfish789/NetworkHelper-Core/internal/catalog"
 	"github.com/Codfish789/NetworkHelper-Core/internal/config"
-	"github.com/Codfish789/NetworkHelper-Core/internal/dns/resolver"
 	"github.com/Codfish789/NetworkHelper-Core/internal/hosts"
+	"github.com/Codfish789/NetworkHelper-Core/internal/netguard"
 	"github.com/Codfish789/NetworkHelper-Core/internal/netprobe"
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
 )
@@ -94,7 +94,13 @@ func (d *Daemon) evaluateSingleRule(
 	speedEnabled bool,
 ) v1.RuleProbeResult {
 	start := time.Now()
-	sig := catalog.Signature(rule)
+	sig := fmt.Sprintf("%s|mode=%s|fam=%s|tls=%v|sni=%s",
+		catalog.Signature(rule),
+		config.EffectiveMode(cfg.Modes),
+		cfg.Probe.PreferFamily,
+		cfg.Probe.TLSCheck,
+		cfg.Proxy.SNIMode,
+	)
 
 	// Incremental reuse window check (skip entire pipeline if signature & TTL match and speed requirements are satisfied).
 	if !fresh && reuseWindow > 0 {
@@ -124,12 +130,12 @@ func (d *Daemon) evaluateSingleRule(
 	seen := map[string]bool{}
 	var seeds []candSeed
 	addSeed := func(ip, src string) {
-		ip = strings.TrimSpace(ip)
-		if net.ParseIP(ip) == nil || seen[ip] {
+		norm, ok := netguard.ParseRoutablePublicIP(ip)
+		if !ok || seen[norm] {
 			return
 		}
-		seen[ip] = true
-		seeds = append(seeds, candSeed{ip: ip, source: src})
+		seen[norm] = true
+		seeds = append(seeds, candSeed{ip: norm, source: src})
 	}
 	for _, ip := range rule.StaticIPs {
 		addSeed(ip, "static")
@@ -317,6 +323,7 @@ func (d *Daemon) measureSeedBatch(
 	timeout, icmpTimeout time.Duration,
 ) []v1.CandidateMetric {
 	out := make([]v1.CandidateMetric, len(seeds))
+	icmpSem := make(chan struct{}, 8)
 	var wg sync.WaitGroup
 	for i, s := range seeds {
 		wg.Add(1)
@@ -340,6 +347,12 @@ func (d *Daemon) measureSeedBatch(
 				subWG.Add(1)
 				go func() {
 					defer subWG.Done()
+					select {
+					case icmpSem <- struct{}{}:
+						defer func() { <-icmpSem }()
+					case <-ctx.Done():
+						return
+					}
 					if ms, ok := netprobe.MeasureICMP(ctx, ip, icmpTimeout); ok {
 						m.ICMPLatencyMs = ms
 					}
@@ -494,34 +507,36 @@ func (d *Daemon) commitPreviewPlanLocked(ctx context.Context, planID, actor stri
 		}
 	}
 
-	plan, err := d.planner.Consume(planID, cfgVer, rulesVer)
+	plan, err := d.planner.ValidateForCommit(planID, cfgVer, rulesVer)
 	if err != nil {
 		return v1.ApplyOutcome{}, err
 	}
 
-	// Update optimized upstream table according to active modes before committing hosts.
-	if cfg.Modes.HostsOptimize && cfg.Modes.SNIGuard {
-		d.setOptimizedUpstreams(optimizedUpstreamsFromResults(plan.Results))
-	} else if !cfg.Modes.HostsOptimize && cfg.Modes.SNIGuard {
-		// SNI Guard only: explicitly clear optimized acceleration routing.
-		d.setOptimizedUpstreams(nil)
+	onHostsCommitted := func() {
+		d.planner.MarkConsumed(planID)
+		if cfg.Modes.HostsOptimize && cfg.Modes.SNIGuard {
+			d.setOptimizedUpstreams(optimizedUpstreamsFromResults(plan.Results))
+		} else if !cfg.Modes.HostsOptimize && cfg.Modes.SNIGuard {
+			// SNI Guard only: explicitly clear optimized acceleration routing.
+			d.setOptimizedUpstreams(nil)
+		}
 	}
 
-	return d.commitEntries(ctx, cfg, plan.Entries, plan.HostsDigest, plan.PlanID, plan.Results, actor)
+	return d.commitEntries(ctx, cfg, plan.Entries, plan.HostsDigest, plan.PlanID, plan.Results, actor, onHostsCommitted)
 }
 
-// DirectApply probes and immediately commits entries to hosts serialized via MutationCoordinator.
+// DirectApply probes outside the mutation lock, then commits entries to hosts serialized via MutationCoordinator.
 func (d *Daemon) DirectApply(ctx context.Context, req v1.ProbeJobRequest, rep JobReporter) (v1.ApplyOutcome, error) {
 	src := req.Source
 	if src == "" {
 		src = "direct-apply"
 	}
+	plan, perr := d.BuildApplyPreview(ctx, req, rep)
+	if perr != nil {
+		return v1.ApplyOutcome{}, perr
+	}
 	var out v1.ApplyOutcome
 	err := d.coordinator.Do(ctx, src, func() error {
-		plan, perr := d.BuildApplyPreview(ctx, req, rep)
-		if perr != nil {
-			return perr
-		}
 		var cerr error
 		out, cerr = d.commitPreviewPlanLocked(ctx, plan.PlanID, src)
 		return cerr
@@ -537,6 +552,7 @@ func (d *Daemon) commitEntries(
 	planID string,
 	results []v1.RuleProbeResult,
 	actor string,
+	onCommitted func(),
 ) (v1.ApplyOutcome, error) {
 	outcome := v1.ApplyOutcome{
 		Action:     "apply",
@@ -559,6 +575,9 @@ func (d *Daemon) commitEntries(
 		return outcome, v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), false, nil)
 	}
 	outcome.HostsCommitted = true
+	if onCommitted != nil {
+		onCommitted()
+	}
 	d.planner.InvalidateAll()
 
 	outcome.Flush = hosts.FlushDNS(ctx, cfg.Hosts)
@@ -845,6 +864,3 @@ func entriesFromResults(results []v1.RuleProbeResult) []v1.HostsEntry {
 	}
 	return out
 }
-
-// Helper for unused import guard in case resolver is referenced via Daemon.
-var _ *resolver.Cascade

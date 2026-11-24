@@ -123,6 +123,7 @@ func TestDoHDoTUDPAndSingleflight(t *testing.T) {
 		NodeTimeout:      2 * time.Second,
 		EarlyExit:        200 * time.Millisecond,
 		DoTTLSConfig:     &tls.Config{RootCAs: pool, ServerName: "dot.local"},
+		AllowLoopback:    true,
 	})
 
 	res, err := cas.Resolve(context.Background(), "example.com")
