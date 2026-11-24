@@ -1,0 +1,180 @@
+package proxy
+
+import (
+	"bufio"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"errors"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Codfish789/NetworkHelper-Core/internal/config"
+	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
+)
+
+type staticUpstream struct {
+	ips []string
+}
+
+func (s staticUpstream) CandidatesForDomain(_ context.Context, _ string) ([]string, error) {
+	return s.ips, nil
+}
+
+func TestCAInspectIsStrictlyReadOnly(t *testing.T) {
+	caDir := filepath.Join(t.TempDir(), "ca-does-not-exist")
+	st := InspectCA(context.Background(), caDir, v1.ProxyConfig{})
+	if st.Exists || st.Valid {
+		t.Fatalf("expected non-existent CA status, got %+v", st)
+	}
+	if _, err := os.Stat(caDir); !os.IsNotExist(err) {
+		t.Fatalf("InspectCA must NEVER create caDir!")
+	}
+
+	pair, err := InitCA(caDir)
+	if err != nil || pair.Fingerprint == "" {
+		t.Fatalf("InitCA failed: %v", err)
+	}
+	st2 := InspectCA(context.Background(), caDir, v1.ProxyConfig{})
+	if !st2.Exists || !st2.Valid || !st2.PermissionsSafe || st2.FingerprintSHA256 != pair.Fingerprint {
+		t.Fatalf("unexpected initialized CA status: %+v", st2)
+	}
+}
+
+func TestHeaderBudgetsReturn431(t *testing.T) {
+	oversized := "GET / HTTP/1.1\r\nHost: a.test\r\nX-Big: " + strings.Repeat("A", MaxHeaderLineBytes+10) + "\r\n\r\n"
+	if _, err := ReadBoundedHTTPRequest(bufio.NewReader(strings.NewReader(oversized))); !errors.Is(err, ErrHeaderBudgetExceeded) {
+		t.Fatalf("expected ErrHeaderBudgetExceeded for huge header line, got %v", err)
+	}
+
+	var many strings.Builder
+	many.WriteString("GET / HTTP/1.1\r\nHost: a.test\r\n")
+	for i := 0; i < MaxHeaderLines+5; i++ {
+		many.WriteString("X-H: 1\r\n")
+	}
+	many.WriteString("\r\n")
+	if _, err := ReadBoundedHTTPRequest(bufio.NewReader(strings.NewReader(many.String()))); !errors.Is(err, ErrHeaderBudgetExceeded) {
+		t.Fatalf("expected ErrHeaderBudgetExceeded for too many headers, got %v", err)
+	}
+}
+
+func TestMITMProxyRandomSNIAndAllowlistTunnel(t *testing.T) {
+	// 1. Start mock upstream HTTPS server for "allowed.example.test" and "tunnel.example.test".
+	priv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(100),
+		Subject:      pkix.Name{CommonName: "allowed.example.test"},
+		DNSNames:     []string{"allowed.example.test", "tunnel.example.test"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, _ := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	upCert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}
+	upParsed, _ := x509.ParseCertificate(der)
+	upRootPool := x509.NewCertPool()
+	upRootPool.AddCert(upParsed)
+
+	var seenUpstreamSNI atomic.Value
+	upServer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS != nil {
+			seenUpstreamSNI.Store(r.TLS.ServerName)
+		}
+		w.Header().Set("X-Upstream", "ok")
+		_, _ = io.WriteString(w, "hello-from-upstream")
+	}))
+	upServer.TLS = &tls.Config{Certificates: []tls.Certificate{upCert}}
+	upServer.StartTLS()
+	defer upServer.Close()
+
+	upPort := upServer.Listener.Addr().(*net.TCPAddr).Port
+
+	// 2. Start NetworkHelper MITM Proxy with random SNI mode and allowlist = ["allowed.example.test"].
+	caDir := filepath.Join(t.TempDir(), "ca")
+	srv := NewServer(ServerOptions{
+		UpstreamResolver: staticUpstream{ips: []string{"127.0.0.1"}},
+		UpstreamRootCAs:  upRootPool,
+		UpstreamPort:     upPort,
+	})
+	cfg := v1.ProxyConfig{
+		Enabled:        true,
+		Listen:         "127.0.0.1:0",
+		HTTPListen:     config.ProxyHTTPOff,
+		SNIMode:        "random",
+		AllowAll:       false,
+		IdleTimeoutSec: 30,
+		MaxConnections: 32,
+	}
+	if err := srv.Start(cfg, caDir, []string{"allowed.example.test"}); err != nil {
+		t.Fatalf("start proxy: %v", err)
+	}
+	defer srv.Stop()
+
+	proxyAddr := srv.Status().Listen
+	caPair, err := LoadCA(caDir)
+	if err != nil {
+		t.Fatalf("load CA: %v", err)
+	}
+	proxyPool := x509.NewCertPool()
+	proxyPool.AddCert(caPair.Cert)
+
+	// 3. Allowed domain -> decrypted by proxy, signed by local CA, upstream received decoy random SNI!
+	clientAllowed := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "tcp", proxyAddr)
+			},
+			TLSClientConfig: &tls.Config{RootCAs: proxyPool, ServerName: "allowed.example.test"},
+		},
+	}
+	resp, err := clientAllowed.Get("https://allowed.example.test/test")
+	if err != nil {
+		t.Fatalf("MITM request failed: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(body) != "hello-from-upstream" {
+		t.Fatalf("unexpected MITM body %q", string(body))
+	}
+	upSNI, _ := seenUpstreamSNI.Load().(string)
+	if !strings.HasSuffix(upSNI, ".invalid") {
+		t.Fatalf("expected decoy random SNI ending in .invalid, got %q", upSNI)
+	}
+
+	// 4. Non-allowlisted domain -> tunneled raw without MITM (trusts upstream cert directly, NOT proxy CA!).
+	clientTunnel := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "tcp", proxyAddr)
+			},
+			TLSClientConfig: &tls.Config{RootCAs: upRootPool, ServerName: "tunnel.example.test"},
+		},
+	}
+	resp2, err := clientTunnel.Get("https://tunnel.example.test/raw")
+	if err != nil {
+		t.Fatalf("tunneled request failed: %v", err)
+	}
+	body2, _ := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if string(body2) != "hello-from-upstream" {
+		t.Fatalf("unexpected tunneled body %q", string(body2))
+	}
+	st := srv.Status()
+	if st.TunneledConns != 1 || st.HTTPSRequests < 1 {
+		t.Fatalf("unexpected proxy stats: %+v", st)
+	}
+}

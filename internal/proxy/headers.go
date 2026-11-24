@@ -1,0 +1,206 @@
+package proxy
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+)
+
+const (
+	MaxRequestLineBytes = 8 * 1024        // 8 KiB
+	MaxHeaderLineBytes  = 64 * 1024       // 64 KiB
+	MaxHeaderTotalBytes = 1 * 1024 * 1024 // 1 MiB
+	MaxHeaderLines      = 256
+	maxClientHelloBytes = 16 * 1024
+)
+
+// ErrHeaderBudgetExceeded indicates an HTTP/1.x request violated header size or count limits (HTTP 431).
+var ErrHeaderBudgetExceeded = errors.New("HTTP request header budget exceeded")
+
+// ReadBoundedHTTPRequest reads an HTTP/1.x request from br while strictly enforcing
+// request-line, single-header-line, total-header-block, and header-line-count limits.
+// The returned request's Body reads directly from br so large uploads and chunked bodies remain unbounded.
+func ReadBoundedHTTPRequest(br *bufio.Reader) (*http.Request, error) {
+	var rawHeader bytes.Buffer
+	lineIdx := 0
+
+	for {
+		line, err := readLineLimited(br, maxLineBudget(lineIdx))
+		if err != nil {
+			if errors.Is(err, ErrHeaderBudgetExceeded) {
+				return nil, err
+			}
+			return nil, err
+		}
+		if rawHeader.Len()+len(line) > MaxHeaderTotalBytes {
+			return nil, fmt.Errorf("%w: total header block exceeds %d bytes", ErrHeaderBudgetExceeded, MaxHeaderTotalBytes)
+		}
+		rawHeader.Write(line)
+
+		trimmed := bytes.TrimRight(line, "\r\n")
+		if len(trimmed) == 0 {
+			if lineIdx == 0 {
+				return nil, io.EOF
+			}
+			break
+		}
+		if lineIdx > 0 {
+			if lineIdx > MaxHeaderLines {
+				return nil, fmt.Errorf("%w: header line count exceeds %d", ErrHeaderBudgetExceeded, MaxHeaderLines)
+			}
+		}
+		lineIdx++
+	}
+
+	// Parse header block with http.ReadRequest, then attach remaining body reader from br.
+	hdrReader := bufio.NewReader(io.MultiReader(bytes.NewReader(rawHeader.Bytes()), br))
+	req, err := http.ReadRequest(hdrReader)
+	if err != nil {
+		return nil, err
+	}
+	return req, nil
+}
+
+func maxLineBudget(lineIdx int) int {
+	if lineIdx == 0 {
+		return MaxRequestLineBytes
+	}
+	return MaxHeaderLineBytes
+}
+
+func readLineLimited(br *bufio.Reader, limit int) ([]byte, error) {
+	var line []byte
+	for {
+		frag, err := br.ReadSlice('\n')
+		if len(line)+len(frag) > limit {
+			return nil, fmt.Errorf("%w: single line exceeds %d bytes", ErrHeaderBudgetExceeded, limit)
+		}
+		line = append(line, frag...)
+		if err == nil {
+			return line, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		return nil, err
+	}
+}
+
+// LooksLikeHTTP returns true if the peeked initial bytes match a standard HTTP/1.x method prefix.
+func LooksLikeHTTP(peek []byte) bool {
+	s := string(peek)
+	for _, m := range []string{"GET ", "POST ", "PUT ", "DELETE ", "HEAD ", "OPTIONS ", "PATCH ", "CONNECT ", "TRACE "} {
+		if strings.HasPrefix(s, m) {
+			return true
+		}
+	}
+	return false
+}
+
+// PeekClientHelloSNI reads and buffers a TLS ClientHello record from r without consuming it
+// from the returned replay bytes, extracting the SNI hostname if present.
+func PeekClientHelloSNI(r io.Reader) (sni string, replay []byte, err error) {
+	var hdr [5]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return "", nil, err
+	}
+	replay = append(replay, hdr[:]...)
+	// Record type 22 = Handshake.
+	if hdr[0] != 22 {
+		return "", replay, nil
+	}
+	recLen := int(binary.BigEndian.Uint16(hdr[3:5]))
+	if recLen <= 0 || recLen > maxClientHelloBytes {
+		return "", replay, nil
+	}
+	payload := make([]byte, recLen)
+	if _, err := io.ReadFull(r, payload); err != nil {
+		return "", replay, err
+	}
+	replay = append(replay, payload...)
+	return parseSNIFromClientHello(payload), replay, nil
+}
+
+func parseSNIFromClientHello(data []byte) string {
+	// Handshake header: 1 byte type (0x01=ClientHello) + 3 bytes length.
+	if len(data) < 4 || data[0] != 0x01 {
+		return ""
+	}
+	pos := 4
+	// ClientVersion (2) + Random (32).
+	if pos+34 > len(data) {
+		return ""
+	}
+	pos += 34
+
+	// SessionID
+	if pos+1 > len(data) {
+		return ""
+	}
+	sessLen := int(data[pos])
+	pos += 1 + sessLen
+
+	// CipherSuites
+	if pos+2 > len(data) {
+		return ""
+	}
+	csLen := int(binary.BigEndian.Uint16(data[pos : pos+2]))
+	pos += 2 + csLen
+
+	// CompressionMethods
+	if pos+1 > len(data) {
+		return ""
+	}
+	compLen := int(data[pos])
+	pos += 1 + compLen
+
+	// Extensions
+	if pos+2 > len(data) {
+		return ""
+	}
+	extTotal := int(binary.BigEndian.Uint16(data[pos : pos+2]))
+	pos += 2
+	if pos+extTotal > len(data) {
+		extTotal = len(data) - pos
+	}
+	end := pos + extTotal
+
+	for pos+4 <= end {
+		extType := binary.BigEndian.Uint16(data[pos : pos+2])
+		extLen := int(binary.BigEndian.Uint16(data[pos+2 : pos+4]))
+		pos += 4
+		if pos+extLen > end {
+			break
+		}
+		if extType == 0x0000 { // server_name extension
+			ext := data[pos : pos+extLen]
+			if len(ext) < 2 {
+				return ""
+			}
+			listLen := int(binary.BigEndian.Uint16(ext[0:2]))
+			p := 2
+			if p+listLen > len(ext) {
+				listLen = len(ext) - p
+			}
+			for p+3 <= 2+listLen {
+				nameType := ext[p]
+				nameLen := int(binary.BigEndian.Uint16(ext[p+1 : p+3]))
+				p += 3
+				if p+nameLen > len(ext) {
+					break
+				}
+				if nameType == 0x00 { // host_name
+					return strings.ToLower(strings.TrimSuffix(string(ext[p:p+nameLen]), "."))
+				}
+				p += nameLen
+			}
+		}
+		pos += extLen
+	}
+	return ""
+}

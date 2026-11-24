@@ -1,0 +1,149 @@
+//go:build linux
+
+package proxy
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+
+	"github.com/Codfish789/NetworkHelper-Core/internal/platform"
+	"github.com/Codfish789/NetworkHelper-Core/internal/storage/atomic"
+	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
+)
+
+const nssNickname = "NetworkHelper-Local-Root-CA"
+
+func linuxAnchorPath() (anchorPath, updateBin string) {
+	if _, err := exec.LookPath("update-ca-certificates"); err == nil {
+		return "/usr/local/share/ca-certificates/networkhelper-ca.crt", "update-ca-certificates"
+	}
+	if _, err := exec.LookPath("update-ca-trust"); err == nil {
+		return "/etc/pki/ca-trust/source/anchors/networkhelper-ca.pem", "update-ca-trust"
+	}
+	return "/usr/local/share/ca-certificates/networkhelper-ca.crt", ""
+}
+
+func platformInspectSystemTrust(_ context.Context, pair *CAPair) (trusted bool, untrusted bool, detail string) {
+	anchor, _ := linuxAnchorPath()
+	raw, err := os.ReadFile(anchor)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, false, "Not installed in Linux system CA anchors"
+		}
+		return false, false, fmt.Sprintf("Failed to inspect %s: %v", anchor, err)
+	}
+	if strings.TrimSpace(string(raw)) == strings.TrimSpace(string(pair.CertPEM)) {
+		return true, false, fmt.Sprintf("Installed in %s", anchor)
+	}
+	return false, false, fmt.Sprintf("Anchor %s holds a different certificate", anchor)
+}
+
+func platformInstallSystemTrust(ctx context.Context, pair *CAPair) error {
+	anchor, updateBin := linuxAnchorPath()
+	if updateBin == "" {
+		return fmt.Errorf("neither update-ca-certificates nor update-ca-trust found")
+	}
+	if err := atomic.WriteFile(anchor, pair.CertPEM, 0o644); err != nil {
+		return fmt.Errorf("write anchor %s: %w", anchor, err)
+	}
+	var args []string
+	if updateBin == "update-ca-trust" {
+		args = []string{"extract"}
+	}
+	out, err := platform.RunCommand(ctx, updateBin, args...)
+	if err != nil {
+		_ = os.Remove(anchor)
+		return fmt.Errorf("%s failed: %w (%s)", updateBin, err, strings.TrimSpace(out))
+	}
+	return nil
+}
+
+func platformRemoveSystemTrust(ctx context.Context, _ *CAPair) error {
+	anchor, updateBin := linuxAnchorPath()
+	if err := os.Remove(anchor); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove anchor %s: %w", anchor, err)
+	}
+	if updateBin == "" {
+		return nil
+	}
+	var args []string
+	if updateBin == "update-ca-trust" {
+		args = []string{"extract"}
+	} else {
+		args = []string{"--fresh"}
+	}
+	out, err := platform.RunCommand(ctx, updateBin, args...)
+	if err != nil {
+		return fmt.Errorf("%s failed: %w (%s)", updateBin, err, strings.TrimSpace(out))
+	}
+	return nil
+}
+
+func resolveNSSDir(cfg v1.ProxyConfig) string {
+	if strings.TrimSpace(cfg.NSSDataHome) != "" {
+		return filepath.Join(cfg.NSSDataHome, "pki", "nssdb")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	homeNSS := filepath.Join(home, ".pki", "nssdb")
+	if info, err := os.Stat(homeNSS); err == nil && info.IsDir() {
+		return homeNSS
+	}
+	xdg := os.Getenv("XDG_DATA_HOME")
+	if xdg == "" {
+		xdg = filepath.Join(home, ".local", "share")
+	}
+	cand := filepath.Join(xdg, "pki", "nssdb")
+	if info, err := os.Stat(cand); err == nil && info.IsDir() {
+		return cand
+	}
+	return ""
+}
+
+func platformInspectNSSTrust(ctx context.Context, _ *CAPair, cfg v1.ProxyConfig) (bool, string) {
+	if _, err := exec.LookPath("certutil"); err != nil {
+		return false, "certutil (libnss3-tools) not installed"
+	}
+	nssDir := resolveNSSDir(cfg)
+	if nssDir == "" {
+		return false, "no existing Chromium NSS database found"
+	}
+	out, err := platform.RunCommand(ctx, "certutil", "-d", "sql:"+nssDir, "-L", "-n", nssNickname)
+	if err != nil {
+		return false, fmt.Sprintf("not installed in NSS db %s", nssDir)
+	}
+	if strings.Contains(out, "NetworkHelper") {
+		return true, fmt.Sprintf("installed in NSS db %s", nssDir)
+	}
+	return false, fmt.Sprintf("not verified in NSS db %s", nssDir)
+}
+
+func platformInstallNSSTrust(ctx context.Context, pair *CAPair, cfg v1.ProxyConfig) error {
+	if _, err := exec.LookPath("certutil"); err != nil {
+		return nil
+	}
+	nssDir := resolveNSSDir(cfg)
+	if nssDir == "" {
+		return nil
+	}
+	_, err := platform.RunCommand(ctx, "certutil", "-d", "sql:"+nssDir, "-A", "-t", "C,,", "-n", nssNickname, "-i", pair.CertPath)
+	return err
+}
+
+func platformRemoveNSSTrust(ctx context.Context, _ *CAPair, cfg v1.ProxyConfig) error {
+	if _, err := exec.LookPath("certutil"); err != nil {
+		return nil
+	}
+	nssDir := resolveNSSDir(cfg)
+	if nssDir == "" {
+		return nil
+	}
+	_, err := platform.RunCommand(ctx, "certutil", "-d", "sql:"+nssDir, "-D", "-n", nssNickname)
+	return err
+}

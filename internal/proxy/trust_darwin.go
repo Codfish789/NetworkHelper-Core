@@ -1,0 +1,45 @@
+//go:build darwin
+
+package proxy
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"github.com/Codfish789/NetworkHelper-Core/internal/platform"
+	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
+)
+
+const macSecurityBin = "/usr/bin/security"
+const macSystemKeychain = "/Library/Keychains/System.keychain"
+
+func platformInspectSystemTrust(ctx context.Context, pair *CAPair) (trusted bool, untrusted bool, detail string) {
+	out, err := platform.RunCommand(ctx, macSecurityBin, "verify-cert", "-c", pair.CertPath)
+	if err == nil {
+		return true, false, "Trusted by macOS System Keychain"
+	}
+	return false, false, fmt.Sprintf("Not trusted in macOS Keychain (%s)", strings.TrimSpace(out))
+}
+
+func platformInstallSystemTrust(ctx context.Context, pair *CAPair) error {
+	out, err := platform.RunCommand(ctx, macSecurityBin, "add-trusted-cert", "-d", "-r", "trustRoot", "-k", macSystemKeychain, pair.CertPath)
+	if err != nil {
+		return fmt.Errorf("macOS keychain trust install failed: %w (%s)", err, strings.TrimSpace(out))
+	}
+	return nil
+}
+
+func platformRemoveSystemTrust(ctx context.Context, pair *CAPair) error {
+	out, err := platform.RunCommand(ctx, macSecurityBin, "remove-trusted-cert", "-d", pair.CertPath)
+	if err != nil {
+		return fmt.Errorf("macOS keychain trust removal failed: %w (%s)", err, strings.TrimSpace(out))
+	}
+	return nil
+}
+
+func platformInspectNSSTrust(_ context.Context, _ *CAPair, _ v1.ProxyConfig) (bool, string) {
+	return false, "macOS browsers use the macOS System Keychain"
+}
+func platformInstallNSSTrust(_ context.Context, _ *CAPair, _ v1.ProxyConfig) error { return nil }
+func platformRemoveNSSTrust(_ context.Context, _ *CAPair, _ v1.ProxyConfig) error  { return nil }
