@@ -1,0 +1,319 @@
+package runtime
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/Codfish789/NetworkHelper-Core/internal/config"
+	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
+)
+
+const maxSpeedTestEvents = 50
+
+// SpeedTestScheduler runs periodic background download throughput tests and exposes
+// on-demand speed benchmark jobs with live telemetry and SSE notifications.
+type SpeedTestScheduler struct {
+	daemon *Daemon
+
+	opMu        sync.Mutex
+	bg          bgLoop
+	runActive   atomic.Bool
+	mu          sync.Mutex
+	runCount    int64
+	lastRunAt   time.Time
+	nextRunAt   time.Time
+	lastAvgKBps float64
+	lastMaxKBps float64
+	lastError   string
+	events      []v1.SpeedTestEvent
+}
+
+// NewSpeedTestScheduler constructs a stopped SpeedTestScheduler bound to daemon.
+func NewSpeedTestScheduler(d *Daemon) *SpeedTestScheduler {
+	return &SpeedTestScheduler{daemon: d}
+}
+
+func effectiveSpeedTestInterval(sc v1.SpeedTestScheduleConfig) (time.Duration, int) {
+	sec := sc.IntervalSec
+	if sec <= 0 {
+		sec = 3600
+	} else if sec < 60 {
+		sec = 60
+	} else if sec > 86400 {
+		sec = 86400
+	}
+	return time.Duration(sec) * time.Second, sec
+}
+
+// Start activates the periodic speed test scheduler using current config.
+func (s *SpeedTestScheduler) Start() v1.SpeedTestScheduleStatus {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	return s.startLocked()
+}
+
+func (s *SpeedTestScheduler) startLocked() v1.SpeedTestScheduleStatus {
+	cfg, _ := s.daemon.cfgStore.Snapshot()
+	sc := cfg.SpeedTestSchedule
+	interval, intervalSec := effectiveSpeedTestInterval(sc)
+
+	var st v1.SpeedTestScheduleStatus
+	started := s.bg.start(func() {
+		now := time.Now().UTC()
+		s.mu.Lock()
+		s.nextRunAt = now.Add(interval)
+		s.recordLocked("started", 0, 0, 0, fmt.Sprintf("Speed test scheduler started (interval=%ds, applyOnSuccess=%v)", intervalSec, sc.ApplyOnSuccess))
+		st = s.statusLocked(sc, true)
+		s.mu.Unlock()
+	}, func(ctx context.Context) {
+		s.runLoop(ctx, interval)
+	})
+	if !started {
+		return s.Status()
+	}
+
+	s.daemon.bus.Publish("speedtest.event", "", st)
+	return st
+}
+
+// Stop cleanly halts the speed test scheduler without permitting overlapping restarts.
+func (s *SpeedTestScheduler) Stop() v1.SpeedTestScheduleStatus {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	return s.stopLocked()
+}
+
+func (s *SpeedTestScheduler) stopLocked() v1.SpeedTestScheduleStatus {
+	cfg, _ := s.daemon.cfgStore.Snapshot()
+	var st v1.SpeedTestScheduleStatus
+	stopped := s.bg.stop(defaultLoopStopTimeout, func() {
+		s.mu.Lock()
+		s.nextRunAt = time.Time{}
+		s.recordLocked("stopped", 0, 0, 0, "Speed test scheduler stopped")
+		st = s.statusLocked(cfg.SpeedTestSchedule, false)
+		s.mu.Unlock()
+	})
+	if !stopped {
+		return s.Status()
+	}
+
+	s.daemon.bus.Publish("speedtest.event", "", st)
+	return st
+}
+
+// Reconfigure applies updated SpeedTestScheduleConfig dynamically (starting, restarting, or stopping).
+func (s *SpeedTestScheduler) Reconfigure(sc v1.SpeedTestScheduleConfig) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	wasRunning := s.bg.isRunning()
+	if !sc.Enabled {
+		if wasRunning {
+			s.stopLocked()
+		}
+		return
+	}
+	if wasRunning {
+		s.stopLocked()
+	}
+	s.startLocked()
+}
+
+// Status returns a consistent telemetry snapshot of scheduled speed testing.
+func (s *SpeedTestScheduler) Status() v1.SpeedTestScheduleStatus {
+	cfg, _ := s.daemon.cfgStore.Snapshot()
+	running := s.bg.isRunning()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.statusLocked(cfg.SpeedTestSchedule, running)
+}
+
+func (s *SpeedTestScheduler) statusLocked(sc v1.SpeedTestScheduleConfig, running bool) v1.SpeedTestScheduleStatus {
+	_, intervalSec := effectiveSpeedTestInterval(sc)
+	return v1.SpeedTestScheduleStatus{
+		Running:        running,
+		Enabled:        sc.Enabled,
+		IntervalSec:    intervalSec,
+		ApplyOnSuccess: sc.ApplyOnSuccess,
+		RunCount:       s.runCount,
+		LastRunAt:      s.lastRunAt,
+		NextRunAt:      s.nextRunAt,
+		LastAvgKBps:    s.lastAvgKBps,
+		LastMaxKBps:    s.lastMaxKBps,
+		LastError:      s.lastError,
+		RecentEvents:   append([]v1.SpeedTestEvent(nil), s.events...),
+	}
+}
+
+func (s *SpeedTestScheduler) recordLocked(kind string, avgKBps, maxKBps float64, tested int, msg string) {
+	ev := v1.SpeedTestEvent{
+		Timestamp: time.Now().UTC(),
+		Kind:      kind,
+		AvgKBps:   avgKBps,
+		MaxKBps:   maxKBps,
+		Tested:    tested,
+		Message:   msg,
+	}
+	s.events = append(s.events, ev)
+	if len(s.events) > maxSpeedTestEvents {
+		s.events = s.events[len(s.events)-maxSpeedTestEvents:]
+	}
+}
+
+func computeSpeedStats(results []v1.RuleProbeResult) (avgKBps, maxKBps float64, tested int) {
+	var sum float64
+	for _, r := range results {
+		if r.SpeedKBps > 0 {
+			sum += r.SpeedKBps
+			tested++
+			if r.SpeedKBps > maxKBps {
+				maxKBps = r.SpeedKBps
+			}
+		}
+	}
+	if tested > 0 {
+		avgKBps = sum / float64(tested)
+	}
+	return avgKBps, maxKBps, tested
+}
+
+func (s *SpeedTestScheduler) recordOutcome(reason string, results []v1.RuleProbeResult, appliedEntries int, applied bool, err error) {
+	cfg, _ := s.daemon.cfgStore.Snapshot()
+	avgKBps, maxKBps, tested := computeSpeedStats(results)
+	running := s.bg.isRunning()
+
+	var msg string
+	s.mu.Lock()
+	s.runCount++
+	s.lastRunAt = time.Now().UTC()
+	if err != nil {
+		s.lastError = err.Error()
+		msg = fmt.Sprintf("%s speed test failed: %v", reason, err)
+		s.recordLocked("error", 0, 0, 0, msg)
+	} else {
+		s.lastError = ""
+		s.lastAvgKBps = avgKBps
+		s.lastMaxKBps = maxKBps
+		msg = fmt.Sprintf("%s speed test completed (tested=%d, avg=%.1f KB/s, max=%.1f KB/s)", reason, tested, avgKBps, maxKBps)
+		if applied {
+			msg = fmt.Sprintf("%s, applied=%d", msg, appliedEntries)
+		}
+		s.recordLocked("completed", avgKBps, maxKBps, tested, msg)
+	}
+	st := s.statusLocked(cfg.SpeedTestSchedule, running)
+	s.mu.Unlock()
+
+	fields := map[string]any{
+		"reason":         reason,
+		"avgKBps":        avgKBps,
+		"peakKBps":       maxKBps,
+		"rulesTested":    tested,
+		"applied":        applied,
+		"appliedEntries": appliedEntries,
+	}
+	if err != nil {
+		fields["error"] = err.Error()
+		s.daemon.logs.Warn("speed-scheduler", msg, fields)
+	} else {
+		s.daemon.logs.Info("speed-scheduler", msg, fields)
+	}
+	s.daemon.bus.Publish("speedtest.event", "", st)
+}
+
+func (s *SpeedTestScheduler) runLoop(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = time.Hour
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.executeScheduled(ctx)
+			if s.bg.isRunning() {
+				s.mu.Lock()
+				s.nextRunAt = time.Now().UTC().Add(interval)
+				s.mu.Unlock()
+			}
+		}
+	}
+}
+
+func (s *SpeedTestScheduler) runCycle(ctx context.Context, reason string, applyOnSuccess bool, rep JobReporter) (any, error) {
+	preCfg, _ := s.daemon.cfgStore.Snapshot()
+	_, _, preRulesVer := s.daemon.ruleStore.Snapshot()
+	preMode := config.EffectiveMode(preCfg.Modes)
+	preLoopbackIP := preCfg.Hosts.LoopbackIP
+
+	results, err := s.daemon.EvaluateRules(ctx, nil, true, true, rep)
+	if err != nil {
+		s.recordOutcome(reason, results, 0, false, err)
+		return nil, err
+	}
+	if !applyOnSuccess {
+		s.recordOutcome(reason, results, 0, false, nil)
+		return results, nil
+	}
+
+	_, _, tested := computeSpeedStats(results)
+	okCount := 0
+	for _, r := range results {
+		if r.Status == "ok" || r.Status == "reused" {
+			okCount++
+		}
+	}
+	if okCount == 0 || tested == 0 {
+		skipErr := v1.NewAPIError(
+			v1.ErrCodeInternalError,
+			"speed test yielded zero valid throughput measurements; skipping apply to preserve existing hosts",
+			true,
+			map[string]any{"tested": tested, "okCount": okCount},
+		)
+		s.recordOutcome(reason, results, 0, false, skipErr)
+		return nil, skipErr
+	}
+
+	out, aerr := s.daemon.commitEvaluatedResults(ctx, results, "speed-scheduler", preMode, preRulesVer, preLoopbackIP)
+	s.recordOutcome(reason, results, out.EntryCount, aerr == nil && out.HostsCommitted, aerr)
+	return out, aerr
+}
+
+func (s *SpeedTestScheduler) executeScheduled(ctx context.Context) {
+	if !s.runActive.CompareAndSwap(false, true) {
+		return
+	}
+	defer s.runActive.Store(false)
+
+	cfg, _ := s.daemon.cfgStore.Snapshot()
+	_, _ = s.runCycle(ctx, "scheduled", cfg.SpeedTestSchedule.ApplyOnSuccess, nil)
+}
+
+// RunNow starts an async speed-test probe (or direct-apply when applyOnSuccess is enabled) job
+// via JobManager, updating SpeedTestScheduler telemetry and emitting a speedtest.event upon completion.
+// Returns 409 JOB_BUSY if another speed test or control-plane job is already running.
+func (s *SpeedTestScheduler) RunNow(ctx context.Context) (v1.JobSnapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return v1.JobSnapshot{}, err
+	}
+	if !s.runActive.CompareAndSwap(false, true) {
+		return v1.JobSnapshot{}, v1.NewAPIError(v1.ErrCodeJobBusy, "speed test run already in progress", true, nil)
+	}
+	cfg, _ := s.daemon.cfgStore.Snapshot()
+	applyOnSuccess := cfg.SpeedTestSchedule.ApplyOnSuccess
+	fp := fmt.Sprintf("speed-scheduler|apply=%v|%d", applyOnSuccess, time.Now().UnixNano())
+	snap, err := s.daemon.jobs.Start("probe", "speed-scheduler", "", fp, func(jobCtx context.Context, rep JobReporter) (any, error) {
+		defer s.runActive.Store(false)
+		return s.runCycle(jobCtx, "manual", applyOnSuccess, rep)
+	})
+	if err != nil {
+		s.runActive.Store(false)
+		return v1.JobSnapshot{}, err
+	}
+	return snap, nil
+}

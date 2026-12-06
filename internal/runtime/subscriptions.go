@@ -1,0 +1,517 @@
+package runtime
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Codfish789/NetworkHelper-Core/internal/catalog"
+	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
+)
+
+const subscriptionCheckInterval = 2 * time.Second
+
+// SubscriptionManager manages CRUD, periodic cloud pulling, rule reconciliation,
+// and optional auto-apply for subscription-based acceleration sources.
+type SubscriptionManager struct {
+	daemon *Daemon
+
+	opMu    sync.Mutex
+	bg      bgLoop
+	mu      sync.Mutex
+	syncing map[string]bool
+}
+
+// NewSubscriptionManager constructs a SubscriptionManager bound to daemon.
+func NewSubscriptionManager(d *Daemon) *SubscriptionManager {
+	return &SubscriptionManager{
+		daemon:  d,
+		syncing: make(map[string]bool),
+	}
+}
+
+// Start begins the lightweight background loop that checks for due subscriptions.
+func (m *SubscriptionManager) Start() {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
+	m.bg.start(nil, func(ctx context.Context) {
+		m.runLoop(ctx)
+	})
+}
+
+// Stop halts the background subscription polling loop cleanly.
+func (m *SubscriptionManager) Stop() {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
+	m.bg.stop(defaultLoopStopTimeout, nil)
+}
+
+func (m *SubscriptionManager) runLoop(ctx context.Context) {
+	ticker := time.NewTicker(subscriptionCheckInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			m.syncDue(ctx)
+		}
+	}
+}
+
+func (m *SubscriptionManager) syncDue(ctx context.Context) {
+	subs, _ := m.daemon.subStore.Snapshot()
+	now := time.Now().UTC()
+	for _, sub := range subs {
+		if ctx.Err() != nil {
+			return
+		}
+		if !sub.Enabled || sub.UpdateIntervalSec <= 0 {
+			continue
+		}
+		if !sub.NextSyncAt.IsZero() && now.Before(sub.NextSyncAt) {
+			continue
+		}
+		if m.isSyncing(sub.ID) {
+			continue
+		}
+		res, err := m.SyncOne(ctx, sub.ID, v1.SubscriptionSyncRequest{})
+		if err != nil {
+			m.daemon.logs.Warn("subscriptions", fmt.Sprintf("Scheduled sync failed for %s: %v", sub.ID, err), map[string]any{"subscriptionId": sub.ID, "error": err.Error()})
+		} else if res.Changed {
+			m.daemon.logs.Info("subscriptions", fmt.Sprintf("Scheduled sync updated %s", sub.ID), map[string]any{"subscriptionId": sub.ID, "ruleCount": res.RuleCount, "applied": res.Applied})
+		}
+	}
+}
+
+func (m *SubscriptionManager) isSyncing(id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.syncing[id]
+}
+
+func (m *SubscriptionManager) beginSync(id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.syncing[id] {
+		return false
+	}
+	m.syncing[id] = true
+	return true
+}
+
+func (m *SubscriptionManager) endSync(id string) {
+	m.mu.Lock()
+	delete(m.syncing, id)
+	m.mu.Unlock()
+}
+
+// List returns all configured subscriptions and the store version.
+func (m *SubscriptionManager) List() v1.SubscriptionsResponse {
+	subs, ver := m.daemon.subStore.Snapshot()
+	return v1.SubscriptionsResponse{Version: ver, Subscriptions: subs}
+}
+
+func (m *SubscriptionManager) syncPoolFromSubscription(sub v1.Subscription) {
+	if !sub.Enabled {
+		m.daemon.cfPool.SetSubscriptionIPs(sub.ID, nil)
+		m.daemon.cfPool.SetSubscriptionFeeds(sub.ID, nil)
+		return
+	}
+	m.daemon.cfPool.SetSubscriptionIPs(sub.ID, sub.CachedCustomIPs)
+	m.daemon.cfPool.SetSubscriptionFeeds(sub.ID, sub.CachedIPFeeds)
+}
+
+// Upsert creates or updates a subscription definition.
+// Acquires the per-subscription exclusive sync lock so a concurrent SyncOne cannot race with updates.
+func (m *SubscriptionManager) Upsert(ctx context.Context, sub v1.Subscription) (v1.SubscriptionsResponse, error) {
+	id := strings.TrimSpace(sub.ID)
+	if id != "" {
+		if !m.beginSync(id) {
+			return v1.SubscriptionsResponse{}, v1.NewAPIError(v1.ErrCodeJobBusy, "cannot update subscription while sync is in progress: "+id, true, nil)
+		}
+		defer m.endSync(id)
+	}
+	subs, ver, err := m.daemon.subStore.Upsert(ctx, sub)
+	if err != nil {
+		m.daemon.auditLog.Record("subscription.upsert", "api", "error", err.Error(), nil)
+		return v1.SubscriptionsResponse{}, v1.NewAPIError(v1.ErrCodeValidationFailed, err.Error(), false, nil)
+	}
+	if saved, ok := m.daemon.subStore.Get(id); ok {
+		m.syncPoolFromSubscription(saved)
+	}
+	m.daemon.auditLog.Record("subscription.upsert", "api", "ok", fmt.Sprintf("id=%s version=%d", id, ver), nil)
+	resp := v1.SubscriptionsResponse{Version: ver, Subscriptions: subs}
+	m.daemon.bus.Publish("subscriptions.updated", "", resp)
+	return resp, nil
+}
+
+// Patch partially updates an existing subscription definition.
+// Acquires the per-subscription exclusive sync lock so a concurrent SyncOne cannot resurrect mutated fields or rules.
+func (m *SubscriptionManager) Patch(ctx context.Context, id string, patch v1.SubscriptionPatch) (v1.SubscriptionsResponse, error) {
+	id = strings.TrimSpace(id)
+	if id != "" {
+		if !m.beginSync(id) {
+			return v1.SubscriptionsResponse{}, v1.NewAPIError(v1.ErrCodeJobBusy, "cannot patch subscription while sync is in progress: "+id, true, nil)
+		}
+		defer m.endSync(id)
+	}
+	subs, ver, err := m.daemon.subStore.Patch(ctx, id, patch)
+	if err != nil {
+		code := v1.ErrCodeValidationFailed
+		if errors.Is(err, catalog.ErrSubscriptionNotFound) {
+			code = v1.ErrCodeNotFound
+		}
+		m.daemon.auditLog.Record("subscription.patch", "api", "error", err.Error(), nil)
+		return v1.SubscriptionsResponse{}, v1.NewAPIError(code, err.Error(), false, nil)
+	}
+	if saved, ok := m.daemon.subStore.Get(id); ok {
+		m.syncPoolFromSubscription(saved)
+	}
+	m.daemon.auditLog.Record("subscription.patch", "api", "ok", fmt.Sprintf("id=%s version=%d", id, ver), nil)
+	resp := v1.SubscriptionsResponse{Version: ver, Subscriptions: subs}
+	m.daemon.bus.Publish("subscriptions.updated", "", resp)
+	return resp, nil
+}
+
+// Delete removes a subscription and optionally deletes all local rules owned by it.
+// Holds the per-subscription exclusive sync lock across the entire delete transaction so a
+// concurrent SyncOne can never race with Delete and resurrect rules or custom IPs.
+func (m *SubscriptionManager) Delete(ctx context.Context, id string, removeRules bool) (v1.SubscriptionsResponse, error) {
+	id = strings.TrimSpace(id)
+	if !m.beginSync(id) {
+		return v1.SubscriptionsResponse{}, v1.NewAPIError(v1.ErrCodeJobBusy, "cannot delete subscription while sync is in progress: "+id, true, nil)
+	}
+	defer m.endSync(id)
+
+	subs, ver, err := m.daemon.subStore.Delete(ctx, id)
+	if err != nil {
+		code := v1.ErrCodeValidationFailed
+		if errors.Is(err, catalog.ErrSubscriptionNotFound) {
+			code = v1.ErrCodeNotFound
+		}
+		m.daemon.auditLog.Record("subscription.delete", "api", "error", err.Error(), nil)
+		return v1.SubscriptionsResponse{}, v1.NewAPIError(code, err.Error(), false, nil)
+	}
+	m.daemon.cfPool.SetSubscriptionIPs(id, nil)
+	m.daemon.cfPool.SetSubscriptionFeeds(id, nil)
+	if removeRules {
+		rules, groups, rver, rerr := m.daemon.ruleStore.DeleteSubscriptionRules(ctx, id)
+		if rerr != nil {
+			m.daemon.logs.Warn("subscriptions", fmt.Sprintf("Failed to delete rules owned by removed subscription %s: %v", id, rerr), nil)
+			m.daemon.auditLog.Record("subscription.delete", "api", "partial", fmt.Sprintf("id=%s removeRulesErr=%v", id, rerr), nil)
+		} else {
+			m.daemon.planner.InvalidateAll()
+			m.daemon.SyncProxyAllowlist()
+			m.daemon.bus.Publish("rules.updated", "", v1.RulesResponse{Version: rver, Rules: rules, Groups: groups})
+		}
+	}
+	m.daemon.auditLog.Record("subscription.delete", "api", "ok", fmt.Sprintf("id=%s removeRules=%v", id, removeRules), nil)
+	resp := v1.SubscriptionsResponse{Version: ver, Subscriptions: subs}
+	m.daemon.bus.Publish("subscriptions.updated", "", resp)
+	return resp, nil
+}
+
+// SyncOne pulls cloud configuration from subscription id, reconciles its local rules,
+// updates any cloud edge IP pool entries & IP feeds, and optionally applies changes locally.
+func (m *SubscriptionManager) SyncOne(ctx context.Context, id string, req v1.SubscriptionSyncRequest) (v1.SubscriptionSyncResult, error) {
+	start := time.Now()
+	id = strings.TrimSpace(id)
+	if !m.beginSync(id) {
+		return v1.SubscriptionSyncResult{}, v1.NewAPIError(v1.ErrCodeJobBusy, "subscription sync or deletion already in progress for "+id, true, nil)
+	}
+	defer m.endSync(id)
+
+	sub, ok := m.daemon.subStore.Get(id)
+	if !ok {
+		return v1.SubscriptionSyncResult{}, v1.NewAPIError(v1.ErrCodeNotFound, "subscription not found: "+id, false, nil)
+	}
+	m.daemon.logs.Debug("subscriptions", fmt.Sprintf("Starting sync for subscription %s", id), map[string]any{
+		"subscriptionId": id,
+		"force":          req.Force,
+		"apply":          req.Apply || sub.AutoApply,
+	})
+
+	now := time.Now().UTC()
+	nextSync := time.Time{}
+	if sub.Enabled && sub.UpdateIntervalSec > 0 {
+		intervalSec := sub.UpdateIntervalSec
+		if intervalSec < 60 {
+			intervalSec = 60
+		} else if intervalSec > 2592000 {
+			intervalSec = 2592000
+		}
+		nextSync = now.Add(time.Duration(intervalSec) * time.Second)
+	}
+
+	ifNoneMatch := sub.LastETag
+	if req.Force {
+		ifNoneMatch = ""
+	}
+
+	recordSync := func(fn func(*v1.Subscription)) {
+		rCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_, _, _ = m.daemon.subStore.RecordSync(rCtx, id, fn)
+	}
+
+	pack, etag, hashHex, _, notModified, err := catalog.FetchCloudPackURLVerified(ctx, sub.URL, ifNoneMatch, catalog.PackVerifyOptions{
+		ExpectedSHA256:   sub.ExpectedSHA256,
+		Ed25519PublicKey: sub.Ed25519PublicKey,
+		Signature:        sub.Signature,
+	})
+	if err != nil {
+		m.daemon.auditLog.Record("subscription.sync", "subscription:"+id, "error", err.Error(), nil)
+		m.daemon.logs.Warn("subscriptions", fmt.Sprintf("Subscription %s sync failed", id), map[string]any{
+			"subscriptionId": id,
+			"durationMs":     time.Since(start).Milliseconds(),
+			"error":          err.Error(),
+		})
+		recordSync(func(s *v1.Subscription) {
+			s.LastSyncAt = now
+			s.NextSyncAt = nextSync
+			s.LastError = err.Error()
+		})
+		m.publishList()
+		return v1.SubscriptionSyncResult{
+			SubscriptionID: id,
+			SyncedAt:       now,
+			Error:          err.Error(),
+		}, v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), true, nil)
+	}
+
+	unchanged := notModified || (!req.Force && hashHex != "" && sub.LastHash != "" && hashHex == sub.LastHash)
+	if unchanged {
+		// Ensure persisted custom IPs & IP feeds remain hydrated in cfPool only when enabled.
+		if sub.Enabled {
+			if len(sub.CachedCustomIPs) > 0 {
+				m.daemon.cfPool.SetSubscriptionIPs(id, sub.CachedCustomIPs)
+			}
+			if len(sub.CachedIPFeeds) > 0 {
+				_, _ = m.daemon.cfPool.RefreshSubscriptionFeeds(ctx, id, sub.CachedIPFeeds)
+			}
+		} else {
+			m.daemon.cfPool.SetSubscriptionIPs(id, nil)
+			m.daemon.cfPool.SetSubscriptionFeeds(id, nil)
+		}
+		res := v1.SubscriptionSyncResult{
+			SubscriptionID: id,
+			Changed:        false,
+			NotModified:    true,
+			RuleCount:      sub.RuleCount,
+			SyncedAt:       now,
+		}
+		if req.Apply {
+			outcome, aerr := m.daemon.DirectApply(ctx, v1.ProbeJobRequest{Fresh: true, Source: "subscription:" + id}, nil)
+			if aerr != nil {
+				res.Error = "apply failed: " + aerr.Error()
+			} else {
+				res.Applied = true
+				res.ApplyOutcome = &outcome
+			}
+		}
+		recordSync(func(s *v1.Subscription) {
+			s.LastSyncAt = now
+			s.LastSuccessAt = now
+			s.NextSyncAt = nextSync
+			if etag != "" {
+				s.LastETag = etag
+			}
+			if res.Applied {
+				s.LastAppliedAt = now
+			}
+			s.LastError = res.Error
+		})
+		m.daemon.logs.Debug("subscriptions", fmt.Sprintf("Subscription %s unchanged (not modified)", id), map[string]any{
+			"subscriptionId": id,
+			"notModified":    true,
+			"ruleCount":      res.RuleCount,
+			"applied":        res.Applied,
+			"durationMs":     time.Since(start).Milliseconds(),
+		})
+		m.daemon.bus.Publish("subscription.synced", "", res)
+		m.publishList()
+		return res, nil
+	}
+
+	// Prepare incoming rules with optional group prefix and subscription ownership.
+	incoming := make([]v1.Rule, len(pack.Rules))
+	for i, r := range pack.Rules {
+		if sub.GroupPrefix != "" {
+			if r.Group == "" {
+				r.Group = sub.GroupPrefix
+			} else if r.Group != sub.GroupPrefix && !strings.HasPrefix(r.Group, sub.GroupPrefix+"/") {
+				r.Group = sub.GroupPrefix + "/" + r.Group
+			}
+		}
+		r.SubscriptionID = id
+		incoming[i] = r
+	}
+
+	rules, groups, rver, rerr := m.daemon.ruleStore.ReplaceSubscriptionRules(ctx, id, incoming)
+	if rerr != nil {
+		recordSync(func(s *v1.Subscription) {
+			s.LastSyncAt = now
+			s.NextSyncAt = nextSync
+			s.LastError = rerr.Error()
+		})
+		m.publishList()
+		return v1.SubscriptionSyncResult{
+			SubscriptionID: id,
+			SyncedAt:       now,
+			Error:          rerr.Error(),
+		}, v1.NewAPIError(v1.ErrCodeValidationFailed, rerr.Error(), false, nil)
+	}
+
+	if sub.Enabled {
+		m.daemon.cfPool.SetSubscriptionIPs(id, pack.CloudflareCustomIPs)
+		_, feedWarnings := m.daemon.cfPool.RefreshSubscriptionFeeds(ctx, id, pack.IPFeeds)
+		if len(feedWarnings) > 0 {
+			m.daemon.logs.Warn("subscriptions", fmt.Sprintf("Subscription %s ipFeeds partial warnings: %s", id, strings.Join(feedWarnings, "; ")), nil)
+		}
+	} else {
+		m.daemon.cfPool.SetSubscriptionIPs(id, nil)
+		m.daemon.cfPool.SetSubscriptionFeeds(id, nil)
+	}
+	m.daemon.planner.InvalidateAll()
+	m.daemon.SyncProxyAllowlist()
+	m.daemon.bus.Publish("rules.updated", "", v1.RulesResponse{Version: rver, Rules: rules, Groups: groups})
+
+	res := v1.SubscriptionSyncResult{
+		SubscriptionID: id,
+		Changed:        true,
+		RuleCount:      len(incoming),
+		SyncedAt:       now,
+	}
+
+	if sub.AutoApply || req.Apply {
+		outcome, aerr := m.daemon.DirectApply(ctx, v1.ProbeJobRequest{Fresh: true, Source: "subscription:" + id}, nil)
+		if aerr != nil {
+			res.Error = "rules synced, local apply failed: " + aerr.Error()
+		} else {
+			res.Applied = true
+			res.ApplyOutcome = &outcome
+		}
+	}
+
+	recordSync(func(s *v1.Subscription) {
+		s.LastSyncAt = now
+		s.LastSuccessAt = now
+		s.NextSyncAt = nextSync
+		s.LastETag = etag
+		s.LastHash = hashHex
+		s.RuleCount = len(incoming)
+		s.CachedCustomIPs = append([]string(nil), pack.CloudflareCustomIPs...)
+		s.CachedIPFeeds = append([]string(nil), pack.IPFeeds...)
+		if res.Applied {
+			s.LastAppliedAt = now
+		}
+		s.LastError = res.Error
+	})
+
+	m.daemon.auditLog.Record("subscription.sync", "subscription:"+id, "ok", fmt.Sprintf("rules=%d applied=%v", len(incoming), res.Applied), map[string]any{"sha256": hashHex})
+	m.daemon.logs.Info("subscriptions", fmt.Sprintf("Synced subscription %s", id), map[string]any{
+		"subscriptionId": id,
+		"ruleCount":      len(incoming),
+		"customIPs":      len(pack.CloudflareCustomIPs),
+		"ipFeeds":        len(pack.IPFeeds),
+		"changed":        true,
+		"applied":        res.Applied,
+		"durationMs":     time.Since(start).Milliseconds(),
+	})
+	m.daemon.bus.Publish("subscription.synced", "", res)
+	m.publishList()
+	return res, nil
+}
+
+// Preview performs a dry-run pull + cryptographic verification of subscription id and returns
+// the added/updated/removed rule IDs without modifying the local catalog or hosts file.
+func (m *SubscriptionManager) Preview(ctx context.Context, id string) (v1.SubscriptionPreviewResult, error) {
+	id = strings.TrimSpace(id)
+	sub, ok := m.daemon.subStore.Get(id)
+	if !ok {
+		return v1.SubscriptionPreviewResult{}, v1.NewAPIError(v1.ErrCodeNotFound, "subscription not found: "+id, false, nil)
+	}
+	pack, _, hashHex, sigChecked, _, err := catalog.FetchCloudPackURLVerified(ctx, sub.URL, "", catalog.PackVerifyOptions{
+		ExpectedSHA256:   sub.ExpectedSHA256,
+		Ed25519PublicKey: sub.Ed25519PublicKey,
+		Signature:        sub.Signature,
+	})
+	if err != nil {
+		return v1.SubscriptionPreviewResult{}, v1.NewAPIError(v1.ErrCodeValidationFailed, err.Error(), true, nil)
+	}
+
+	existingRules, _, _ := m.daemon.ruleStore.Snapshot()
+	owned := map[string]v1.Rule{}
+	for _, r := range existingRules {
+		if r.SubscriptionID == id {
+			owned[r.ID] = r
+		}
+	}
+
+	incomingSet := map[string]bool{}
+	var added, updated, removed []string
+	for _, r := range pack.Rules {
+		incomingSet[r.ID] = true
+		if _, exists := owned[r.ID]; exists {
+			updated = append(updated, r.ID)
+		} else {
+			added = append(added, r.ID)
+		}
+	}
+	for oldID := range owned {
+		if !incomingSet[oldID] {
+			removed = append(removed, oldID)
+		}
+	}
+	sort.Strings(added)
+	sort.Strings(updated)
+	sort.Strings(removed)
+
+	res := v1.SubscriptionPreviewResult{
+		SubscriptionID: id,
+		SHA256:         hashHex,
+		IncomingRules:  len(pack.Rules),
+		AddedIDs:       added,
+		UpdatedIDs:     updated,
+		RemovedIDs:     removed,
+		CustomIPsCount: len(pack.CloudflareCustomIPs),
+		CheckedAt:      time.Now().UTC(),
+	}
+	if sub.Ed25519PublicKey != "" {
+		v := sigChecked
+		res.SignatureValid = &v
+	}
+	return res, nil
+}
+
+// SyncAll synchronizes all enabled subscriptions sequentially and returns per-subscription results.
+func (m *SubscriptionManager) SyncAll(ctx context.Context, req v1.SubscriptionSyncRequest) ([]v1.SubscriptionSyncResult, error) {
+	subs, _ := m.daemon.subStore.Snapshot()
+	results := make([]v1.SubscriptionSyncResult, 0, len(subs))
+	for _, sub := range subs {
+		if !sub.Enabled {
+			continue
+		}
+		res, err := m.SyncOne(ctx, sub.ID, req)
+		if err != nil && res.Error == "" {
+			res.SubscriptionID = sub.ID
+			res.SyncedAt = time.Now().UTC()
+			res.Error = err.Error()
+		}
+		results = append(results, res)
+	}
+	return results, nil
+}
+
+func (m *SubscriptionManager) publishList() {
+	subs, ver := m.daemon.subStore.Snapshot()
+	m.daemon.bus.Publish("subscriptions.updated", "", v1.SubscriptionsResponse{Version: ver, Subscriptions: subs})
+}

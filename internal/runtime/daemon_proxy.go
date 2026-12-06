@@ -1,0 +1,351 @@
+package runtime
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/Codfish789/NetworkHelper-Core/internal/config"
+	"github.com/Codfish789/NetworkHelper-Core/internal/netprobe"
+	"github.com/Codfish789/NetworkHelper-Core/internal/proxy"
+	"github.com/Codfish789/NetworkHelper-Core/internal/redirect"
+	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
+)
+
+// resolveEffectiveCA computes the effective CA directory and ProxyConfig while enforcing
+// service-mode confinement (shared by Daemon and read-only Doctor diagnostics).
+func resolveEffectiveCA(mode, dataDir string, cfg v1.Config) (string, v1.ProxyConfig) {
+	proxyCfg := cfg.Proxy
+	if mode == "service" {
+		// In privileged service mode, lock CA and NSS paths strictly to server-owned defaults.
+		proxyCfg.CADir = ""
+		proxyCfg.NSSDataHome = ""
+		proxyCfg.NSSUser = ""
+	}
+	return config.ResolveCADir(dataDir, v1.Config{Proxy: proxyCfg}), proxyCfg
+}
+
+// SyncProxyAllowlist hot-reloads the running proxy's effective MITM allowlist after rule or config changes.
+func (d *Daemon) SyncProxyAllowlist() {
+	if !d.proxySrv.Status().Running {
+		return
+	}
+	cfg, _ := d.cfgStore.Snapshot()
+	allowed := d.effectiveProxyAllowlist(cfg)
+	d.proxySrv.UpdateAllowlist(cfg.Proxy.AllowAll, allowed)
+}
+
+// StartProxy launches the local reverse proxy with the effective domain allowlist.
+func (d *Daemon) StartProxy() error {
+	d.proxyOpMu.Lock()
+	defer d.proxyOpMu.Unlock()
+	return d.startProxyLocked()
+}
+
+func (d *Daemon) startProxyLocked() error {
+	cfg, _ := d.cfgStore.Snapshot()
+	if d.proxySrv.Status().Running {
+		if d.proxySrv.Status().RestartRequired {
+			return v1.NewAPIError(v1.ErrCodeProxyRestartRequired, "proxy is running with stale config; call restart", false, nil)
+		}
+		return nil
+	}
+	allowed := d.effectiveProxyAllowlist(cfg)
+	caDir, proxyCfg := resolveEffectiveCA(d.mode, d.dataDir, cfg)
+	// Never allow plain "real" SNI when SNI Guard is enabled.
+	if cfg.Modes.SNIGuard && proxyCfg.SNIMode == "real" {
+		proxyCfg.SNIMode = "auto"
+	}
+	if err := d.proxySrv.Start(proxyCfg, caDir, allowed); err != nil {
+		return v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), false, nil)
+	}
+	st := d.proxySrv.Status()
+	d.logs.Info("proxy", fmt.Sprintf("Local proxy started on %s", st.Listen), map[string]any{
+		"listen":         st.Listen,
+		"httpListen":     st.HTTPListen,
+		"sniMode":        st.SNIMode,
+		"allowlistCount": st.AllowedCount,
+		"allowAll":       st.AllowAll,
+	})
+	d.bus.Publish("proxy.started", "", st)
+	return nil
+}
+
+// StopProxy halts the local reverse proxy and safely restores loopback hosts if active.
+// Serializes via coordinator -> proxyOpMu so a concurrent loopback apply cannot race with stop.
+// Refuses stopping the proxy while SNI Guard mode is enabled.
+func (d *Daemon) StopProxy(ctx context.Context) error {
+	return d.coordinator.Do(ctx, "proxy:stop", func() error {
+		d.proxyOpMu.Lock()
+		cfg, _ := d.cfgStore.Snapshot()
+		if cfg.Modes.SNIGuard {
+			d.proxyOpMu.Unlock()
+			return v1.NewAPIError(v1.ErrCodeValidationFailed, "SNI Proxy cannot be turned off while SNI Guard mode is active", false, nil)
+		}
+		needRestore := cfg.Hosts.Mode == "loopback" || d.hasLoopbackHostsEntries(cfg)
+		if err := d.proxySrv.Stop(); err != nil {
+			d.proxyOpMu.Unlock()
+			return err
+		}
+		st := d.proxySrv.Status()
+		d.proxyOpMu.Unlock()
+
+		if needRestore {
+			restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			defer cancel()
+			_, _ = d.restoreHostsLocked(restoreCtx, false, "")
+		}
+		d.logs.Info("proxy", "Local proxy stopped", map[string]any{
+			"listen":         st.Listen,
+			"httpListen":     st.HTTPListen,
+			"sniMode":        st.SNIMode,
+			"allowlistCount": st.AllowedCount,
+			"restoredHosts":  needRestore,
+		})
+		d.bus.Publish("proxy.stopped", "", st)
+		return nil
+	})
+}
+
+// RestartProxy validates target config/CA, then stops and immediately starts the local reverse proxy.
+// If an active listener was stopped and re-binding fails, publishes "proxy.stopped" and preserves LastError.
+func (d *Daemon) RestartProxy() error {
+	d.proxyOpMu.Lock()
+	defer d.proxyOpMu.Unlock()
+
+	cfg, _ := d.cfgStore.Snapshot()
+	caDir, proxyCfg := resolveEffectiveCA(d.mode, d.dataDir, cfg)
+	if err := proxy.ValidateStartConfig(proxyCfg, caDir); err != nil {
+		d.proxySrv.SetLastError(err.Error())
+		return v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), false, nil)
+	}
+
+	wasRunning := d.proxySrv.Status().Running
+	d.logs.Info("proxy", "Restarting local proxy", map[string]any{
+		"listen":     proxyCfg.Listen,
+		"httpListen": proxyCfg.HTTPListen,
+		"sniMode":    proxyCfg.SNIMode,
+		"wasRunning": wasRunning,
+	})
+	_ = d.proxySrv.Stop()
+	if err := d.startProxyLocked(); err != nil {
+		d.proxySrv.SetLastError(err.Error())
+		if wasRunning {
+			st := d.proxySrv.Status()
+			d.logs.Warn("proxy", fmt.Sprintf("Local proxy stopped after failed restart: %v", err), map[string]any{
+				"listen":     proxyCfg.Listen,
+				"httpListen": proxyCfg.HTTPListen,
+				"sniMode":    proxyCfg.SNIMode,
+				"error":      err.Error(),
+			})
+			d.bus.Publish("proxy.stopped", "", st)
+		}
+		return err
+	}
+	return nil
+}
+
+func (d *Daemon) ProxyStatus() v1.ProxyStatus { return d.proxySrv.Status() }
+
+func (d *Daemon) CAStatus(ctx context.Context) v1.CAStatus {
+	cfg, _ := d.cfgStore.Snapshot()
+	caDir, proxyCfg := resolveEffectiveCA(d.mode, d.dataDir, cfg)
+	return proxy.InspectCA(ctx, caDir, proxyCfg)
+}
+
+func (d *Daemon) CAInit(ctx context.Context) (v1.CAStatus, error) {
+	cfg, _ := d.cfgStore.Snapshot()
+	caDir, _ := resolveEffectiveCA(d.mode, d.dataDir, cfg)
+	if _, err := proxy.InitCA(caDir); err != nil {
+		d.auditLog.Record("ca.init", "api", "error", err.Error(), nil)
+		d.logs.Warn("ca", fmt.Sprintf("Local Root CA init failed: %v", err), map[string]any{"action": "init", "error": err.Error()})
+		return d.CAStatus(ctx), v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), false, nil)
+	}
+	st := d.CAStatus(ctx)
+	d.auditLog.Record("ca.init", "api", "ok", st.FingerprintSHA256, nil)
+	d.bus.Publish("ca.updated", "", st)
+	d.logs.Info("ca", "Local Root CA initialized", map[string]any{
+		"action":      "init",
+		"fingerprint": st.FingerprintSHA256,
+		"valid":       st.Valid,
+	})
+	return st, nil
+}
+
+func (d *Daemon) CAInstall(ctx context.Context) (v1.CAStatus, error) {
+	cfg, _ := d.cfgStore.Snapshot()
+	caDir, proxyCfg := resolveEffectiveCA(d.mode, d.dataDir, cfg)
+	st, err := proxy.InstallCATrust(ctx, caDir, proxyCfg)
+	if err != nil {
+		d.auditLog.Record("ca.install", "api", "error", err.Error(), nil)
+		d.logs.Warn("ca", fmt.Sprintf("Local Root CA trust install failed: %v", err), map[string]any{"action": "install", "error": err.Error()})
+		return st, v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), false, nil)
+	}
+	d.auditLog.Record("ca.install", "api", "ok", st.FingerprintSHA256, nil)
+	d.bus.Publish("ca.updated", "", st)
+	d.logs.Info("ca", "Local Root CA installed into trust store", map[string]any{
+		"action":        "install",
+		"fingerprint":   st.FingerprintSHA256,
+		"systemTrusted": st.SystemTrusted,
+		"nssTrusted":    st.NSSTrusted,
+	})
+	return st, nil
+}
+
+func (d *Daemon) CARemove(ctx context.Context) (v1.CAStatus, error) {
+	cfg, _ := d.cfgStore.Snapshot()
+	caDir, proxyCfg := resolveEffectiveCA(d.mode, d.dataDir, cfg)
+	st, err := proxy.RemoveCATrust(ctx, caDir, proxyCfg)
+	if err != nil {
+		d.auditLog.Record("ca.remove", "api", "error", err.Error(), nil)
+		d.logs.Warn("ca", fmt.Sprintf("Local Root CA trust removal failed: %v", err), map[string]any{"action": "remove", "error": err.Error()})
+		return st, v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), false, nil)
+	}
+	d.auditLog.Record("ca.remove", "api", "ok", st.FingerprintSHA256, nil)
+	d.bus.Publish("ca.updated", "", st)
+	d.logs.Info("ca", "Local Root CA removed from trust store", map[string]any{
+		"action":        "remove",
+		"fingerprint":   st.FingerprintSHA256,
+		"systemTrusted": st.SystemTrusted,
+		"nssTrusted":    st.NSSTrusted,
+	})
+	return st, nil
+}
+
+func (d *Daemon) CARotate(ctx context.Context, reinstallTrust bool) (v1.CAStatus, error) {
+	cfg, _ := d.cfgStore.Snapshot()
+	caDir, proxyCfg := resolveEffectiveCA(d.mode, d.dataDir, cfg)
+	st, err := proxy.RotateCA(ctx, caDir, proxyCfg, reinstallTrust)
+	if err != nil {
+		d.auditLog.Record("ca.rotate", "api", "error", err.Error(), nil)
+		d.logs.Warn("ca", fmt.Sprintf("Local Root CA rotation failed: %v", err), map[string]any{"action": "rotate", "reinstallTrust": reinstallTrust, "error": err.Error()})
+		return st, v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), false, nil)
+	}
+	if d.proxySrv.Status().Running {
+		d.proxySrv.MarkRestartRequired()
+	}
+	d.auditLog.Record("ca.rotate", "api", "ok", fmt.Sprintf("fp=%s reinstall=%v", st.FingerprintSHA256, reinstallTrust), nil)
+	d.bus.Publish("ca.updated", "", st)
+	d.logs.Info("ca", "Local Root CA rotated", map[string]any{
+		"action":         "rotate",
+		"fingerprint":    st.FingerprintSHA256,
+		"reinstallTrust": reinstallTrust,
+		"systemTrusted":  st.SystemTrusted,
+	})
+	return st, nil
+}
+
+func (d *Daemon) RedirectStatus(ctx context.Context) v1.RedirectStatus {
+	cfg, _ := d.cfgStore.Snapshot()
+	return redirect.Status(ctx, cfg)
+}
+
+func mapRedirectAPIError(err error) error {
+	switch {
+	case errors.Is(err, redirect.ErrUnsupportedPlatform):
+		return v1.NewAPIError(v1.ErrCodeUnsupportedPlatform, err.Error(), false, nil)
+	case errors.Is(err, redirect.ErrPermissionDenied):
+		return v1.NewAPIError(v1.ErrCodeHostsPermissionDenied, err.Error(), false, nil)
+	default:
+		return v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), false, nil)
+	}
+}
+
+func (d *Daemon) RedirectInstall(ctx context.Context) (v1.RedirectStatus, error) {
+	cfg, _ := d.cfgStore.Snapshot()
+	st, err := redirect.Install(ctx, cfg)
+	if err != nil {
+		d.auditLog.Record("redirect.install", "api", "error", err.Error(), nil)
+		return st, mapRedirectAPIError(err)
+	}
+	d.auditLog.Record("redirect.install", "api", "ok", st.Detail, nil)
+	return st, nil
+}
+
+func (d *Daemon) RedirectRemove(ctx context.Context) (v1.RedirectStatus, error) {
+	cfg, _ := d.cfgStore.Snapshot()
+	st, err := redirect.Remove(ctx, cfg)
+	if err != nil {
+		d.auditLog.Record("redirect.remove", "api", "error", err.Error(), nil)
+		return st, mapRedirectAPIError(err)
+	}
+	d.auditLog.Record("redirect.remove", "api", "ok", st.Detail, nil)
+	return st, nil
+}
+
+// AuditEntries returns recent structured privileged audit records.
+func (d *Daemon) AuditEntries(limit int) []v1.AuditEntry {
+	if limit <= 0 {
+		limit = 100
+	}
+	return d.auditLog.Recent(limit)
+}
+
+// ListHostsBackups returns retained hosts backups available for point-in-time rollback.
+func (d *Daemon) ListHostsBackups() []v1.HostsBackupInfo {
+	cfg, _ := d.cfgStore.Snapshot()
+	return d.hostsMgr.ListBackups(cfg.Hosts.Tag)
+}
+
+func (d *Daemon) CloudflareStatus() v1.CloudflarePoolStatus {
+	cfg, _ := d.cfgStore.Snapshot()
+	return d.cfPool.Status(cfg.Probe)
+}
+
+// CloudflareRefresh force-refreshes either a single specified CDN provider or all public CDN providers.
+func (d *Daemon) CloudflareRefresh(ctx context.Context, providerID string) (v1.CloudflarePoolStatus, error) {
+	start := time.Now()
+	cfg, _ := d.cfgStore.Snapshot()
+	providerID = strings.TrimSpace(providerID)
+	target := "all"
+	var st v1.CloudflarePoolStatus
+	if providerID != "" {
+		pid, ok := netprobe.NormalizeCDNProviderID(providerID)
+		if !ok {
+			return v1.CloudflarePoolStatus{}, v1.NewAPIError(
+				v1.ErrCodeValidationFailed,
+				fmt.Sprintf("unsupported CDN provider %q (supported: %s)", providerID, strings.Join(netprobe.CDNProviderOrder(), ", ")),
+				false,
+				nil,
+			)
+		}
+		target = pid
+		st = d.cfPool.RefreshProvider(ctx, pid, cfg.Probe)
+	} else {
+		st = d.cfPool.RefreshAllProviders(ctx, cfg.Probe)
+	}
+	fields := map[string]any{
+		"provider":   target,
+		"origin":     st.Origin,
+		"poolSize":   st.PoolSize,
+		"durationMs": time.Since(start).Milliseconds(),
+	}
+	d.bus.Publish("cloudflare.updated", "", st)
+	if st.LastError != "" {
+		fields["error"] = st.LastError
+		d.logs.Warn("cdn", fmt.Sprintf("CDN pool refresh completed with warnings (%s)", target), fields)
+	} else {
+		d.logs.Info("cdn", fmt.Sprintf("Refreshed CDN edge pool (%s)", target), fields)
+	}
+	return st, nil
+}
+
+func (d *Daemon) BenchmarkResolvers(ctx context.Context, domain string) []v1.ResolverNodeResult {
+	return d.currentResolver().Benchmark(ctx, domain)
+}
+
+func (d *Daemon) effectiveProxyAllowlist(cfg v1.Config) []string {
+	if len(cfg.Proxy.AllowedDomains) > 0 {
+		return cfg.Proxy.AllowedDomains
+	}
+	rules, _, _ := d.ruleStore.Snapshot()
+	var out []string
+	for _, r := range rules {
+		if r.Enabled {
+			out = append(out, r.Domains...)
+		}
+	}
+	return out
+}

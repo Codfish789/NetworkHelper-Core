@@ -1,0 +1,743 @@
+package runtime
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/Codfish789/NetworkHelper-Core/internal/config"
+	"github.com/Codfish789/NetworkHelper-Core/internal/hosts"
+	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
+)
+
+type computedPlan struct {
+	plan          v1.ApplyPlan
+	selectedRules []v1.Rule
+	freshEntries  []v1.HostsEntry
+	rulesVer      int64
+	loopbackIP    string
+}
+
+// computeApplyPlan probes (when needed) and builds an unstored ApplyPlan honoring active modes.
+func (d *Daemon) computeApplyPlan(ctx context.Context, req v1.ProbeJobRequest, rep JobReporter) (computedPlan, error) {
+	cfg, cfgVer := d.cfgStore.Snapshot()
+	allRules, _, rulesVer := d.ruleStore.Snapshot()
+	hostsStatus := d.hostsMgr.Inspect(cfg.Hosts)
+	modeStatus := config.ModeStatus(cfg.Modes)
+
+	if modeStatus.EffectiveMode == "disabled" {
+		return computedPlan{}, v1.NewAPIError(v1.ErrCodeValidationFailed, "enable at least one mode: Hosts Optimize or SNI Guard", false, nil)
+	}
+
+	selectedRules := filterRules(allRules, req.RuleIDs)
+	var freshEntries []v1.HostsEntry
+	var results []v1.RuleProbeResult
+
+	switch modeStatus.EffectiveMode {
+	case "sni_guard":
+		// Anti-SNI blocking ONLY — no latency probing, no speed optimization.
+		if err := d.ensureProxyReadyForLoopback(); err != nil {
+			return computedPlan{}, err
+		}
+		freshEntries = loopbackEntriesForRules(selectedRules, cfg.Hosts.LoopbackIP)
+
+	case "combined":
+		// BOTH acceleration AND anti-SNI blocking:
+		// 1. Verify local proxy is ready for loopback routing.
+		// 2. Run full optimization pipeline (with SNI evasion) to pick fastest upstream edge IPs.
+		// 3. Route enabled domains to loopbackIP so proxy uses the optimized IPs with anti-SNI protection.
+		if err := d.ensureProxyReadyForLoopback(); err != nil {
+			return computedPlan{}, err
+		}
+		var err error
+		results, err = d.EvaluateRules(ctx, req.RuleIDs, req.Fresh, req.WithSpeed, rep)
+		if err != nil {
+			return computedPlan{}, err
+		}
+		freshEntries = loopbackEntriesForRules(selectedRules, cfg.Hosts.LoopbackIP)
+
+	default: // "hosts_optimize"
+		// Hosts Optimize ONLY — writes fastest verified IPs directly to hosts.
+		var err error
+		results, err = d.EvaluateRules(ctx, req.RuleIDs, req.Fresh, req.WithSpeed, rep)
+		if err != nil {
+			return computedPlan{}, err
+		}
+		freshEntries = entriesFromResults(results)
+	}
+
+	entries := freshEntries
+	// Preserve existing managed entries belonging to unselected rules during subset ruleIds apply.
+	if len(req.RuleIDs) > 0 && len(hostsStatus.Entries) > 0 {
+		entries = mergeSubsetEntries(hostsStatus.Entries, selectedRules, freshEntries)
+	}
+
+	diff, summary := hosts.ComputeDiff(hostsStatus.Entries, entries)
+	plan := v1.ApplyPlan{
+		Mode:          cfg.Hosts.Mode,
+		Modes:         modeStatus,
+		ConfigVersion: cfgVer,
+		RulesVersion:  rulesVer,
+		HostsDigest:   hostsStatus.Digest,
+		Entries:       entries,
+		Changes:       diff,
+		Results:       results,
+		Summary:       summary,
+	}
+	return computedPlan{
+		plan:          plan,
+		selectedRules: selectedRules,
+		freshEntries:  freshEntries,
+		rulesVer:      rulesVer,
+		loopbackIP:    cfg.Hosts.LoopbackIP,
+	}, nil
+}
+
+// BuildApplyPreview builds and registers a single-use 5m ApplyPlan in the shared user PlanRegistry.
+func (d *Daemon) BuildApplyPreview(ctx context.Context, req v1.ProbeJobRequest, rep JobReporter) (v1.ApplyPlan, error) {
+	start := time.Now()
+	cp, err := d.computeApplyPlan(ctx, req, rep)
+	if err != nil {
+		return v1.ApplyPlan{}, err
+	}
+	stored := d.planner.Store(cp.plan)
+	d.logs.Info("pipeline", fmt.Sprintf("Generated apply preview %s", stored.PlanID), map[string]any{
+		"planId":     stored.PlanID,
+		"mode":       stored.Modes.EffectiveMode,
+		"entries":    len(stored.Entries),
+		"added":      stored.Summary.Added,
+		"replaced":   stored.Summary.Replaced,
+		"removed":    stored.Summary.Removed,
+		"unchanged":  stored.Summary.Unchanged,
+		"durationMs": time.Since(start).Milliseconds(),
+	})
+	return stored, nil
+}
+
+// CommitPreviewPlan commits a previously generated ApplyPlan atomically inside MutationCoordinator + OS hosts lock.
+func (d *Daemon) CommitPreviewPlan(ctx context.Context, planID string) (v1.ApplyOutcome, error) {
+	var out v1.ApplyOutcome
+	err := d.coordinator.Do(ctx, "commit:"+planID, func() error {
+		var cerr error
+		out, cerr = d.commitPreviewPlanLocked(ctx, planID, "api")
+		return cerr
+	})
+	return out, err
+}
+
+func (d *Daemon) commitPreviewPlanLocked(ctx context.Context, planID, actor string) (v1.ApplyOutcome, error) {
+	cfg, cfgVer := d.cfgStore.Snapshot()
+	_, _, rulesVer := d.ruleStore.Snapshot()
+
+	if cfg.Modes.SNIGuard {
+		// Enforce lock hierarchy coordinator -> proxyOpMu so proxy stop/restart cannot race with loopback writes.
+		d.proxyOpMu.Lock()
+		defer d.proxyOpMu.Unlock()
+		if err := d.ensureProxyReadyForLoopback(); err != nil {
+			return v1.ApplyOutcome{}, err
+		}
+	}
+
+	plan, err := d.planner.ValidateForCommit(planID, cfgVer, rulesVer)
+	if err != nil {
+		return v1.ApplyOutcome{}, err
+	}
+
+	onHostsCommitted := func() {
+		d.planner.MarkConsumed(planID)
+		if cfg.Modes.HostsOptimize && cfg.Modes.SNIGuard {
+			d.mergeOptimizedUpstreams(plan.Entries, optimizedUpstreamsFromResults(plan.Results))
+		} else if !cfg.Modes.HostsOptimize && cfg.Modes.SNIGuard {
+			// SNI Guard only: explicitly clear optimized acceleration routing.
+			d.setOptimizedUpstreams(nil)
+		}
+	}
+
+	return d.commitEntries(ctx, cfg, plan.Entries, plan.HostsDigest, plan.PlanID, plan.Results, actor, onHostsCommitted)
+}
+
+// DirectApply probes outside the mutation lock without storing an intermediate entry in the
+// shared user PlanRegistry, then commits atomically inside MutationCoordinator. This prevents
+// concurrent PlanRegistry.InvalidateAll() calls (from background schedulers, IP updates, or
+// subscription syncs) from wiping an in-flight direct apply after probing completes.
+func (d *Daemon) DirectApply(ctx context.Context, req v1.ProbeJobRequest, rep JobReporter) (v1.ApplyOutcome, error) {
+	src := req.Source
+	if src == "" {
+		src = "direct-apply"
+	}
+	cp, perr := d.computeApplyPlan(ctx, req, rep)
+	if perr != nil {
+		return v1.ApplyOutcome{}, perr
+	}
+	var out v1.ApplyOutcome
+	err := d.coordinator.Do(ctx, src, func() error {
+		cfg, _ := d.cfgStore.Snapshot()
+		_, _, curRulesVer := d.ruleStore.Snapshot()
+		curMode := config.EffectiveMode(cfg.Modes)
+		if curMode == "disabled" {
+			return v1.NewAPIError(v1.ErrCodeValidationFailed, "enable at least one mode: Hosts Optimize or SNI Guard", false, nil)
+		}
+		if curMode != cp.plan.Modes.EffectiveMode {
+			return v1.NewAPIError(v1.ErrCodePlanConflict, "operating mode changed during direct apply; retry", true, map[string]any{
+				"planMode":    cp.plan.Modes.EffectiveMode,
+				"currentMode": curMode,
+			})
+		}
+		if curRulesVer != cp.rulesVer {
+			return v1.NewAPIError(v1.ErrCodePlanConflict, "rules changed during direct apply; retry", true, map[string]any{
+				"planRulesVersion":    cp.rulesVer,
+				"currentRulesVersion": curRulesVer,
+			})
+		}
+		if cfg.Hosts.LoopbackIP != cp.loopbackIP {
+			return v1.NewAPIError(v1.ErrCodePlanConflict, "loopbackIP changed during direct apply; retry", true, map[string]any{
+				"planLoopbackIP":    cp.loopbackIP,
+				"currentLoopbackIP": cfg.Hosts.LoopbackIP,
+			})
+		}
+		if cfg.Modes.SNIGuard {
+			// Enforce lock hierarchy coordinator -> proxyOpMu so proxy stop/restart cannot race with loopback writes.
+			d.proxyOpMu.Lock()
+			defer d.proxyOpMu.Unlock()
+			if err := d.ensureProxyReadyForLoopback(); err != nil {
+				return err
+			}
+		}
+
+		liveHosts := d.hostsMgr.Inspect(cfg.Hosts)
+		// Under hosts_optimize, never wipe existing managed hosts entries when all probed rules
+		// yielded zero valid candidates (e.g. during a transient DNS/network outage).
+		if curMode == "hosts_optimize" && len(cp.selectedRules) > 0 && len(cp.freshEntries) == 0 && len(liveHosts.Entries) > 0 {
+			return v1.NewAPIError(
+				v1.ErrCodeInternalError,
+				"all probed rules yielded zero valid candidates; preserving existing hosts entries",
+				true,
+				map[string]any{"preservedEntries": len(liveHosts.Entries)},
+			)
+		}
+
+		entries := cp.freshEntries
+		if len(req.RuleIDs) > 0 && len(liveHosts.Entries) > 0 {
+			// Re-merge against live managed hosts entries under the coordinator lock so concurrent applies don't clobber unrelated rules.
+			entries = mergeSubsetEntries(liveHosts.Entries, cp.selectedRules, cp.freshEntries)
+		}
+
+		onHostsCommitted := func() {
+			if cfg.Modes.HostsOptimize && cfg.Modes.SNIGuard {
+				d.mergeOptimizedUpstreams(entries, optimizedUpstreamsFromResults(cp.plan.Results))
+			} else if !cfg.Modes.HostsOptimize && cfg.Modes.SNIGuard {
+				d.setOptimizedUpstreams(nil)
+			}
+		}
+
+		var cerr error
+		out, cerr = d.commitEntries(ctx, cfg, entries, "", "", cp.plan.Results, src, onHostsCommitted)
+		return cerr
+	})
+	return out, err
+}
+
+// commitEvaluatedResults commits already-probed rule results atomically inside MutationCoordinator
+// (used by SpeedTestScheduler when applyOnSuccess is enabled) without duplicating probes or wiping
+// existing hosts entries on zero-candidate outcomes, rejecting commits if operating mode, rules, or
+// loopbackIP drifted while probing was in flight.
+func (d *Daemon) commitEvaluatedResults(
+	ctx context.Context,
+	results []v1.RuleProbeResult,
+	actor string,
+	expectedMode string,
+	expectedRulesVer int64,
+	expectedLoopbackIP string,
+) (v1.ApplyOutcome, error) {
+	if actor == "" {
+		actor = "direct-apply"
+	}
+	var out v1.ApplyOutcome
+	err := d.coordinator.Do(ctx, actor, func() error {
+		cfg, _ := d.cfgStore.Snapshot()
+		allRules, _, curRulesVer := d.ruleStore.Snapshot()
+		curMode := config.EffectiveMode(cfg.Modes)
+		if curMode == "disabled" {
+			return v1.NewAPIError(v1.ErrCodeValidationFailed, "enable at least one mode: Hosts Optimize or SNI Guard", false, nil)
+		}
+		if curMode != expectedMode {
+			return v1.NewAPIError(v1.ErrCodePlanConflict, "operating mode changed during speed test apply; retry", true, map[string]any{
+				"planMode":    expectedMode,
+				"currentMode": curMode,
+			})
+		}
+		if curRulesVer != expectedRulesVer {
+			return v1.NewAPIError(v1.ErrCodePlanConflict, "rules changed during speed test apply; retry", true, map[string]any{
+				"planRulesVersion":    expectedRulesVer,
+				"currentRulesVersion": curRulesVer,
+			})
+		}
+		if cfg.Hosts.LoopbackIP != expectedLoopbackIP {
+			return v1.NewAPIError(v1.ErrCodePlanConflict, "loopbackIP changed during speed test apply; retry", true, map[string]any{
+				"planLoopbackIP":    expectedLoopbackIP,
+				"currentLoopbackIP": cfg.Hosts.LoopbackIP,
+			})
+		}
+		if cfg.Modes.SNIGuard {
+			d.proxyOpMu.Lock()
+			defer d.proxyOpMu.Unlock()
+			if err := d.ensureProxyReadyForLoopback(); err != nil {
+				return err
+			}
+		}
+
+		var entries []v1.HostsEntry
+		if curMode == "hosts_optimize" {
+			entries = entriesFromResults(results)
+			liveHosts := d.hostsMgr.Inspect(cfg.Hosts)
+			if len(results) > 0 && len(entries) == 0 && len(liveHosts.Entries) > 0 {
+				return v1.NewAPIError(
+					v1.ErrCodeInternalError,
+					"all probed rules yielded zero valid candidates; preserving existing hosts entries",
+					true,
+					map[string]any{"preservedEntries": len(liveHosts.Entries)},
+				)
+			}
+		} else {
+			selectedRules := filterRules(allRules, nil)
+			entries = loopbackEntriesForRules(selectedRules, cfg.Hosts.LoopbackIP)
+		}
+
+		onHostsCommitted := func() {
+			if cfg.Modes.HostsOptimize && cfg.Modes.SNIGuard {
+				d.mergeOptimizedUpstreams(entries, optimizedUpstreamsFromResults(results))
+			} else if !cfg.Modes.HostsOptimize && cfg.Modes.SNIGuard {
+				d.setOptimizedUpstreams(nil)
+			}
+		}
+
+		var cerr error
+		out, cerr = d.commitEntries(ctx, cfg, entries, "", "", results, actor, onHostsCommitted)
+		return cerr
+	})
+	return out, err
+}
+
+func (d *Daemon) commitEntries(
+	ctx context.Context,
+	cfg v1.Config,
+	entries []v1.HostsEntry,
+	expectedDigest string,
+	planID string,
+	results []v1.RuleProbeResult,
+	actor string,
+	onCommitted func(),
+) (v1.ApplyOutcome, error) {
+	start := time.Now()
+	beforeHosts := d.hostsMgr.Inspect(cfg.Hosts)
+	_, diffSummary := hosts.ComputeDiff(beforeHosts.Entries, entries)
+	outcome := v1.ApplyOutcome{
+		Action:     "apply",
+		PlanID:     planID,
+		EntryCount: len(entries),
+		Results:    results,
+		AppliedAt:  time.Now().UTC(),
+	}
+
+	var caWarning string
+	if cfg.Modes.SNIGuard {
+		ca := d.CAStatus(ctx)
+		if ca.SystemUntrusted {
+			msg := "local Root CA is explicitly distrusted in the OS trust store; refusing to commit loopback hosts"
+			if ca.SystemTrustDetail != "" {
+				msg += " (" + ca.SystemTrustDetail + ")"
+			}
+			d.auditLog.Record("hosts.apply", actor, "error", msg, nil)
+			return outcome, v1.NewAPIError(v1.ErrCodeProxyNotReady, msg, false, nil)
+		}
+		if !ca.SystemTrusted {
+			caWarning = "Local Root CA is not installed in the OS trust store; HTTPS connections routed through SNI Guard will fail certificate verification until the CA is trusted."
+		}
+	}
+
+	if err := d.hostsMgr.CanWrite(); err != nil {
+		d.auditLog.Record("hosts.apply", actor, "error", err.Error(), nil)
+		return outcome, v1.NewAPIError(v1.ErrCodeHostsPermissionDenied, fmt.Sprintf("hosts file not writable: %v", err), false, nil)
+	}
+
+	if err := d.hostsMgr.Apply(ctx, cfg.Hosts.Tag, entries, expectedDigest, cfg.Hosts.Backup); err != nil {
+		d.auditLog.Record("hosts.apply", actor, "error", err.Error(), nil)
+		if errors.Is(err, hosts.ErrDigestMismatch) {
+			return outcome, v1.NewAPIError(v1.ErrCodePlanConflict, "hosts file changed externally since preview; generate a fresh preview", true, nil)
+		}
+		return outcome, v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), false, nil)
+	}
+	outcome.HostsCommitted = true
+	if caWarning != "" {
+		outcome.Warnings = append(outcome.Warnings, caWarning)
+	}
+	if onCommitted != nil {
+		onCommitted()
+	}
+	d.planner.InvalidateAll()
+
+	outcome.Flush = hosts.FlushDNS(ctx, cfg.Hosts)
+	if outcome.Flush.Status == "failed" {
+		outcome.PartialSuccess = true
+		outcome.Warnings = append(outcome.Warnings, "DNS cache flush failed: "+outcome.Flush.Error)
+	}
+
+	if err := d.persistState(ctx, true, true, entries); err != nil {
+		outcome.StateUpdated = false
+		outcome.StateError = err.Error()
+		outcome.PartialSuccess = true
+		outcome.Warnings = append(outcome.Warnings, "state.json update failed: "+err.Error())
+	} else {
+		outcome.StateUpdated = true
+	}
+
+	outcome.Success = outcome.HostsCommitted && !outcome.PartialSuccess
+	d.auditLog.Record("hosts.apply", actor, "ok", fmt.Sprintf("entries=%d flush=%s", len(entries), outcome.Flush.Status), map[string]any{"planId": planID, "entries": len(entries)})
+	d.logs.Info("pipeline", fmt.Sprintf("Applied %d hosts entries", len(entries)), map[string]any{
+		"actor":        actor,
+		"planId":       planID,
+		"entries":      len(entries),
+		"added":        diffSummary.Added,
+		"replaced":     diffSummary.Replaced,
+		"removed":      diffSummary.Removed,
+		"flushStatus":  outcome.Flush.Status,
+		"flushSuccess": outcome.Flush.Status == "ok",
+		"partial":      outcome.PartialSuccess,
+		"durationMs":   time.Since(start).Milliseconds(),
+	})
+	d.bus.Publish("hosts.applied", "", outcome)
+	return outcome, nil
+}
+
+// RestoreHosts removes the managed block or restores the latest backup, serialized via MutationCoordinator.
+func (d *Daemon) RestoreHosts(ctx context.Context, fromBackup bool) (v1.ApplyOutcome, error) {
+	return d.restoreHostsInternal(ctx, fromBackup, "")
+}
+
+// RestoreHostsBackupByID restores a specific timestamped hosts backup by its safe filename ID.
+func (d *Daemon) RestoreHostsBackupByID(ctx context.Context, backupID string) (v1.ApplyOutcome, error) {
+	return d.restoreHostsInternal(ctx, true, backupID)
+}
+
+// ReadHostsRaw returns the raw system hosts file content and metadata for manual inspection/editing.
+func (d *Daemon) ReadHostsRaw() (v1.HostsRawDocument, error) {
+	raw, err := d.hostsMgr.Read()
+	if err != nil {
+		if os.IsPermission(err) {
+			return v1.HostsRawDocument{}, v1.NewAPIError(v1.ErrCodeHostsPermissionDenied, fmt.Sprintf("hosts file not readable: %v", err), false, nil)
+		}
+		return v1.HostsRawDocument{}, v1.NewAPIError(v1.ErrCodeInternalError, fmt.Sprintf("read hosts file: %v", err), false, nil)
+	}
+	return v1.HostsRawDocument{
+		Path:      d.hostsMgr.Path(),
+		Writable:  d.hostsMgr.CanWrite() == nil,
+		Digest:    hosts.Digest(raw),
+		SizeBytes: int64(len(raw)),
+		Content:   string(raw),
+	}, nil
+}
+
+// WriteHostsRaw validates and atomically writes raw hosts content, serialized via MutationCoordinator.
+func (d *Daemon) WriteHostsRaw(ctx context.Context, req v1.HostsRawWriteRequest) (v1.ApplyOutcome, error) {
+	if err := hosts.ValidateRawHosts(req.Content); err != nil {
+		d.auditLog.Record("hosts.manual_write", "api", "error", err.Error(), nil)
+		return v1.ApplyOutcome{}, v1.NewAPIError(v1.ErrCodeValidationFailed, err.Error(), false, nil)
+	}
+	cfgPre, _ := d.cfgStore.Snapshot()
+	if _, err := hosts.ParseManaged([]byte(req.Content), cfgPre.Hosts.Tag); err != nil {
+		d.auditLog.Record("hosts.manual_write", "api", "error", err.Error(), nil)
+		return v1.ApplyOutcome{}, v1.NewAPIError(v1.ErrCodeValidationFailed, err.Error(), false, nil)
+	}
+
+	start := time.Now()
+	var outcome v1.ApplyOutcome
+	err := d.coordinator.Do(ctx, "hosts:manual_write", func() error {
+		cfg, _ := d.cfgStore.Snapshot()
+		outcome = v1.ApplyOutcome{
+			Action:    "manual",
+			AppliedAt: time.Now().UTC(),
+		}
+
+		if _, err := hosts.ParseManaged([]byte(req.Content), cfg.Hosts.Tag); err != nil {
+			d.auditLog.Record("hosts.manual_write", "api", "error", err.Error(), nil)
+			return v1.NewAPIError(v1.ErrCodeValidationFailed, err.Error(), false, nil)
+		}
+
+		if err := d.hostsMgr.CanWrite(); err != nil {
+			d.auditLog.Record("hosts.manual_write", "api", "error", err.Error(), nil)
+			return v1.NewAPIError(v1.ErrCodeHostsPermissionDenied, fmt.Sprintf("hosts file not writable: %v", err), false, nil)
+		}
+
+		expectedDigest := strings.TrimSpace(req.ExpectedDigest)
+		if expectedDigest == "" {
+			if _, serr := os.Lstat(d.hostsMgr.Path()); serr == nil {
+				msg := "expectedDigest is required when updating an existing hosts file"
+				d.auditLog.Record("hosts.manual_write", "api", "error", msg, nil)
+				return v1.NewAPIError(v1.ErrCodeValidationFailed, msg, false, nil)
+			}
+		}
+
+		createBackup := cfg.Hosts.Backup
+		if req.CreateBackup != nil {
+			createBackup = *req.CreateBackup
+		}
+		flushDNS := cfg.Hosts.FlushDNS
+		if req.FlushDNS != nil {
+			flushDNS = *req.FlushDNS
+		}
+
+		newDigest, werr := d.hostsMgr.WriteRaw(ctx, req.Content, expectedDigest, createBackup)
+		if werr != nil {
+			d.auditLog.Record("hosts.manual_write", "api", "error", werr.Error(), nil)
+			if errors.Is(werr, hosts.ErrDigestMismatch) {
+				return v1.NewAPIError(v1.ErrCodeVersionConflict, "hosts file modified externally since last read; reload and retry", true, nil)
+			}
+			return v1.NewAPIError(v1.ErrCodeInternalError, werr.Error(), false, nil)
+		}
+
+		outcome.HostsCommitted = true
+		d.planner.InvalidateAll()
+
+		inspected := d.hostsMgr.Inspect(cfg.Hosts)
+		outcome.EntryCount = inspected.EntryCount
+		if cfg.Modes.HostsOptimize && cfg.Modes.SNIGuard {
+			d.mergeOptimizedUpstreams(inspected.Entries, nil)
+		}
+
+		if flushDNS {
+			flushCfg := cfg.Hosts
+			flushCfg.FlushDNS = true
+			outcome.Flush = hosts.FlushDNS(ctx, flushCfg)
+			if outcome.Flush.Status == "failed" {
+				outcome.PartialSuccess = true
+				outcome.Warnings = append(outcome.Warnings, "DNS cache flush failed: "+outcome.Flush.Error)
+			}
+		} else {
+			outcome.Flush = v1.FlushResult{Status: "skipped"}
+		}
+
+		if serr := d.persistState(ctx, true, true, inspected.Entries); serr != nil {
+			outcome.StateUpdated = false
+			outcome.StateError = serr.Error()
+			outcome.PartialSuccess = true
+			outcome.Warnings = append(outcome.Warnings, "state.json update failed: "+serr.Error())
+		} else {
+			outcome.StateUpdated = true
+		}
+
+		outcome.Success = outcome.HostsCommitted && !outcome.PartialSuccess
+		d.auditLog.Record(
+			"hosts.manual_write",
+			"api",
+			"ok",
+			fmt.Sprintf("digest=%s entries=%d backup=%v flush=%s", newDigest, inspected.EntryCount, createBackup, outcome.Flush.Status),
+			map[string]any{"digest": newDigest, "entries": inspected.EntryCount, "backup": createBackup},
+		)
+		d.logs.Info("pipeline", "Manual hosts write committed", map[string]any{
+			"entries":      inspected.EntryCount,
+			"backup":       createBackup,
+			"flushStatus":  outcome.Flush.Status,
+			"flushSuccess": outcome.Flush.Status == "ok",
+			"partial":      outcome.PartialSuccess,
+			"durationMs":   time.Since(start).Milliseconds(),
+		})
+		d.bus.Publish("hosts.applied", "", outcome)
+		return nil
+	})
+	return outcome, err
+}
+
+func (d *Daemon) restoreHostsInternal(ctx context.Context, fromBackup bool, backupID string) (v1.ApplyOutcome, error) {
+	var outcome v1.ApplyOutcome
+	err := d.coordinator.Do(ctx, "restore", func() error {
+		var rerr error
+		outcome, rerr = d.restoreHostsLocked(ctx, fromBackup, backupID)
+		return rerr
+	})
+	return outcome, err
+}
+
+// restoreHostsLocked performs hosts restoration while the caller already holds d.coordinator.
+func (d *Daemon) restoreHostsLocked(ctx context.Context, fromBackup bool, backupID string) (v1.ApplyOutcome, error) {
+	start := time.Now()
+	cfg, _ := d.cfgStore.Snapshot()
+	outcome := v1.ApplyOutcome{
+		Action:    "restore",
+		AppliedAt: time.Now().UTC(),
+	}
+
+	if err := d.hostsMgr.CanWrite(); err != nil {
+		d.auditLog.Record("hosts.restore", "api", "error", err.Error(), nil)
+		return outcome, v1.NewAPIError(v1.ErrCodeHostsPermissionDenied, fmt.Sprintf("hosts file not writable: %v", err), false, nil)
+	}
+
+	var err error
+	if backupID != "" {
+		err = d.hostsMgr.RestoreBackupByID(ctx, backupID)
+		if errors.Is(err, hosts.ErrNoBackup) {
+			return outcome, v1.NewAPIError(v1.ErrCodeNotFound, "hosts backup not found: "+backupID, false, nil)
+		}
+		if err != nil {
+			return outcome, v1.NewAPIError(v1.ErrCodeValidationFailed, err.Error(), false, nil)
+		}
+	} else if fromBackup {
+		err = d.hostsMgr.RestoreLatestBackup(ctx)
+		if errors.Is(err, hosts.ErrNoBackup) {
+			return outcome, v1.NewAPIError(v1.ErrCodeNotFound, "no hosts backup available", false, nil)
+		}
+	} else {
+		err = d.hostsMgr.RemoveBlock(ctx, cfg.Hosts.Tag)
+	}
+	if err != nil {
+		d.auditLog.Record("hosts.restore", "api", "error", err.Error(), nil)
+		return outcome, v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), false, nil)
+	}
+	outcome.HostsCommitted = true
+	d.setOptimizedUpstreams(nil)
+	d.planner.InvalidateAll()
+
+	outcome.Flush = hosts.FlushDNS(ctx, cfg.Hosts)
+	if outcome.Flush.Status == "failed" {
+		outcome.PartialSuccess = true
+		outcome.Warnings = append(outcome.Warnings, "DNS cache flush failed: "+outcome.Flush.Error)
+	}
+
+	if err := d.persistState(ctx, true, true, nil); err != nil {
+		outcome.StateError = err.Error()
+		outcome.PartialSuccess = true
+		outcome.Warnings = append(outcome.Warnings, "state.json update failed: "+err.Error())
+	} else {
+		outcome.StateUpdated = true
+	}
+	outcome.Success = outcome.HostsCommitted && !outcome.PartialSuccess
+	d.auditLog.Record("hosts.restore", "api", "ok", fmt.Sprintf("fromBackup=%v backupId=%s flush=%s", fromBackup, backupID, outcome.Flush.Status), nil)
+	d.logs.Info("pipeline", "Restored hosts", map[string]any{
+		"fromBackup":   fromBackup,
+		"backupId":     backupID,
+		"flushStatus":  outcome.Flush.Status,
+		"flushSuccess": outcome.Flush.Status == "ok",
+		"partial":      outcome.PartialSuccess,
+		"durationMs":   time.Since(start).Milliseconds(),
+	})
+	d.bus.Publish("hosts.restored", "", outcome)
+	return outcome, nil
+}
+
+func (d *Daemon) ensureProxyReadyForLoopback() error {
+	st := d.proxySrv.Status()
+	if !st.Running {
+		return v1.NewAPIError(v1.ErrCodeProxyNotReady, "hosts.mode=loopback requires local reverse proxy to be running", false, nil)
+	}
+	if st.RestartRequired {
+		return v1.NewAPIError(v1.ErrCodeProxyRestartRequired, "proxy config changed; restart proxy before writing loopback hosts", false, nil)
+	}
+	return nil
+}
+
+func loopbackEntriesForRules(selected []v1.Rule, loopbackIP string) []v1.HostsEntry {
+	var entries []v1.HostsEntry
+	seenDom := map[string]bool{}
+	for _, r := range selected {
+		for _, dom := range r.Domains {
+			if !seenDom[dom] {
+				seenDom[dom] = true
+				entries = append(entries, v1.HostsEntry{
+					Domain: dom,
+					IP:     loopbackIP,
+					RuleID: r.ID,
+				})
+			}
+		}
+	}
+	return entries
+}
+
+func optimizedUpstreamsFromResults(results []v1.RuleProbeResult) map[string][]string {
+	out := make(map[string][]string)
+	for _, r := range results {
+		for _, sel := range r.Selections {
+			var ips []string
+			if sel.IPv4 != "" {
+				ips = append(ips, sel.IPv4)
+			}
+			if sel.IPv6 != "" {
+				ips = append(ips, sel.IPv6)
+			}
+			if len(ips) > 0 {
+				out[strings.ToLower(sel.Domain)] = ips
+			}
+		}
+	}
+	return out
+}
+
+func entriesFromResults(results []v1.RuleProbeResult) []v1.HostsEntry {
+	var out []v1.HostsEntry
+	seen := map[string]bool{}
+	for _, r := range results {
+		if r.SNIBlocked {
+			continue
+		}
+		for _, sel := range r.Selections {
+			if sel.IPv4 != "" {
+				k := sel.Domain + "|v4"
+				if !seen[k] {
+					seen[k] = true
+					out = append(out, v1.HostsEntry{Domain: sel.Domain, IP: sel.IPv4, RuleID: r.RuleID})
+				}
+			}
+			if sel.IPv6 != "" {
+				k := sel.Domain + "|v6"
+				if !seen[k] {
+					seen[k] = true
+					out = append(out, v1.HostsEntry{Domain: sel.Domain, IP: sel.IPv6, RuleID: r.RuleID})
+				}
+			}
+		}
+	}
+	return out
+}
+
+func (d *Daemon) mergeOptimizedUpstreams(activeEntries []v1.HostsEntry, fresh map[string][]string) {
+	activeDomains := make(map[string]bool, len(activeEntries))
+	for _, e := range activeEntries {
+		activeDomains[strings.ToLower(strings.TrimSpace(e.Domain))] = true
+	}
+	d.snapMu.Lock()
+	merged := make(map[string][]string, len(activeDomains))
+	for dom, ips := range d.optimizedUpstreams {
+		if activeDomains[dom] {
+			merged[dom] = append([]string(nil), ips...)
+		}
+	}
+	for dom, ips := range fresh {
+		if len(ips) > 0 {
+			merged[strings.ToLower(strings.TrimSpace(dom))] = append([]string(nil), ips...)
+		}
+	}
+	d.optimizedUpstreams = merged
+	d.snapMu.Unlock()
+}
+
+func mergeSubsetEntries(existing []v1.HostsEntry, selected []v1.Rule, fresh []v1.HostsEntry) []v1.HostsEntry {
+	selRules := make(map[string]bool, len(selected))
+	selDomains := make(map[string]bool)
+	for _, r := range selected {
+		selRules[r.ID] = true
+		for _, dom := range r.Domains {
+			selDomains[strings.ToLower(strings.TrimSpace(dom))] = true
+		}
+	}
+	out := make([]v1.HostsEntry, 0, len(existing)+len(fresh))
+	for _, e := range existing {
+		if selRules[e.RuleID] || selDomains[strings.ToLower(strings.TrimSpace(e.Domain))] {
+			continue
+		}
+		out = append(out, e)
+	}
+	out = append(out, fresh...)
+	return out
+}

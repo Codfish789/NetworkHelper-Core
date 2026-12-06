@@ -1,0 +1,1006 @@
+package control
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Codfish789/NetworkHelper-Core/internal/catalog"
+	"github.com/Codfish789/NetworkHelper-Core/internal/runtime"
+	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
+)
+
+func (s *Server) registerRoutes() {
+	m := s.mux
+
+	m.HandleFunc("GET /api/v1/healthz", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+	m.HandleFunc("GET /api/v1/info", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.daemon.Info())
+	})
+	m.HandleFunc("GET /api/v1/snapshot", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.daemon.Snapshot(r.Context()))
+	})
+	m.HandleFunc("POST /api/v1/events/ticket", func(w http.ResponseWriter, r *http.Request) {
+		if !s.rateDisabled {
+			if ok, retry := s.tktLimiter.allow(clientRateKey(r)); !ok {
+				writeRateLimited(w, "too many SSE ticket requests; retry later", retry)
+				return
+			}
+		}
+		tkt, err := s.issueSSETicket()
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, tkt)
+	})
+	m.HandleFunc("GET /api/v1/events", s.handleSSE)
+
+	// Jobs
+	m.HandleFunc("GET /api/v1/jobs", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.daemon.Jobs().List())
+	})
+	m.HandleFunc("GET /api/v1/jobs/{id}", func(w http.ResponseWriter, r *http.Request) {
+		snap, ok := s.daemon.Jobs().Get(r.PathValue("id"))
+		if !ok {
+			writeAPIError(w, v1.NewAPIError(v1.ErrCodeNotFound, "job not found", false, nil))
+			return
+		}
+		writeJSON(w, http.StatusOK, snap)
+	})
+	m.HandleFunc("POST /api/v1/jobs/probe", s.handleStartProbe)
+	m.HandleFunc("POST /api/v1/jobs/health", s.handleStartHealth)
+	m.HandleFunc("POST /api/v1/jobs/resolvers", s.handleStartResolvers)
+	m.HandleFunc("POST /api/v1/jobs/{id}/cancel", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		snap, err := s.daemon.Jobs().Cancel(r.PathValue("id"))
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, snap)
+	})
+
+	// Preview-then-Commit & Hosts mutations
+	m.HandleFunc("POST /api/v1/apply/previews", s.handleStartPreview)
+	m.HandleFunc("GET /api/v1/apply/previews/{planId}", func(w http.ResponseWriter, r *http.Request) {
+		pl, ok := s.daemon.Planner().Get(r.PathValue("planId"))
+		if !ok {
+			writeAPIError(w, v1.NewAPIError(v1.ErrCodeNotFound, "preview plan not found", false, nil))
+			return
+		}
+		writeJSON(w, http.StatusOK, pl)
+	})
+	m.HandleFunc("POST /api/v1/apply/previews/{planId}/commit", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		out, err := s.daemon.CommitPreviewPlan(r.Context(), r.PathValue("planId"))
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, out)
+	})
+	m.HandleFunc("POST /api/v1/hosts/apply", s.handleDirectApply)
+	m.HandleFunc("GET /api/v1/hosts/raw", func(w http.ResponseWriter, r *http.Request) {
+		doc, err := s.daemon.ReadHostsRaw()
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, doc)
+	})
+	m.HandleFunc("PUT /api/v1/hosts/raw", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		var req v1.HostsRawWriteRequest
+		if err := decodeJSON(w, r, &req, 6<<20); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		out, err := s.daemon.WriteHostsRaw(r.Context(), req)
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, out)
+	})
+	m.HandleFunc("GET /api/v1/hosts/backups", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.daemon.ListHostsBackups())
+	})
+	m.HandleFunc("POST /api/v1/hosts/restore/{backupId}", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		out, err := s.daemon.RestoreHostsBackupByID(r.Context(), r.PathValue("backupId"))
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, out)
+	})
+	m.HandleFunc("POST /api/v1/hosts/restore", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		var req v1.RestoreRequest
+		if err := decodeJSON(w, r, &req, 64*1024); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		out, err := s.daemon.RestoreHosts(r.Context(), req.FromBackup)
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, out)
+	})
+
+	// Rules CRUD & packs
+	m.HandleFunc("GET /api/v1/rules", func(w http.ResponseWriter, r *http.Request) {
+		rules, groups, ver := s.daemon.RuleStore().Snapshot()
+		writeJSON(w, http.StatusOK, v1.RulesResponse{Version: ver, Rules: rules, Groups: groups})
+	})
+	m.HandleFunc("POST /api/v1/rules", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		var rule v1.Rule
+		if err := decodeJSON(w, r, &rule, 512*1024); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		// Prevent API callers from forging subscription ownership on manually created rules.
+		rule.SubscriptionID = ""
+		rules, groups, ver, err := s.daemon.RuleStore().Upsert(r.Context(), rule)
+		if err != nil {
+			writeAPIError(w, v1.NewAPIError(v1.ErrCodeValidationFailed, err.Error(), false, nil))
+			return
+		}
+		s.daemon.Planner().InvalidateAll()
+		s.daemon.SyncProxyAllowlist()
+		s.daemon.RecordAudit("rules.upsert", "api", "ok", fmt.Sprintf("rule=%s version=%d", rule.ID, ver), nil)
+		resp := v1.RulesResponse{Version: ver, Rules: rules, Groups: groups}
+		s.daemon.Bus().Publish("rules.updated", "", resp)
+		writeJSON(w, http.StatusOK, resp)
+	})
+	m.HandleFunc("PATCH /api/v1/rules/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		var patch v1.RulePatch
+		if err := decodeJSON(w, r, &patch, 512*1024); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		ruleID := r.PathValue("id")
+		rules, groups, ver, err := s.daemon.RuleStore().Patch(r.Context(), ruleID, patch)
+		if err != nil {
+			code := v1.ErrCodeValidationFailed
+			if errors.Is(err, catalog.ErrRuleNotFound) {
+				code = v1.ErrCodeNotFound
+			}
+			writeAPIError(w, v1.NewAPIError(code, err.Error(), false, nil))
+			return
+		}
+		s.daemon.Planner().InvalidateAll()
+		s.daemon.SyncProxyAllowlist()
+		s.daemon.RecordAudit("rules.patch", "api", "ok", fmt.Sprintf("rule=%s version=%d", ruleID, ver), nil)
+		resp := v1.RulesResponse{Version: ver, Rules: rules, Groups: groups}
+		s.daemon.Bus().Publish("rules.updated", "", resp)
+		writeJSON(w, http.StatusOK, resp)
+	})
+	m.HandleFunc("DELETE /api/v1/rules/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		ruleID := r.PathValue("id")
+		rules, groups, ver, err := s.daemon.RuleStore().Delete(r.Context(), ruleID)
+		if err != nil {
+			code := v1.ErrCodeValidationFailed
+			if errors.Is(err, catalog.ErrRuleNotFound) {
+				code = v1.ErrCodeNotFound
+			}
+			writeAPIError(w, v1.NewAPIError(code, err.Error(), false, nil))
+			return
+		}
+		s.daemon.Planner().InvalidateAll()
+		s.daemon.SyncProxyAllowlist()
+		s.daemon.RecordAudit("rules.delete", "api", "ok", fmt.Sprintf("rule=%s version=%d", ruleID, ver), nil)
+		resp := v1.RulesResponse{Version: ver, Rules: rules, Groups: groups}
+		s.daemon.Bus().Publish("rules.updated", "", resp)
+		writeJSON(w, http.StatusOK, resp)
+	})
+	m.HandleFunc("POST /api/v1/rules/group-toggle", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		var req v1.GroupToggleRequest
+		if err := decodeJSON(w, r, &req, 64*1024); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		changed, total, ver, err := s.daemon.RuleStore().ToggleGroup(r.Context(), req.Group, req.Enabled)
+		if err != nil {
+			writeAPIError(w, v1.NewAPIError(v1.ErrCodeValidationFailed, err.Error(), false, nil))
+			return
+		}
+		if changed > 0 {
+			s.daemon.Planner().InvalidateAll()
+			s.daemon.SyncProxyAllowlist()
+			s.daemon.RecordAudit("rules.group_toggle", "api", "ok", fmt.Sprintf("group=%s enabled=%v changed=%d", req.Group, req.Enabled, changed), nil)
+			rulesSnap, groupsSnap, snapVer := s.daemon.RuleStore().Snapshot()
+			s.daemon.Bus().Publish("rules.updated", "", v1.RulesResponse{Version: snapVer, Rules: rulesSnap, Groups: groupsSnap})
+		}
+		writeJSON(w, http.StatusOK, v1.GroupToggleResponse{Version: ver, Changed: changed, Total: total})
+	})
+	m.HandleFunc("POST /api/v1/rules/import", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		var req v1.RuleImportRequest
+		if err := decodeJSON(w, r, &req, catalog.MaxPackBytes+16*1024); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		verifyOpts := catalog.PackVerifyOptions{
+			ExpectedSHA256:   req.ExpectedSHA256,
+			Ed25519PublicKey: req.Ed25519PublicKey,
+			Signature:        req.Signature,
+		}
+		var parsed []v1.Rule
+		var err error
+		if strings.TrimSpace(req.URL) != "" {
+			parsed, err = catalog.FetchPackURLVerified(r.Context(), req.URL, verifyOpts)
+		} else {
+			raw := []byte(req.Content)
+			if verifyOpts.ExpectedSHA256 != "" || verifyOpts.Ed25519PublicKey != "" || verifyOpts.Signature != "" {
+				sum := sha256.Sum256(raw)
+				if _, verr := catalog.VerifyPackIntegrity(raw, hex.EncodeToString(sum[:]), verifyOpts, ""); verr != nil {
+					writeAPIError(w, v1.NewAPIError(v1.ErrCodeValidationFailed, verr.Error(), false, nil))
+					return
+				}
+			}
+			parsed, err = catalog.ParsePack(raw)
+		}
+		if err != nil {
+			writeAPIError(w, v1.NewAPIError(v1.ErrCodeValidationFailed, err.Error(), false, nil))
+			return
+		}
+		imported, total, ver, err := s.daemon.RuleStore().ImportRulesWithOptions(r.Context(), parsed, catalog.ImportOptions{
+			AllowOverwrite: req.AllowOverwrite,
+		})
+		if err != nil {
+			writeAPIError(w, v1.NewAPIError(v1.ErrCodeValidationFailed, err.Error(), false, nil))
+			return
+		}
+		s.daemon.Planner().InvalidateAll()
+		s.daemon.SyncProxyAllowlist()
+		s.daemon.RecordAudit("rules.import", "api", "ok", fmt.Sprintf("imported=%d total=%d version=%d", imported, total, ver), nil)
+		rulesSnap, groupsSnap, snapVer := s.daemon.RuleStore().Snapshot()
+		s.daemon.Bus().Publish("rules.updated", "", v1.RulesResponse{Version: snapVer, Rules: rulesSnap, Groups: groupsSnap})
+		writeJSON(w, http.StatusOK, v1.RuleImportResponse{Version: ver, Imported: imported, Total: total})
+	})
+	m.HandleFunc("GET /api/v1/rules/export", func(w http.ResponseWriter, r *http.Request) {
+		raw, err := s.daemon.RuleStore().ExportYAML()
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/yaml; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="networkhelper-rules.yaml"`)
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(raw)
+	})
+
+	// Config
+	m.HandleFunc("GET /api/v1/config", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.daemon.ConfigResponse())
+	})
+	m.HandleFunc("PATCH /api/v1/config", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		var req v1.ConfigPatchRequest
+		if err := decodeJSON(w, r, &req, 1<<20); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		resp, err := s.daemon.UpdateConfig(r.Context(), req)
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+	})
+
+	// Proxy
+	m.HandleFunc("GET /api/v1/proxy/status", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.daemon.ProxyStatus())
+	})
+	m.HandleFunc("POST /api/v1/proxy/start", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		if err := s.daemon.StartProxy(); err != nil {
+			s.daemon.RecordAudit("proxy.start", "api", "error", err.Error(), nil)
+			writeAPIError(w, err)
+			return
+		}
+		st := s.daemon.ProxyStatus()
+		s.daemon.RecordAudit("proxy.start", "api", "ok", st.Listen, nil)
+		writeJSON(w, http.StatusOK, st)
+	})
+	m.HandleFunc("POST /api/v1/proxy/stop", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		if err := s.daemon.StopProxy(r.Context()); err != nil {
+			s.daemon.RecordAudit("proxy.stop", "api", "error", err.Error(), nil)
+			writeAPIError(w, err)
+			return
+		}
+		s.daemon.RecordAudit("proxy.stop", "api", "ok", "stopped", nil)
+		writeJSON(w, http.StatusOK, s.daemon.ProxyStatus())
+	})
+	m.HandleFunc("POST /api/v1/proxy/restart", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		if err := s.daemon.RestartProxy(); err != nil {
+			s.daemon.RecordAudit("proxy.restart", "api", "error", err.Error(), nil)
+			writeAPIError(w, err)
+			return
+		}
+		st := s.daemon.ProxyStatus()
+		s.daemon.RecordAudit("proxy.restart", "api", "ok", st.Listen, nil)
+		writeJSON(w, http.StatusOK, st)
+	})
+
+	// CA & Trust
+	m.HandleFunc("GET /api/v1/ca/status", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.daemon.CAStatus(r.Context()))
+	})
+	m.HandleFunc("POST /api/v1/ca/init", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		st, err := s.daemon.CAInit(r.Context())
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
+	})
+	m.HandleFunc("POST /api/v1/ca/install", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		st, err := s.daemon.CAInstall(r.Context())
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
+	})
+	m.HandleFunc("POST /api/v1/ca/remove", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		st, err := s.daemon.CARemove(r.Context())
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
+	})
+	m.HandleFunc("POST /api/v1/ca/rotate", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		var req v1.CARotateRequest
+		if err := decodeJSON(w, r, &req, 64*1024); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		st, err := s.daemon.CARotate(r.Context(), req.ReinstallTrust)
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
+	})
+
+	// Redirect
+	m.HandleFunc("GET /api/v1/redirect/status", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.daemon.RedirectStatus(r.Context()))
+	})
+	m.HandleFunc("POST /api/v1/redirect/install", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		st, err := s.daemon.RedirectInstall(r.Context())
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
+	})
+	m.HandleFunc("POST /api/v1/redirect/remove", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		st, err := s.daemon.RedirectRemove(r.Context())
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
+	})
+
+	// Scheduler
+	m.HandleFunc("GET /api/v1/scheduler/status", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.daemon.Scheduler().Status())
+	})
+	m.HandleFunc("POST /api/v1/scheduler/start", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		var req v1.SchedulerStartRequest
+		if err := decodeJSON(w, r, &req, 64*1024); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		st, err := s.daemon.Scheduler().Start(req)
+		if err != nil {
+			s.daemon.RecordAudit("scheduler.start", "api", "error", err.Error(), nil)
+			writeAPIError(w, err)
+			return
+		}
+		s.daemon.RecordAudit("scheduler.start", "api", "ok", fmt.Sprintf("refresh=%ds health=%ds", st.RefreshIntervalSec, st.HealthCheckSec), nil)
+		writeJSON(w, http.StatusOK, st)
+	})
+	m.HandleFunc("POST /api/v1/scheduler/stop", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		st := s.daemon.Scheduler().Stop()
+		s.daemon.RecordAudit("scheduler.stop", "api", "ok", "stopped", nil)
+		writeJSON(w, http.StatusOK, st)
+	})
+
+	// Cloudflare
+	m.HandleFunc("GET /api/v1/cloudflare/status", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.daemon.CloudflareStatus())
+	})
+	m.HandleFunc("POST /api/v1/cloudflare/refresh", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		provider := strings.TrimSpace(r.URL.Query().Get("provider"))
+		st, err := s.daemon.CloudflareRefresh(r.Context(), provider)
+		if err != nil {
+			s.daemon.RecordAudit("cloudflare.refresh", "api", "error", err.Error(), nil)
+			writeAPIError(w, err)
+			return
+		}
+		outcome := "ok"
+		target := provider
+		if target == "" {
+			target = "all"
+		}
+		detail := fmt.Sprintf("provider=%s poolSize=%d origin=%s", target, st.PoolSize, st.Origin)
+		if st.LastError != "" {
+			outcome = "error"
+			detail = st.LastError
+		}
+		s.daemon.RecordAudit("cloudflare.refresh", "api", outcome, detail, nil)
+		writeJSON(w, http.StatusOK, st)
+	})
+
+	// Cloud Subscriptions
+	m.HandleFunc("GET /api/v1/subscriptions", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.daemon.Subscriptions().List())
+	})
+	m.HandleFunc("POST /api/v1/subscriptions", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		var sub v1.Subscription
+		if err := decodeJSON(w, r, &sub, 256*1024); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		resp, err := s.daemon.Subscriptions().Upsert(r.Context(), sub)
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+	})
+	m.HandleFunc("PATCH /api/v1/subscriptions/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		var patch v1.SubscriptionPatch
+		if err := decodeJSON(w, r, &patch, 256*1024); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		resp, err := s.daemon.Subscriptions().Patch(r.Context(), r.PathValue("id"), patch)
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+	})
+	m.HandleFunc("DELETE /api/v1/subscriptions/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		removeRules := !strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("removeRules")), "false")
+		resp, err := s.daemon.Subscriptions().Delete(r.Context(), r.PathValue("id"), removeRules)
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+	})
+	m.HandleFunc("POST /api/v1/subscriptions/{id}/preview", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		res, err := s.daemon.Subscriptions().Preview(r.Context(), r.PathValue("id"))
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+	m.HandleFunc("POST /api/v1/subscriptions/{id}/sync", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		var req v1.SubscriptionSyncRequest
+		if err := decodeJSON(w, r, &req, 64*1024); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		res, err := s.daemon.Subscriptions().SyncOne(r.Context(), r.PathValue("id"), req)
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+	m.HandleFunc("POST /api/v1/subscriptions/sync-all", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		var req v1.SubscriptionSyncRequest
+		if err := decodeJSON(w, r, &req, 64*1024); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		results, err := s.daemon.Subscriptions().SyncAll(r.Context(), req)
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, results)
+	})
+
+	// Scheduled IP-List Auto-Update
+	m.HandleFunc("GET /api/v1/ip-update/status", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.daemon.IPUpdater().Status())
+	})
+	m.HandleFunc("POST /api/v1/ip-update/start", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		st := s.daemon.IPUpdater().Start()
+		s.daemon.RecordAudit("ip_update.start", "api", "ok", fmt.Sprintf("running=%v", st.Running), nil)
+		writeJSON(w, http.StatusOK, st)
+	})
+	m.HandleFunc("POST /api/v1/ip-update/stop", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		st := s.daemon.IPUpdater().Stop()
+		s.daemon.RecordAudit("ip_update.stop", "api", "ok", "stopped", nil)
+		writeJSON(w, http.StatusOK, st)
+	})
+	m.HandleFunc("POST /api/v1/ip-update/run", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		st, err := s.daemon.IPUpdater().TriggerNow(r.Context())
+		if err != nil {
+			s.daemon.RecordAudit("ip_update.run", "api", "error", err.Error(), nil)
+			writeAPIError(w, err)
+			return
+		}
+		outcome := "ok"
+		detail := fmt.Sprintf("poolSize=%d total=%d", st.LastPoolSize, st.TotalAttempts)
+		if st.LastError != "" {
+			outcome = "error"
+			detail = st.LastError
+		}
+		s.daemon.RecordAudit("ip_update.run", "api", outcome, detail, nil)
+		writeJSON(w, http.StatusOK, st)
+	})
+
+	// Scheduled Speed Test
+	m.HandleFunc("GET /api/v1/speed-test/status", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.daemon.SpeedTestScheduler().Status())
+	})
+	m.HandleFunc("POST /api/v1/speed-test/start", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		st := s.daemon.SpeedTestScheduler().Start()
+		s.daemon.RecordAudit("speed_test.start", "api", "ok", fmt.Sprintf("running=%v interval=%ds", st.Running, st.IntervalSec), nil)
+		writeJSON(w, http.StatusOK, st)
+	})
+	m.HandleFunc("POST /api/v1/speed-test/stop", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		st := s.daemon.SpeedTestScheduler().Stop()
+		s.daemon.RecordAudit("speed_test.stop", "api", "ok", "stopped", nil)
+		writeJSON(w, http.StatusOK, st)
+	})
+	m.HandleFunc("POST /api/v1/speed-test/run", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		snap, err := s.daemon.SpeedTestScheduler().RunNow(r.Context())
+		if err != nil {
+			s.daemon.RecordAudit("speed_test.run", "api", "error", err.Error(), nil)
+			writeAPIError(w, err)
+			return
+		}
+		s.daemon.RecordAudit("speed_test.run", "api", "ok", fmt.Sprintf("jobId=%s", snap.JobID), nil)
+		writeJSON(w, http.StatusAccepted, snap)
+	})
+
+	// Locales, Doctor, Logs, Audit, Support Bundle, Metrics, Shutdown
+	m.HandleFunc("GET /api/v1/locales", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.daemon.Locales(r.URL.Query().Get("lang"), r.Header.Get("Accept-Language")))
+	})
+	m.HandleFunc("GET /api/v1/doctor", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.daemon.RunDoctorLocalized(r.Context(), r.URL.Query().Get("lang"), r.Header.Get("Accept-Language")))
+	})
+	m.HandleFunc("GET /api/v1/logs", func(w http.ResponseWriter, r *http.Request) {
+		level := strings.TrimSpace(r.URL.Query().Get("level"))
+		if level != "" {
+			if _, _, ok := runtime.ParseLogLevel(level); !ok {
+				writeAPIError(w, v1.NewAPIError(v1.ErrCodeValidationFailed, fmt.Sprintf("invalid level query parameter %q: expected debug, info, warn, or error", level), false, nil))
+				return
+			}
+		}
+		minLevel := strings.TrimSpace(r.URL.Query().Get("minLevel"))
+		if minLevel != "" {
+			if _, _, ok := runtime.ParseLogLevel(minLevel); !ok {
+				writeAPIError(w, v1.NewAPIError(v1.ErrCodeValidationFailed, fmt.Sprintf("invalid minLevel query parameter %q: expected debug, info, warn, or error", minLevel), false, nil))
+				return
+			}
+		}
+		limit, err := parseNonNegIntQuery(r.URL.Query().Get("limit"), "limit")
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		since, err := parseNonNegInt64Query(r.URL.Query().Get("sinceSeq"), "sinceSeq")
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		component := strings.TrimSpace(r.URL.Query().Get("component"))
+		search := strings.TrimSpace(r.URL.Query().Get("q"))
+		writeJSON(w, http.StatusOK, s.daemon.Logs().QueryFilter(runtime.LogFilter{
+			Level:     level,
+			MinLevel:  minLevel,
+			Component: component,
+			Search:    search,
+			Limit:     limit,
+			SinceSeq:  since,
+		}))
+	})
+	m.HandleFunc("DELETE /api/v1/logs", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		s.daemon.Logs().Clear()
+		s.daemon.RecordAudit("logs.clear", "api", "ok", "cleared in-memory log ring", nil)
+		writeJSON(w, http.StatusOK, map[string]bool{"cleared": true})
+	})
+	m.HandleFunc("GET /api/v1/audit", func(w http.ResponseWriter, r *http.Request) {
+		limit, err := parseNonNegIntQuery(r.URL.Query().Get("limit"), "limit")
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, s.daemon.AuditEntries(limit))
+	})
+	m.HandleFunc("GET /api/v1/support-bundle", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.daemon.SupportBundle(r.Context()))
+	})
+	m.HandleFunc("GET /api/v1/metrics", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(s.daemon.RenderMetrics(r.Context())))
+	})
+	m.HandleFunc("POST /api/v1/shutdown", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		s.daemon.RecordAudit("daemon.shutdown", "api", "ok", "graceful shutdown requested", nil)
+		writeJSON(w, http.StatusAccepted, map[string]string{"status": "shutting_down"})
+		s.daemon.TriggerShutdown()
+	})
+}
+
+func parseNonNegIntQuery(raw, name string) (int, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, nil
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v < 0 {
+		return 0, v1.NewAPIError(v1.ErrCodeValidationFailed, fmt.Sprintf("invalid %s query parameter: must be a non-negative integer", name), false, nil)
+	}
+	return v, nil
+}
+
+func parseNonNegInt64Query(raw, name string) (int64, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, nil
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v < 0 {
+		return 0, v1.NewAPIError(v1.ErrCodeValidationFailed, fmt.Sprintf("invalid %s query parameter: must be a non-negative integer", name), false, nil)
+	}
+	return v, nil
+}
+
+func canonicalProbeFingerprint(kind string, req v1.ProbeJobRequest) string {
+	ids := append([]string(nil), req.RuleIDs...)
+	sort.Strings(ids)
+	raw, _ := json.Marshal([]any{kind, ids, req.Fresh, req.WithSpeed})
+	return string(raw)
+}
+
+func (s *Server) handleStartProbe(w http.ResponseWriter, r *http.Request) {
+	if !s.checkMutationRate(w, r) {
+		return
+	}
+	var req v1.ProbeJobRequest
+	if err := decodeJSON(w, r, &req, 256*1024); err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	fp := canonicalProbeFingerprint("probe", req)
+	snap, err := s.daemon.Jobs().Start("probe", req.Source, req.RequestID, fp, func(ctx context.Context, rep runtime.JobReporter) (any, error) {
+		return s.daemon.EvaluateRules(ctx, req.RuleIDs, req.Fresh, req.WithSpeed, rep)
+	})
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, snap)
+}
+
+func (s *Server) handleStartPreview(w http.ResponseWriter, r *http.Request) {
+	if !s.checkMutationRate(w, r) {
+		return
+	}
+	var req v1.ProbeJobRequest
+	if err := decodeJSON(w, r, &req, 256*1024); err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	fp := canonicalProbeFingerprint("preview", req)
+	snap, err := s.daemon.Jobs().Start("preview", req.Source, req.RequestID, fp, func(ctx context.Context, rep runtime.JobReporter) (any, error) {
+		return s.daemon.BuildApplyPreview(ctx, req, rep)
+	})
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, snap)
+}
+
+func (s *Server) handleDirectApply(w http.ResponseWriter, r *http.Request) {
+	if !s.checkMutationRate(w, r) {
+		return
+	}
+	var req v1.ProbeJobRequest
+	if err := decodeJSON(w, r, &req, 256*1024); err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	fp := canonicalProbeFingerprint("apply", req)
+	snap, err := s.daemon.Jobs().Start("apply", req.Source, req.RequestID, fp, func(ctx context.Context, rep runtime.JobReporter) (any, error) {
+		return s.daemon.DirectApply(ctx, req, rep)
+	})
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, snap)
+}
+
+func (s *Server) handleStartHealth(w http.ResponseWriter, r *http.Request) {
+	if !s.checkMutationRate(w, r) {
+		return
+	}
+	var req struct {
+		RequestID string `json:"requestId"`
+		Source    string `json:"source"`
+	}
+	if err := decodeJSON(w, r, &req, 64*1024); err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	snap, err := s.daemon.Jobs().Start("health", req.Source, req.RequestID, "health", func(ctx context.Context, rep runtime.JobReporter) (any, error) {
+		return s.daemon.RunHealthCheck(ctx, rep)
+	})
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, snap)
+}
+
+func (s *Server) handleStartResolvers(w http.ResponseWriter, r *http.Request) {
+	if !s.checkMutationRate(w, r) {
+		return
+	}
+	var req v1.ResolverBenchRequest
+	if err := decodeJSON(w, r, &req, 64*1024); err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	fp := "resolvers|" + req.Domain
+	snap, err := s.daemon.Jobs().Start("resolvers", req.Source, req.RequestID, fp, func(ctx context.Context, rep runtime.JobReporter) (any, error) {
+		rep.Progress("resolvers", 0, 1, "Benchmarking upstream DNS resolvers")
+		res := s.daemon.BenchmarkResolvers(ctx, req.Domain)
+		rep.Progress("resolvers", 1, 1, "Completed")
+		return res, nil
+	})
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, snap)
+}
+
+func supportsFlush(w http.ResponseWriter) bool {
+	for w != nil {
+		if _, ok := w.(interface{ FlushError() error }); ok {
+			return true
+		}
+		if _, ok := w.(http.Flusher); ok {
+			return true
+		}
+		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return false
+		}
+		w = u.Unwrap()
+	}
+	return false
+}
+
+func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
+	if !supportsFlush(w) {
+		writeAPIError(w, v1.NewAPIError(v1.ErrCodeInternalError, "streaming unsupported", false, nil))
+		return
+	}
+
+	var afterSeq int64
+	if raw := strings.TrimSpace(r.URL.Query().Get("cursor")); raw != "" {
+		parsed, err := parseNonNegInt64Query(raw, "cursor")
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		afterSeq = parsed
+	} else if raw := strings.TrimSpace(r.Header.Get("Last-Event-ID")); raw != "" {
+		if parsed, err := strconv.ParseInt(raw, 10, 64); err == nil && parsed >= 0 {
+			afterSeq = parsed
+		}
+	}
+
+	backlog, gap, ch, unsub, err := s.daemon.Bus().Subscribe(afterSeq)
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	defer unsub()
+
+	rc := http.NewResponseController(w)
+	writeChunk := func(format string, args ...any) bool {
+		_ = rc.SetWriteDeadline(time.Now().Add(s.sseWriteTimeout))
+		_, werr := fmt.Fprintf(w, format, args...)
+		if werr == nil {
+			werr = rc.Flush()
+		}
+		_ = rc.SetWriteDeadline(time.Time{})
+		return werr == nil
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	if !writeChunk(": connected\n\n") {
+		return
+	}
+
+	writeEvent := func(ev v1.EventEnvelope) bool {
+		raw, err := json.Marshal(ev)
+		if err != nil {
+			return false
+		}
+		return writeChunk("id: %d\nevent: %s\ndata: %s\n\n", ev.Seq, ev.Type, raw)
+	}
+
+	if gap {
+		if !writeEvent(v1.EventEnvelope{
+			InstanceID: s.daemon.Bus().InstanceID(),
+			Generation: s.daemon.Bus().Generation(),
+			Seq:        s.daemon.Bus().Cursor(),
+			Type:       "resync_required",
+			Timestamp:  time.Now().UTC(),
+		}) {
+			return
+		}
+	} else {
+		for _, ev := range backlog {
+			if !writeEvent(ev) {
+				return
+			}
+		}
+	}
+
+	heartbeat := time.NewTicker(20 * time.Second)
+	defer heartbeat.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-heartbeat.C:
+			if !writeChunk(": heartbeat\n\n") {
+				return
+			}
+		case ev, open := <-ch:
+			if !open {
+				return
+			}
+			if !writeEvent(ev) {
+				return
+			}
+		}
+	}
+}

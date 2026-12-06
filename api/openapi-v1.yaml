@@ -1,0 +1,920 @@
+openapi: 3.1.0
+info:
+  title: NetworkHelper-Core Control API
+  version: "1.4.3"
+  description: >
+    Canonical machine-readable Control API v1 contract for NetworkHelper-Core.
+    All clients (NetworkHelper-Desktop, NetworkHelper-TUI, and CLI/automation tooling)
+    communicate strictly through this versioned HTTP/SSE/IPC contract.
+servers:
+  - url: http://127.0.0.1:35566
+    description: Local loopback Control API listener
+security:
+  - bearerAuth: []
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  schemas:
+    APIError:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string }
+        message: { type: string }
+        retryable: { type: boolean }
+        details: { type: object, additionalProperties: true }
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error: { $ref: "#/components/schemas/APIError" }
+    ModeConfig:
+      type: object
+      required: [hostsOptimize, sniGuard]
+      properties:
+        hostsOptimize: { type: boolean }
+        sniGuard: { type: boolean }
+    ModeStatus:
+      type: object
+      required: [hostsOptimize, sniGuard, effectiveMode]
+      properties:
+        hostsOptimize: { type: boolean }
+        sniGuard: { type: boolean }
+        effectiveMode:
+          type: string
+          enum: [hosts_optimize, sni_guard, combined, disabled]
+    LoggingConfig:
+      type: object
+      required: [level, fileEnabled, maxFileMB, maxBackups]
+      properties:
+        level: { type: string, enum: [debug, info, warn, error], default: info }
+        fileEnabled: { type: boolean, default: true }
+        maxFileMB: { type: integer, minimum: 1, maximum: 100, default: 10 }
+        maxBackups: { type: integer, minimum: 1, maximum: 20, default: 5 }
+    LoggingStatus:
+      type: object
+      required: [level, fileEnabled, fileSize, maxFileMB, maxBackups, ringCount, ringCap, totalLogged]
+      properties:
+        level: { type: string, enum: [debug, info, warn, error] }
+        fileEnabled: { type: boolean }
+        filePath: { type: string }
+        fileSize: { type: integer, format: int64 }
+        maxFileMB: { type: integer }
+        maxBackups: { type: integer }
+        ringCount: { type: integer }
+        ringCap: { type: integer }
+        totalLogged: { type: integer, format: int64 }
+        components:
+          type: array
+          items: { type: string }
+        lastError: { type: string }
+    Rule:
+      type: object
+      required: [id, name, group, enabled, domains]
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: "^[A-Za-z0-9._-]{1,64}$"
+        name: { type: string }
+        group: { type: string }
+        enabled: { type: boolean }
+        domains:
+          type: array
+          items: { type: string }
+        resolveDomains:
+          type: array
+          items: { type: string }
+        staticIPs:
+          type: array
+          items: { type: string }
+        port: { type: integer, minimum: 0, maximum: 65535 }
+        probeUrl: { type: string }
+        forceCloudflare: { type: boolean }
+        note: { type: string }
+        subscriptionId: { type: string }
+        builtin: { type: boolean }
+    Subscription:
+      type: object
+      required: [id, name, url, enabled, updateIntervalSec, autoApply]
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: "^[A-Za-z0-9._-]{1,64}$"
+        name: { type: string }
+        url: { type: string, format: uri }
+        enabled: { type: boolean }
+        updateIntervalSec: { type: integer, minimum: 0, maximum: 2592000 }
+        autoApply: { type: boolean }
+        groupPrefix: { type: string }
+        expectedSha256: { type: string }
+        ed25519PublicKey: { type: string }
+        signature: { type: string }
+        lastSyncAt: { type: string, format: date-time }
+        lastSuccessAt: { type: string, format: date-time }
+        nextSyncAt: { type: string, format: date-time }
+        lastAppliedAt: { type: string, format: date-time }
+        lastEtag: { type: string }
+        lastHash: { type: string }
+        ruleCount: { type: integer }
+        cachedCustomIps:
+          type: array
+          items: { type: string }
+        cachedIpFeeds:
+          type: array
+          items: { type: string, format: uri }
+        lastError: { type: string }
+    SubscriptionPreviewResult:
+      type: object
+      required: [subscriptionId, sha256, incomingRules, checkedAt]
+      properties:
+        subscriptionId: { type: string }
+        sha256: { type: string }
+        signatureValid: { type: boolean }
+        incomingRules: { type: integer }
+        addedIds: { type: array, items: { type: string } }
+        updatedIds: { type: array, items: { type: string } }
+        removedIds: { type: array, items: { type: string } }
+        customIpsCount: { type: integer }
+        checkedAt: { type: string, format: date-time }
+    IPAutoUpdateConfig:
+      type: object
+      properties:
+        enabled: { type: boolean }
+        intervalSec: { type: integer, minimum: 60, maximum: 604800 }
+        attemptsPerInterval: { type: integer, minimum: 1, maximum: 120 }
+        retryBackoffSec: { type: integer, minimum: 0, maximum: 3600 }
+        refreshCloudflarePool: { type: boolean }
+        probeOnUpdate: { type: boolean }
+        applyOnUpdate: { type: boolean }
+        customFeedUrls: { type: array, items: { type: string, format: uri } }
+    IPAutoUpdatePatch:
+      type: object
+      additionalProperties: false
+      description: Partial update for ipAutoUpdate; omitted fields are preserved unchanged.
+      properties:
+        enabled: { type: boolean }
+        intervalSec: { type: integer, minimum: 60, maximum: 604800 }
+        attemptsPerInterval: { type: integer, minimum: 1, maximum: 120 }
+        retryBackoffSec: { type: integer, minimum: 0, maximum: 3600 }
+        refreshCloudflarePool: { type: boolean }
+        probeOnUpdate: { type: boolean }
+        applyOnUpdate: { type: boolean }
+        customFeedUrls: { type: array, items: { type: string, format: uri } }
+    SpeedTestScheduleConfig:
+      type: object
+      properties:
+        enabled: { type: boolean }
+        intervalSec: { type: integer, minimum: 60, maximum: 86400 }
+        applyOnSuccess: { type: boolean }
+    SpeedTestSchedulePatch:
+      type: object
+      additionalProperties: false
+      description: Partial update for speedTestSchedule; omitted fields are preserved unchanged.
+      properties:
+        enabled: { type: boolean }
+        intervalSec: { type: integer, minimum: 0, maximum: 86400 }
+        applyOnSuccess: { type: boolean }
+    SpeedTestEvent:
+      type: object
+      required: [timestamp, kind, message]
+      properties:
+        timestamp: { type: string, format: date-time }
+        kind: { type: string, enum: [started, stopped, completed, error] }
+        avgKBps: { type: number }
+        maxKBps: { type: number }
+        tested: { type: integer }
+        message: { type: string }
+    SpeedTestScheduleStatus:
+      type: object
+      required: [running, enabled, intervalSec, applyOnSuccess, runCount]
+      properties:
+        running: { type: boolean }
+        enabled: { type: boolean }
+        intervalSec: { type: integer }
+        applyOnSuccess: { type: boolean }
+        runCount: { type: integer, format: int64 }
+        lastRunAt: { type: string, format: date-time }
+        nextRunAt: { type: string, format: date-time }
+        lastAvgKBps: { type: number }
+        lastMaxKBps: { type: number }
+        lastError: { type: string }
+        recentEvents:
+          type: array
+          items: { $ref: "#/components/schemas/SpeedTestEvent" }
+    HostsRawDocument:
+      type: object
+      required: [path, writable, digest, sizeBytes, content]
+      properties:
+        path: { type: string }
+        writable: { type: boolean }
+        digest: { type: string }
+        sizeBytes: { type: integer, format: int64 }
+        content: { type: string }
+    HostsRawWriteRequest:
+      type: object
+      additionalProperties: false
+      required: [content, expectedDigest]
+      properties:
+        content: { type: string }
+        expectedDigest:
+          type: string
+          description: SHA-256 digest of the existing hosts file (required when updating an existing hosts file).
+        createBackup: { type: boolean }
+        flushDns: { type: boolean }
+    ConfigPatchRequest:
+      type: object
+      additionalProperties: false
+      description: Explicit allowlisted configuration patch (full-struct overwrite is prohibited).
+      properties:
+        expectedVersion: { type: integer, format: int64 }
+        language: { type: string }
+        hostsOptimize: { type: boolean }
+        sniGuard: { type: boolean }
+        hostsMode: { type: string, enum: [ip, direct, loopback] }
+        loopbackIP: { type: string }
+        refreshIntervalSec: { type: integer, minimum: 0, maximum: 604800 }
+        healthCheckSec: { type: integer, minimum: 0, maximum: 604800 }
+        refreshOnStartup: { type: boolean }
+        autoStart: { type: boolean }
+        proxyEnabled: { type: boolean }
+        proxyListen: { type: string }
+        proxyHttpListen: { type: string }
+        proxySniMode: { type: string, enum: [auto, real, random, empty] }
+        proxyAllowAll: { type: boolean }
+        proxyAllowedDomains: { type: array, items: { type: string } }
+        controlAllowedOrigins: { type: array, items: { type: string } }
+        cloudflareOptimize: { type: boolean }
+        cloudflareCustomIPs: { type: array, items: { type: string } }
+        cdnCustomIPs:
+          type: object
+          additionalProperties:
+            type: array
+            items: { type: string }
+        cdnSources:
+          type: object
+          description: Optional per-provider HTTPS source URL overrides keyed by CDN provider ID.
+          additionalProperties:
+            type: string
+            format: uri
+        speedEnabled: { type: boolean }
+        preferFamily: { type: string, enum: [dual, ipv4, ipv6] }
+        ipAutoUpdate: { $ref: "#/components/schemas/IPAutoUpdatePatch" }
+        speedTestSchedule: { $ref: "#/components/schemas/SpeedTestSchedulePatch" }
+        logLevel: { type: string, enum: [debug, info, warn, error] }
+        logFileEnabled: { type: boolean }
+        logMaxFileMB: { type: integer, minimum: 1, maximum: 100 }
+        logMaxBackups: { type: integer, minimum: 1, maximum: 20 }
+    CDNProviderStatus:
+      type: object
+      required: [id, name, poolSize]
+      properties:
+        id: { type: string, enum: [cloudflare, fastly, cloudfront, akamai, gcore, bunny] }
+        name: { type: string }
+        source: { type: string }
+        origin: { type: string, enum: [remote, cache, builtin] }
+        poolSize: { type: integer }
+        customIps: { type: array, items: { type: string } }
+        sampleIps: { type: array, items: { type: string } }
+        updatedAt: { type: string, format: date-time }
+        lastError: { type: string }
+    CloudflarePoolStatus:
+      type: object
+      required: [enabled, source, origin, poolSize]
+      properties:
+        enabled: { type: boolean }
+        source: { type: string }
+        origin: { type: string, enum: [remote, cache, builtin, custom-only] }
+        poolSize: { type: integer }
+        customIps: { type: array, items: { type: string } }
+        sampleIps: { type: array, items: { type: string } }
+        providers:
+          type: array
+          items: { $ref: "#/components/schemas/CDNProviderStatus" }
+        updatedAt: { type: string, format: date-time }
+        lastError: { type: string }
+    HostsBackupInfo:
+      type: object
+      required: [id, createdAt, sizeBytes, entryCount]
+      properties:
+        id: { type: string }
+        createdAt: { type: string, format: date-time }
+        sizeBytes: { type: integer, format: int64 }
+        entryCount: { type: integer }
+    AuditEntry:
+      type: object
+      required: [timestamp, action, actor, outcome]
+      properties:
+        timestamp: { type: string, format: date-time }
+        action: { type: string }
+        actor: { type: string }
+        outcome: { type: string, enum: [ok, error, partial] }
+        detail: { type: string }
+        meta: { type: object, additionalProperties: true }
+    SSETicketResponse:
+      type: object
+      required: [ticket, expiresAt]
+      properties:
+        ticket: { type: string }
+        expiresAt: { type: string, format: date-time }
+    RuleImportRequest:
+      type: object
+      properties:
+        content: { type: string }
+        url: { type: string, format: uri }
+        expectedSha256: { type: string }
+        ed25519PublicKey: { type: string }
+        signature: { type: string }
+        allowOverwrite: { type: boolean }
+    RulesResponse:
+      type: object
+      required: [version, rules, groups]
+      properties:
+        version: { type: integer, format: int64 }
+        rules:
+          type: array
+          items: { $ref: "#/components/schemas/Rule" }
+        groups:
+          type: array
+          items:
+            type: object
+            required: [name, total, enabled]
+            properties:
+              name: { type: string }
+              total: { type: integer }
+              enabled: { type: integer }
+paths:
+  /api/v1/healthz:
+    get:
+      summary: Unauthenticated liveness probe
+      security: []
+      responses:
+        "200": { description: Core is alive }
+  /api/v1/info:
+    get:
+      summary: Core runtime identity, protocol version, capabilities, and paths
+      responses:
+        "200": { description: Core info snapshot }
+  /api/v1/snapshot:
+    get:
+      summary: Complete atomic state projection (secrets redacted)
+      responses:
+        "200": { description: Full operational snapshot }
+  /api/v1/events/ticket:
+    post:
+      summary: Mint a single-use short-lived SSE stream ticket (30s TTL)
+      responses:
+        "200": { description: Issued SSE ticket }
+        "429": { description: Rate limited or active SSE ticket cap reached }
+  /api/v1/events:
+    get:
+      summary: Server-Sent Events live stream (Bearer header or single-use ?ticket=)
+      parameters:
+        - name: cursor
+          in: query
+          schema: { type: integer, format: int64, minimum: 0 }
+        - name: ticket
+          in: query
+          schema: { type: string }
+      responses:
+        "200": { description: text/event-stream }
+        "409": { description: Maximum concurrent SSE subscribers reached (JOB_BUSY) }
+        "429": { description: Too many failed authentication attempts (RATE_LIMITED) }
+  /api/v1/config:
+    get:
+      summary: Get current versioned config (control.secret redacted)
+      responses:
+        "200": { description: ConfigResponse }
+    patch:
+      summary: Apply allowlisted partial config update with optimistic locking
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ConfigPatchRequest" }
+      responses:
+        "200": { description: Updated ConfigResponse }
+        "400": { description: Validation failed (invalid IP, colliding provider key, or malformed setting) }
+        "409": { description: Version conflict or SNI Proxy failed to bind under SNI Guard }
+        "429": { description: Rate limited }
+  /api/v1/rules:
+    get:
+      summary: List effective rules and groups
+      responses:
+        "200": { description: RulesResponse }
+    post:
+      summary: Upsert custom rule or overlay
+      responses:
+        "200": { description: RulesResponse }
+        "429": { description: Rate limited }
+  /api/v1/rules/{id}:
+    patch:
+      summary: Patch a rule by ID
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: RulesResponse }
+        "429": { description: Rate limited }
+    delete:
+      summary: Delete or tombstone a rule by ID
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: RulesResponse }
+        "429": { description: Rate limited }
+  /api/v1/rules/group-toggle:
+    post:
+      summary: Toggle all rules belonging to a group (or pass group="*" to toggle all rules atomically)
+      responses:
+        "200": { description: GroupToggleResponse }
+        "429": { description: Rate limited }
+  /api/v1/rules/import:
+    post:
+      summary: Import YAML/JSON rule pack from inline text or SSRF-checked URL
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RuleImportRequest" }
+      responses:
+        "200": { description: RuleImportResponse }
+        "429": { description: Rate limited }
+  /api/v1/rules/export:
+    get:
+      summary: Export rules catalog as YAML
+      responses:
+        "200":
+          description: YAML rule catalog
+          content:
+            application/yaml; charset=utf-8:
+              schema: { type: string }
+  /api/v1/subscriptions:
+    get:
+      summary: List configured cloud acceleration subscriptions
+      responses:
+        "200": { description: SubscriptionsResponse }
+    post:
+      summary: Create or update a cloud acceleration subscription
+      responses:
+        "200": { description: SubscriptionsResponse }
+        "409": { description: Subscription sync in progress (JOB_BUSY) }
+        "429": { description: Rate limited }
+  /api/v1/subscriptions/{id}:
+    patch:
+      summary: Partially update a subscription (URL, interval, SHA-256, Ed25519 key, enabled)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: SubscriptionsResponse }
+        "409": { description: Subscription sync in progress (JOB_BUSY) }
+        "429": { description: Rate limited }
+    delete:
+      summary: Delete a subscription and optionally remove its owned rules
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: removeRules
+          in: query
+          schema: { type: boolean, default: true }
+      responses:
+        "200": { description: SubscriptionsResponse }
+        "409": { description: Subscription sync in progress (JOB_BUSY) }
+        "429": { description: Rate limited }
+  /api/v1/subscriptions/{id}/preview:
+    post:
+      summary: Dry-run pull and cryptographic verification of a cloud subscription
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: SubscriptionPreviewResult }
+        "429": { description: Rate limited }
+  /api/v1/subscriptions/{id}/sync:
+    post:
+      summary: Pull, verify, reconcile, and optionally apply a cloud subscription
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: SubscriptionSyncResult }
+        "409": { description: Subscription sync or mutation already in progress (JOB_BUSY) }
+        "429": { description: Rate limited }
+  /api/v1/subscriptions/sync-all:
+    post:
+      summary: Synchronize all enabled cloud subscriptions sequentially
+      responses:
+        "200": { description: Array of SubscriptionSyncResult }
+        "429": { description: Rate limited }
+  /api/v1/jobs:
+    get:
+      summary: List active and recent background jobs
+      responses:
+        "200": { description: Array of JobSnapshot }
+  /api/v1/jobs/{id}:
+    get:
+      summary: Inspect job status and report
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: JobSnapshot }
+  /api/v1/jobs/{id}/cancel:
+    post:
+      summary: Cancel a running job
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: JobSnapshot }
+        "429": { description: Rate limited }
+  /api/v1/jobs/probe:
+    post:
+      summary: Launch async probe job
+      responses:
+        "202": { description: JobSnapshot }
+        "409": { description: Active job already running (JOB_BUSY) or requestId conflict }
+        "429": { description: Rate limited }
+  /api/v1/jobs/health:
+    post:
+      summary: Launch async hosts health check job
+      responses:
+        "202": { description: JobSnapshot }
+        "409": { description: Active job already running (JOB_BUSY) or requestId conflict }
+        "429": { description: Rate limited }
+  /api/v1/jobs/resolvers:
+    post:
+      summary: Launch async DNS resolver benchmark job
+      responses:
+        "202": { description: JobSnapshot }
+        "409": { description: Active job already running (JOB_BUSY) or requestId conflict }
+        "429": { description: Rate limited }
+  /api/v1/apply/previews:
+    post:
+      summary: Generate an immutable preview plan before modifying hosts
+      responses:
+        "202": { description: JobSnapshot }
+        "409": { description: Active job already running (JOB_BUSY) or requestId conflict }
+        "429": { description: Rate limited }
+  /api/v1/apply/previews/{planId}:
+    get:
+      summary: Retrieve a pending preview plan
+      parameters:
+        - name: planId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: ApplyPlan }
+  /api/v1/apply/previews/{planId}/commit:
+    post:
+      summary: Atomically commit a single-use preview plan to hosts
+      parameters:
+        - name: planId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: ApplyOutcome }
+        "409": { description: Plan conflict, version drift, or proxy not ready }
+        "410": { description: Preview plan expired or already consumed }
+        "429": { description: Rate limited }
+  /api/v1/hosts/apply:
+    post:
+      summary: Probe and apply directly (serialized via MutationCoordinator)
+      responses:
+        "202": { description: JobSnapshot }
+        "409": { description: Active job already running (JOB_BUSY) or plan conflict }
+        "429": { description: Rate limited }
+  /api/v1/hosts/raw:
+    get:
+      summary: Read raw system hosts file content and digest for manual editing
+      responses:
+        "200":
+          description: HostsRawDocument
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/HostsRawDocument" }
+        "403": { description: Hosts file not readable (HOSTS_PERMISSION_DENIED) }
+    put:
+      summary: Validate syntax and managed markers and atomically write raw hosts file content with required optimistic digest check
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/HostsRawWriteRequest" }
+      responses:
+        "200": { description: "ApplyOutcome (action=manual)" }
+        "400": { description: Hosts syntax error, malformed managed block markers, or missing expectedDigest for an existing hosts file (VALIDATION_FAILED) }
+        "403": { description: Hosts file not writable (HOSTS_PERMISSION_DENIED) }
+        "409": { description: Hosts file changed externally since read (VERSION_CONFLICT) }
+        "429": { description: Rate limited }
+  /api/v1/hosts/backups:
+    get:
+      summary: List timestamped hosts backups available for point-in-time rollback
+      responses:
+        "200": { description: Array of HostsBackupInfo }
+  /api/v1/hosts/restore:
+    post:
+      summary: Remove managed block or restore latest hosts backup
+      responses:
+        "200": { description: ApplyOutcome }
+        "429": { description: Rate limited }
+  /api/v1/hosts/restore/{backupId}:
+    post:
+      summary: Restore a specific retained timestamped hosts backup
+      parameters:
+        - name: backupId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: ApplyOutcome }
+        "429": { description: Rate limited }
+  /api/v1/proxy/status:
+    get:
+      summary: Inspect local anti-SNI reverse proxy status
+      responses:
+        "200": { description: ProxyStatus }
+  /api/v1/proxy/start:
+    post:
+      summary: Start local anti-SNI reverse proxy
+      responses:
+        "200": { description: ProxyStatus }
+        "429": { description: Rate limited }
+  /api/v1/proxy/stop:
+    post:
+      summary: Stop local anti-SNI reverse proxy
+      responses:
+        "200": { description: ProxyStatus }
+        "400": { description: Rejected while SNI Guard mode is active (VALIDATION_FAILED) }
+        "429": { description: Rate limited }
+  /api/v1/proxy/restart:
+    post:
+      summary: Restart local anti-SNI reverse proxy
+      responses:
+        "200": { description: ProxyStatus }
+        "429": { description: Rate limited }
+  /api/v1/ca/status:
+    get:
+      summary: Inspect local Root CA and OS trust status
+      responses:
+        "200": { description: CAStatus }
+  /api/v1/ca/init:
+    post:
+      summary: Generate local Root CA keypair inside dataDir/ca
+      responses:
+        "200": { description: CAStatus }
+        "429": { description: Rate limited }
+  /api/v1/ca/install:
+    post:
+      summary: Install local Root CA into OS trust store
+      responses:
+        "200": { description: CAStatus }
+        "429": { description: Rate limited }
+  /api/v1/ca/remove:
+    post:
+      summary: Remove local Root CA from OS trust store
+      responses:
+        "200": { description: CAStatus }
+        "429": { description: Rate limited }
+  /api/v1/ca/rotate:
+    post:
+      summary: Rotate local Root CA keypair and optionally reinstall OS trust
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reinstallTrust: { type: boolean }
+      responses:
+        "200": { description: CAStatus }
+        "429": { description: Rate limited }
+  /api/v1/redirect/status:
+    get:
+      summary: Inspect loopback port-443 NAT redirect status
+      responses:
+        "200": { description: RedirectStatus }
+  /api/v1/redirect/install:
+    post:
+      summary: Install Linux loopback port-443 NAT redirect (iptables/ip6tables/nftables)
+      responses:
+        "200": { description: RedirectStatus }
+        "429": { description: Rate limited }
+        "501": { description: Unsupported platform (UNSUPPORTED_PLATFORM) }
+  /api/v1/redirect/remove:
+    post:
+      summary: Remove Linux loopback port-443 NAT redirect
+      responses:
+        "200": { description: RedirectStatus }
+        "429": { description: Rate limited }
+        "501": { description: Unsupported platform (UNSUPPORTED_PLATFORM) }
+  /api/v1/scheduler/status:
+    get:
+      summary: Inspect background refresh and health scheduler status
+      responses:
+        "200": { description: SchedulerStatus }
+  /api/v1/scheduler/start:
+    post:
+      summary: Start background refresh and health scheduler
+      responses:
+        "200": { description: SchedulerStatus }
+        "429": { description: Rate limited }
+  /api/v1/scheduler/stop:
+    post:
+      summary: Stop background scheduler
+      responses:
+        "200": { description: SchedulerStatus }
+        "429": { description: Rate limited }
+  /api/v1/cloudflare/status:
+    get:
+      summary: Inspect multi-provider CDN and Cloudflare edge IP pool status
+      responses:
+        "200":
+          description: CloudflarePoolStatus
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CloudflarePoolStatus" }
+  /api/v1/cloudflare/refresh:
+    post:
+      summary: Force refresh of public CDN edge IP pools (all public providers or a single ?provider=<id>; emits cloudflare.updated SSE event)
+      parameters:
+        - name: provider
+          in: query
+          required: false
+          schema: { type: string, enum: [cloudflare, fastly, cloudfront, akamai, gcore, bunny] }
+      responses:
+        "200":
+          description: CloudflarePoolStatus
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CloudflarePoolStatus" }
+        "400": { description: Unknown CDN provider ID (VALIDATION_FAILED) }
+        "429": { description: Rate limited }
+  /api/v1/ip-update/status:
+    get:
+      summary: Inspect scheduled IP-list auto-update telemetry
+      responses:
+        "200": { description: IPAutoUpdateStatus }
+  /api/v1/ip-update/start:
+    post:
+      summary: Start scheduled IP-list auto-updater
+      responses:
+        "200": { description: IPAutoUpdateStatus }
+        "429": { description: Rate limited }
+  /api/v1/ip-update/stop:
+    post:
+      summary: Stop scheduled IP-list auto-updater
+      responses:
+        "200": { description: IPAutoUpdateStatus }
+        "429": { description: Rate limited }
+  /api/v1/ip-update/run:
+    post:
+      summary: Trigger one immediate IP-list update/probe attempt
+      responses:
+        "200": { description: IPAutoUpdateStatus }
+        "409": { description: IP auto-update attempt already in progress (JOB_BUSY) }
+        "429": { description: Rate limited }
+  /api/v1/speed-test/status:
+    get:
+      summary: Inspect scheduled speed test status, telemetry, and recent events
+      responses:
+        "200":
+          description: SpeedTestScheduleStatus
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SpeedTestScheduleStatus" }
+  /api/v1/speed-test/start:
+    post:
+      summary: Start periodic scheduled speed test background loop
+      responses:
+        "200":
+          description: SpeedTestScheduleStatus
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SpeedTestScheduleStatus" }
+        "429": { description: Rate limited }
+  /api/v1/speed-test/stop:
+    post:
+      summary: Stop periodic scheduled speed test background loop
+      responses:
+        "200":
+          description: SpeedTestScheduleStatus
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SpeedTestScheduleStatus" }
+        "429": { description: Rate limited }
+  /api/v1/speed-test/run:
+    post:
+      summary: Start an immediate async speed-test job (emits speedtest.event on completion)
+      responses:
+        "202": { description: JobSnapshot }
+        "409": { description: Another control-plane job is already running (JOB_BUSY) }
+        "429": { description: Rate limited }
+  /api/v1/locales:
+    get:
+      summary: List supported BCP-47 locales and active locale
+      parameters:
+        - name: lang
+          in: query
+          schema: { type: string }
+      responses:
+        "200": { description: LocalesResponse }
+  /api/v1/doctor:
+    get:
+      summary: Run localized read-only system diagnostics
+      parameters:
+        - name: lang
+          in: query
+          schema: { type: string }
+      responses:
+        "200": { description: DoctorReport }
+  /api/v1/logs:
+    get:
+      summary: Query recent structured daemon logs with level, severity threshold, component, and search filters
+      parameters:
+        - name: level
+          in: query
+          schema: { type: string, enum: [debug, info, warn, error] }
+        - name: minLevel
+          in: query
+          schema: { type: string, enum: [debug, info, warn, error] }
+        - name: component
+          in: query
+          schema: { type: string }
+        - name: q
+          in: query
+          description: Case-insensitive substring match against message, component, and formatted fields
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 0, maximum: 2000 }
+        - name: sinceSeq
+          in: query
+          schema: { type: integer, format: int64, minimum: 0 }
+      responses:
+        "200": { description: Array of LogEntry }
+        "400": { description: Invalid level, minLevel, limit, or sinceSeq query parameter (VALIDATION_FAILED) }
+    delete:
+      summary: Clear the in-memory structured daemon log ring buffer
+      responses:
+        "200":
+          description: Log ring cleared
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [cleared]
+                properties:
+                  cleared: { type: boolean }
+        "429": { description: Rate limited }
+  /api/v1/audit:
+    get:
+      summary: Query recent structured privileged audit log entries
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 0 }
+      responses:
+        "200": { description: Array of AuditEntry }
+  /api/v1/support-bundle:
+    get:
+      summary: Export secret-redacted diagnostic support bundle
+      responses:
+        "200": { description: Redacted JSON support bundle }
+  /api/v1/metrics:
+    get:
+      summary: Prometheus / OpenMetrics exposition endpoint
+      responses:
+        "200": { description: text/plain OpenMetrics }
+  /api/v1/shutdown:
+    post:
+      summary: Trigger graceful Core daemon shutdown
+      responses:
+        "202": { description: Shutdown accepted }
+        "429": { description: Rate limited }

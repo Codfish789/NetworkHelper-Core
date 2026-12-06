@@ -1,0 +1,52 @@
+# NetworkHelper-Core Architecture
+
+`NetworkHelper-Core` is the headless core daemon of NetworkHelper. It owns all networking, probing, DNS resolution, hosts transaction management, local TLS reverse proxying, CA/trust management, scheduling, and state persistence, while exposing a strict versioned Control Plane API (`v1`) to decoupled clients (`NetworkHelper-Desktop`, `NetworkHelper-TUI`, and automation scripts).
+
+## Operating Modes
+
+- **Hosts Optimize (`hosts_optimize`)**: Probes candidates and writes the fastest verified IP directly into the managed hosts block.
+- **SNI Guard (`sni_guard`)**: Performs anti-SNI blocking only via the local loopback TLS proxy without latency probing or upstream IP optimization.
+- **Combined (`combined`)**: Runs latency optimization with SNI-evasion TLS verification to populate ranked upstream edge IPs, then serves traffic through the local anti-SNI proxy over those fastest IPs.
+
+## Layered Dependency Graph (Strictly Acyclic)
+
+```
+cmd/networkhelper-core        Composition root & headless daemon flags
+        │
+        ▼
+internal/control              HTTP/1.1 + SSE Control API v1 over Loopback/UDS/NamedPipe
+        │
+        ▼
+internal/runtime              Daemon facade, Job orchestrator, Preview planner,
+        │                     Pipeline, Scheduler, EventBus, LogRing, Doctor
+        ├──► internal/dns/{wire,resolver}   RFC 1035 codec + DoH/DoT/UDP/System cascade
+        ├──► internal/netprobe              TCP/ICMP/TLS/SNI/Throughput/Scorer/Multi-CDN pools
+        ├──► internal/hosts                 Managed marker blocks, backups, multi-OS DNS flush
+        ├──► internal/proxy                 Loopback MITM proxy, SNI evasion, CA rotation, OS/NSS trust
+        ├──► internal/redirect              Linux loopback port redirection (nftables/iptables)
+        ├──► internal/catalog               Embedded declarative builtin.yaml + patch/pack/subscription store
+        ├──► internal/audit                 Private JSONL privileged operational audit logger
+        ├──► internal/redact                Recursive secret & credential scrubber for logs/audit/bundles
+        ├──► internal/i18n                  Embedded BCP-47 localization catalogs
+        ├──► internal/netguard              Outbound HTTPS-only SSRF guard & RFC 1035 hostname validator
+        └──► internal/config                YAML config, validation, hot-reload snapshots
+                │
+                ▼
+        internal/storage/{lock,atomic,state}  OS file locks, atomic writes, versioned state
+        internal/platform                     Cross-platform IPC, subprocess hiding, instance lock
+        pkg/api/v1                            Shared versioned API DTOs, errors, Go Client SDK
+```
+
+## Key Design Invariants
+
+1. **Zero UI Dependencies**: No GUI, tray, TUI, browser launcher, or web frontend assets exist anywhere in this repository.
+2. **Safety Gates Before Side Effects**:
+   - Loopback hosts mode requires an active, up-to-date proxy listener.
+   - SNI-blocked rules never pollute the hosts file with broken IPs.
+   - Preview plans bind `configVersion`, `rulesVersion`, and `hostsDigest` and are validated inside the OS hosts file lock before writing.
+3. **Pure-Go Cross-Platform Compilation**: `CGO_ENABLED=0` builds cleanly across `linux`, `windows`, and `darwin` (`amd64` / `arm64`).
+4. **Concurrency & Resource Budgets**:
+   - Global semaphore bounds probe concurrency.
+   - Singleflight deduplicates concurrent DNS lookups.
+   - Proxy enforces `maxConnections`, idle timeouts, strict HTTP/1.x header budgets, and bounded 512-entry LRU leaf cert cache.
+   - Ring-buffered event bus and logs never block workers on slow consumers.

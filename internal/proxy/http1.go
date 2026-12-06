@@ -1,0 +1,429 @@
+package proxy
+
+import (
+	"bufio"
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+)
+
+func (s *Server) handleHTTPS(gen *proxyGeneration, client net.Conn) {
+	start := time.Now()
+	_ = client.SetReadDeadline(time.Now().Add(10 * time.Second))
+	sni, replay, err := PeekClientHelloSNI(client)
+	_ = client.SetReadDeadline(time.Time{})
+	if err != nil {
+		return
+	}
+	wrapped := &prefixConn{Conn: client, prefix: replay}
+
+	if sni == "" {
+		// Fail closed: no valid SNI means allowlist cannot evaluate target.
+		s.setLastError("rejected TLS connection without valid SNI")
+		s.emitLog("warn", "Rejected TLS connection without valid SNI", map[string]any{
+			"sniMode":    gen.sniMode,
+			"outcome":    "rejected_no_sni",
+			"durationMs": time.Since(start).Milliseconds(),
+		})
+		return
+	}
+
+	if !s.currentAllowlist().Allowed(sni) {
+		// Not in allowlist -> pure raw TCP tunnel passthrough without TLS termination or cert signing.
+		s.tunneledConns.Add(1)
+		upConn, upIP, err := s.dialUpstreamTCP(gen.ctx, sni, s.upstreamPort)
+		if err != nil {
+			s.setLastError(fmt.Sprintf("tunnel %s failed: %v", sni, err))
+			s.emitLog("warn", fmt.Sprintf("HTTPS tunnel dial failed for %s", sni), map[string]any{
+				"host":       sni,
+				"sniMode":    "passthrough",
+				"outcome":    "tunnel_dial_failed",
+				"durationMs": time.Since(start).Milliseconds(),
+				"error":      err.Error(),
+			})
+			return
+		}
+		trackedUp, closeUp := s.trackUpstream(gen, upConn)
+		defer closeUp()
+		bidirectionalCopy(wrapped, trackedUp)
+		s.emitLog("debug", fmt.Sprintf("HTTPS tunnel completed for %s", sni), map[string]any{
+			"host":       sni,
+			"upstream":   upIP,
+			"sniMode":    "passthrough",
+			"outcome":    "tunneled",
+			"durationMs": time.Since(start).Milliseconds(),
+		})
+		return
+	}
+
+	tlsConn := tls.Server(wrapped, &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		NextProtos: []string{"http/1.1"},
+		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			if hello.ServerName != "" && !strings.EqualFold(hello.ServerName, sni) {
+				return nil, fmt.Errorf("SNI mismatch: %q != %q", hello.ServerName, sni)
+			}
+			return gen.leafCache.CertificateFor(sni)
+		},
+	})
+	hsCtx, cancel := context.WithTimeout(gen.ctx, 15*time.Second)
+	err = tlsConn.HandshakeContext(hsCtx)
+	cancel()
+	if err != nil {
+		s.setLastError(fmt.Sprintf("client TLS handshake for %s: %v", sni, err))
+		s.emitLog("warn", fmt.Sprintf("Client TLS handshake failed for %s", sni), map[string]any{
+			"host":       sni,
+			"sniMode":    gen.sniMode,
+			"outcome":    "client_tls_failed",
+			"durationMs": time.Since(start).Milliseconds(),
+			"error":      err.Error(),
+		})
+		return
+	}
+	defer tlsConn.Close()
+
+	br := bufio.NewReaderSize(tlsConn, 16*1024)
+	_ = tlsConn.SetReadDeadline(time.Now().Add(httpHeaderReadBudget))
+	peek, err := peekHTTPPrefix(br)
+	_ = tlsConn.SetReadDeadline(time.Time{})
+	if err != nil || len(peek) == 0 {
+		return
+	}
+	// Reject leading CRLF / HTTP/2 cleartext preface smuggling on ALPN-negotiated HTTP/1.1 connections.
+	if isLeadingCRLFOrHTTP2Preface(peek) {
+		_, _ = io.WriteString(tlsConn, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+		return
+	}
+
+	isHTTP := LooksLikeHTTP(peek) || (len(peek) >= maxHTTPMethodPeek && isAllRFC9110TokenChars(peek))
+	if !isHTTP {
+		// If the client explicitly negotiated ALPN http/1.1, never fall through to raw TLS bridging.
+		if tlsConn.ConnectionState().NegotiatedProtocol == "http/1.1" {
+			_, _ = io.WriteString(tlsConn, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+			return
+		}
+		// Non-HTTP protocol over TLS -> establish upstream TLS and raw-bridge bytes.
+		upTLS, upIP, usedMode, err := s.dialUpstreamTLSInfo(gen, gen.ctx, sni, s.upstreamPort, nil)
+		if err != nil {
+			s.setLastError(fmt.Sprintf("upstream raw TLS for %s: %v", sni, err))
+			s.emitLog("warn", fmt.Sprintf("Upstream raw TLS failed for %s", sni), map[string]any{
+				"host":       sni,
+				"sniMode":    gen.sniMode,
+				"outcome":    "upstream_tls_failed",
+				"durationMs": time.Since(start).Milliseconds(),
+				"error":      err.Error(),
+			})
+			return
+		}
+		trackedUp, closeUp := s.trackUpstream(gen, upTLS)
+		defer closeUp()
+		bidirectionalCopy(&bufferedConn{Conn: tlsConn, br: br}, trackedUp)
+		s.emitLog("debug", fmt.Sprintf("Raw TLS bridge completed for %s", sni), map[string]any{
+			"host":       sni,
+			"upstream":   upIP,
+			"sniMode":    usedMode,
+			"outcome":    "tls_bridged",
+			"durationMs": time.Since(start).Milliseconds(),
+		})
+		return
+	}
+
+	s.serveHTTP1OverConn(gen, tlsConn, br, sni, "https")
+}
+
+func isAllRFC9110TokenChars(b []byte) bool {
+	if len(b) == 0 {
+		return false
+	}
+	for _, c := range b {
+		if !isRFC9110TokenChar(c) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) handlePlainHTTP(gen *proxyGeneration, client net.Conn) {
+	br := bufio.NewReaderSize(client, 16*1024)
+	s.serveHTTP1OverConn(gen, client, br, "", "http")
+}
+
+func (s *Server) serveHTTP1OverConn(gen *proxyGeneration, conn net.Conn, br *bufio.Reader, tlsSNI, scheme string) {
+	for {
+		if gen.ctx.Err() != nil {
+			return
+		}
+		// Enforce bounded total HTTP request-header read budget to prevent Slowloris slot exhaustion.
+		_ = conn.SetReadDeadline(time.Now().Add(httpHeaderReadBudget))
+		req, err := ReadBoundedHTTPRequest(br)
+		_ = conn.SetReadDeadline(time.Time{})
+		if err != nil {
+			if errors.Is(err, ErrHeaderBudgetExceeded) {
+				_, _ = io.WriteString(conn, "HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+			} else if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+				var ne net.Error
+				if !errors.As(err, &ne) || !ne.Timeout() {
+					_, _ = io.WriteString(conn, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+				}
+			}
+			return
+		}
+		if strings.EqualFold(req.Method, http.MethodConnect) {
+			_, _ = io.WriteString(conn, "HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+			return
+		}
+		if req.URL != nil && req.URL.Opaque != "" {
+			_, _ = io.WriteString(conn, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+			return
+		}
+
+		host := cleanHost(req.Host)
+		if host == "" {
+			host = tlsSNI
+		}
+		if scheme == "https" {
+			s.httpsRequests.Add(1)
+			// Enforce TLS SNI == HTTP Host parity so clients cannot smuggle non-allowlisted
+			// targets over an allowlisted TLS session.
+			if tlsSNI != "" && !strings.EqualFold(host, tlsSNI) {
+				s.emitLog("debug", fmt.Sprintf("Rejected misdirected request for %s (sni=%s)", host, tlsSNI), map[string]any{
+					"host":    host,
+					"sniMode": gen.sniMode,
+					"outcome": "misdirected",
+				})
+				_, _ = io.WriteString(conn, "HTTP/1.1 421 Misdirected Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+				return
+			}
+			if !s.currentAllowlist().Allowed(host) {
+				s.emitLog("debug", fmt.Sprintf("Blocked non-allowlisted HTTPS host %s", host), map[string]any{
+					"host":    host,
+					"sniMode": gen.sniMode,
+					"outcome": "forbidden",
+				})
+				_, _ = io.WriteString(conn, "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+				return
+			}
+		} else {
+			s.httpRequests.Add(1)
+			if !s.currentAllowlist().Allowed(host) {
+				s.emitLog("debug", fmt.Sprintf("Blocked non-allowlisted HTTP host %s", host), map[string]any{
+					"host":    host,
+					"sniMode": gen.sniMode,
+					"outcome": "forbidden",
+				})
+				_, _ = io.WriteString(conn, "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+				return
+			}
+		}
+
+		// WebSocket upgrade: require BOTH Connection: upgrade AND Upgrade: websocket,
+		// and verify upstream actually returns HTTP 101 before raw bridging.
+		if hasConnectionToken(req.Header, "upgrade") && strings.EqualFold(strings.TrimSpace(req.Header.Get("Upgrade")), "websocket") {
+			s.proxyUpgrade(gen, conn, br, req, host, scheme)
+			return
+		}
+
+		// Satisfy Expect: 100-continue before sending to upstream so clients don't deadlock waiting.
+		if strings.EqualFold(strings.TrimSpace(req.Header.Get("Expect")), "100-continue") {
+			if _, werr := io.WriteString(conn, "HTTP/1.1 100 Continue\r\n\r\n"); werr != nil {
+				return
+			}
+			req.Header.Del("Expect")
+		}
+
+		tr := s.transportForHost(gen, host, scheme)
+		outReq := req.Clone(gen.ctx)
+		outReq.RequestURI = ""
+		outReq.URL.Scheme = scheme
+		outReq.URL.Host = host
+		outReq.URL.Opaque = ""
+		outReq.URL.User = nil
+		if req.Host != "" {
+			outReq.Host = req.Host
+		}
+		stripHopByHopHeaders(outReq.Header)
+
+		reqStart := time.Now()
+		resp, err := tr.RoundTrip(outReq)
+		if err != nil {
+			s.setLastError(fmt.Sprintf("upstream %s %s: %v", scheme, host, err))
+			s.emitLog("warn", fmt.Sprintf("Upstream %s request failed for %s", scheme, host), map[string]any{
+				"host":       host,
+				"scheme":     scheme,
+				"sniMode":    gen.sniMode,
+				"outcome":    "upstream_error",
+				"durationMs": time.Since(reqStart).Milliseconds(),
+				"error":      err.Error(),
+			})
+			_, _ = io.WriteString(conn, "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+			return
+		}
+
+		upstreamIP := ""
+		if v, ok := gen.lastHostIP.Load(host); ok {
+			upstreamIP, _ = v.(string)
+		}
+		s.emitLog("debug", fmt.Sprintf("Proxied %s %s -> %d", req.Method, host, resp.StatusCode), map[string]any{
+			"host":       host,
+			"method":     req.Method,
+			"scheme":     scheme,
+			"status":     resp.StatusCode,
+			"upstream":   upstreamIP,
+			"sniMode":    gen.sniMode,
+			"outcome":    "ok",
+			"durationMs": time.Since(reqStart).Milliseconds(),
+		})
+
+		// Check upstream Connection: close BEFORE stripping hop-by-hop headers.
+		respWantsClose := resp.Close || hasConnectionToken(resp.Header, "close")
+		stripHopByHopHeaders(resp.Header)
+		// Normalize HTTP/2 upstream status line strictly back to HTTP/1.1 for h1 client compatibility.
+		resp.Proto = "HTTP/1.1"
+		resp.ProtoMajor = 1
+		resp.ProtoMinor = 1
+
+		closeAfter := req.Close || respWantsClose || hasConnectionToken(req.Header, "close")
+		// EOF-delimited body (no Content-Length and no chunking) requires closing connection after write.
+		if resp.ContentLength < 0 && len(resp.TransferEncoding) == 0 {
+			closeAfter = true
+		}
+		// If upstream replied early while client request body was not fully drained, close client after response.
+		if req.ContentLength > 0 || len(req.TransferEncoding) > 0 {
+			closeAfter = true
+		}
+		if closeAfter {
+			resp.Close = true
+		}
+
+		wErr := resp.Write(conn)
+		_ = resp.Body.Close()
+		if wErr != nil || closeAfter {
+			return
+		}
+	}
+}
+
+func (s *Server) proxyUpgrade(gen *proxyGeneration, client net.Conn, br *bufio.Reader, req *http.Request, host, scheme string) {
+	start := time.Now()
+	var upConn net.Conn
+	var upIP string
+	usedMode := gen.sniMode
+	var err error
+	if scheme == "https" {
+		upConn, upIP, usedMode, err = s.dialUpstreamTLSInfo(gen, gen.ctx, host, s.upstreamPort, []string{"http/1.1"})
+	} else {
+		upConn, upIP, err = s.dialUpstreamTCP(gen.ctx, host, s.upstreamHTTPPort)
+		usedMode = "plain"
+	}
+	if err != nil {
+		s.emitLog("warn", fmt.Sprintf("WebSocket upstream dial failed for %s", host), map[string]any{
+			"host":       host,
+			"scheme":     scheme,
+			"sniMode":    usedMode,
+			"outcome":    "upgrade_dial_failed",
+			"durationMs": time.Since(start).Milliseconds(),
+			"error":      err.Error(),
+		})
+		_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+		return
+	}
+	trackedUp, closeUp := s.trackUpstream(gen, upConn)
+	defer closeUp()
+
+	// Normalize request target strictly to origin-form and strip proxy auth headers before forwarding upgrade.
+	outReq := req.Clone(gen.ctx)
+	outReq.RequestURI = ""
+	if outReq.URL != nil {
+		outReq.URL.Scheme = ""
+		outReq.URL.Host = ""
+		outReq.URL.Opaque = ""
+		outReq.URL.User = nil
+		if outReq.URL.Path == "" {
+			outReq.URL.Path = "/"
+		}
+	}
+	outReq.Host = host
+	outReq.Header.Del("Proxy-Authorization")
+	outReq.Header.Del("Proxy-Authenticate")
+	outReq.Header.Del("Proxy-Connection")
+
+	_ = trackedUp.SetWriteDeadline(time.Now().Add(httpHeaderReadBudget))
+	wErr := outReq.Write(trackedUp)
+	_ = trackedUp.SetWriteDeadline(time.Time{})
+	if wErr != nil {
+		_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+		return
+	}
+
+	// Read and validate upstream's HTTP response status line before switching to raw byte bridging.
+	// If upstream does not respond 101 Switching Protocols, forward the response and close immediately.
+	upBR := bufio.NewReaderSize(trackedUp, 16*1024)
+	_ = trackedUp.SetReadDeadline(time.Now().Add(httpHeaderReadBudget))
+	resp, rErr := http.ReadResponse(upBR, outReq)
+	_ = trackedUp.SetReadDeadline(time.Time{})
+	if rErr != nil {
+		_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+		return
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		resp.Close = true
+		_ = resp.Write(client)
+		return
+	}
+	// Forward the 101 response headers cleanly, then raw-bridge the upgraded WebSocket stream.
+	if err := resp.Write(client); err != nil {
+		return
+	}
+	bidirectionalCopy(&bufferedConn{Conn: client, br: br}, &bufferedConn{Conn: trackedUp, br: upBR})
+	s.emitLog("debug", fmt.Sprintf("WebSocket session completed for %s", host), map[string]any{
+		"host":       host,
+		"upstream":   upIP,
+		"sniMode":    usedMode,
+		"outcome":    "websocket",
+		"durationMs": time.Since(start).Milliseconds(),
+	})
+}
+
+var hopByHopHeaders = []string{
+	"Connection",
+	"Proxy-Connection",
+	"Keep-Alive",
+	"Proxy-Authenticate",
+	"Proxy-Authorization",
+	"Te",
+	"Trailer",
+	"Transfer-Encoding",
+	"Upgrade",
+}
+
+func stripHopByHopHeaders(h http.Header) {
+	if h == nil {
+		return
+	}
+	for _, connVal := range h.Values("Connection") {
+		for _, field := range strings.Split(connVal, ",") {
+			if f := strings.TrimSpace(field); f != "" {
+				h.Del(f)
+			}
+		}
+	}
+	for _, hdr := range hopByHopHeaders {
+		h.Del(hdr)
+	}
+}
+
+func cleanHost(hostport string) string {
+	hostport = strings.TrimSpace(hostport)
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		hostport = h
+	}
+	return strings.TrimSuffix(strings.ToLower(strings.Trim(hostport, "[]")), ".")
+}
