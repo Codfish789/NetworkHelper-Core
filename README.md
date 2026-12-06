@@ -1,5 +1,7 @@
 # NetworkHelper-Core
 
+**English** | [简体中文](docs/i18n/zh-CN/README.md) | [繁體中文](docs/i18n/zh-TW/README.md) | [日本語](docs/i18n/ja-JP/README.md)
+
 Cross-platform headless network optimization and anti-SNI daemon written in pure Go.
 
 ## Overview

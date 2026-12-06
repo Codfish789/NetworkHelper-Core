@@ -1,5 +1,7 @@
 # NetworkHelper-Core Architecture
 
+**English** | [简体中文](i18n/zh-CN/ARCHITECTURE.md) | [繁體中文](i18n/zh-TW/ARCHITECTURE.md) | [日本語](i18n/ja-JP/ARCHITECTURE.md)
+
 `NetworkHelper-Core` is the headless core daemon of NetworkHelper. It owns all networking, probing, DNS resolution, hosts transaction management, local TLS reverse proxying, CA/trust management, scheduling, and state persistence, while exposing a strict versioned Control Plane API (`v1`) to decoupled clients (`NetworkHelper-Desktop`, `NetworkHelper-TUI`, and automation scripts).
 
 ## Operating Modes

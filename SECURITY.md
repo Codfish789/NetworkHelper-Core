@@ -1,5 +1,7 @@
 # Security Policy
 
+**English** | [简体中文](docs/i18n/zh-CN/SECURITY.md) | [繁體中文](docs/i18n/zh-TW/SECURITY.md) | [日本語](docs/i18n/ja-JP/SECURITY.md)
+
 ## Architectural Security Boundaries
 
 `NetworkHelper-Core` operates with strict defense-in-depth invariants:

@@ -1,5 +1,7 @@
 # NetworkHelper Control API v1 Specification
 
+**English** | [简体中文](i18n/zh-CN/PROTOCOL_V1.md) | [繁體中文](i18n/zh-TW/PROTOCOL_V1.md) | [日本語](i18n/ja-JP/PROTOCOL_V1.md)
+
 Protocol Version: `1.0`  
 Content-Type: `application/json; charset=utf-8` (Events: `text/event-stream`)  
 Machine-readable schema: [api/openapi-v1.yaml](../api/openapi-v1.yaml)
