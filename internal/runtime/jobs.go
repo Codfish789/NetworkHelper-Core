@@ -128,6 +128,7 @@ func (m *JobManager) Start(
 }
 
 func (m *JobManager) runWorker(ctx context.Context, rec *jobRecord, worker func(context.Context, JobReporter) (any, error)) {
+	defer rec.cancel()
 	rep := &jobReporter{mgr: m, rec: rec}
 	var report any
 	var err error

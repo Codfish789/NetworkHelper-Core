@@ -64,6 +64,15 @@ func TestNormalizeAndAcceptLanguage(t *testing.T) {
 	if loc, ok := ParseAcceptLanguage("en-US;q=0.4, ja-JP;q=0.95"); !ok || loc != JaJP {
 		t.Fatalf("expected ja-JP from Accept-Language, got (%s, %v)", loc, ok)
 	}
+	// CORE-L7: NaN, Inf, negative, and >1 quality factors must be rejected.
+	for _, hdr := range []string{"ja-JP;q=NaN", "zh-CN;q=Inf", "zh-TW;q=-Inf", "ja-JP;q=1.5", "zh-CN;q=-0.2"} {
+		if loc, ok := ParseAcceptLanguage(hdr); ok {
+			t.Fatalf("CORE-L7: expected invalid Accept-Language %q to be rejected, got (%s, true)", hdr, loc)
+		}
+	}
+	if loc, ok := ParseAcceptLanguage("ja-JP;q=NaN, zh-TW;q=0.7"); !ok || loc != ZhTW {
+		t.Fatalf("CORE-L7: expected valid fallback zh-TW when higher entry has q=NaN, got (%s, %v)", loc, ok)
+	}
 
 	// Verify positional formatting works cleanly across every locale without fmt errors.
 	for _, info := range Supported() {

@@ -379,15 +379,66 @@ var (
 	procGetAce  = advapi32DLL.NewProc("GetAce")
 )
 
-func verifyPrivatePermissions(path string, _ fs.FileInfo) error {
-	sd, err := getHandleSecurityInfo(
-		path,
-		windows.READ_CONTROL,
+func openRegularNoFollowPlatform(path string) (*os.File, error) {
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, err
+	}
+	h, err := windows.CreateFile(
+		p,
+		windows.GENERIC_READ,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OPEN_REPARSE_POINT,
+		0,
+	)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+			return nil, &os.PathError{Op: "open", Path: path, Err: err}
+		}
+		if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			if attrs, aerr := windows.GetFileAttributes(p); aerr == nil &&
+				attrs&(windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+				return nil, fmt.Errorf("%w: %s is a reparse point or directory", ErrUnsafeTarget, path)
+			}
+		}
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	var fi windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
+		_ = windows.CloseHandle(h)
+		return nil, err
+	}
+	if fi.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY) != 0 {
+		_ = windows.CloseHandle(h)
+		return nil, fmt.Errorf("%w: %s is a reparse point or directory", ErrUnsafeTarget, path)
+	}
+	if fi.NumberOfLinks > 1 {
+		_ = windows.CloseHandle(h)
+		return nil, fmt.Errorf("%w: %s has multiple hard links (%d)", ErrUnsafeTarget, path, fi.NumberOfLinks)
+	}
+	if ft, terr := windows.GetFileType(h); terr != nil || ft != windows.FILE_TYPE_DISK {
+		_ = windows.CloseHandle(h)
+		return nil, fmt.Errorf("%w: %s is not a regular disk file", ErrUnsafeTarget, path)
+	}
+	return os.NewFile(uintptr(h), path), nil
+}
+
+func verifyPrivateOpenFile(path string, f *os.File) error {
+	h := windows.Handle(f.Fd())
+	sd, err := windows.GetSecurityInfo(
+		h,
+		windows.SE_FILE_OBJECT,
 		windows.DACL_SECURITY_INFORMATION|windows.OWNER_SECURITY_INFORMATION,
 	)
 	if err != nil {
 		return fmt.Errorf("inspect DACL on %s: %w", path, err)
 	}
+	return verifyPrivateSecurityDescriptor(path, sd)
+}
+
+func verifyPrivateSecurityDescriptor(path string, sd *windows.SECURITY_DESCRIPTOR) error {
 	ctrl, _, err := sd.Control()
 	if err != nil {
 		return fmt.Errorf("inspect security descriptor control on %s: %w", path, err)

@@ -20,7 +20,7 @@ type InstanceGuard struct {
 
 // AcquireInstanceLock exclusively locks dataDir for this Core instance.
 func AcquireInstanceLock(dataDir string) (*InstanceGuard, error) {
-	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+	if err := atomic.EnsurePrivateDir(dataDir); err != nil {
 		return nil, fmt.Errorf("create data dir: %w", err)
 	}
 	lockFile := filepath.Join(dataDir, "core.instance.lock")

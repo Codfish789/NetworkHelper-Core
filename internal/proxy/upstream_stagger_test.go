@@ -61,6 +61,7 @@ func TestDialUpstreamTCPStaggerPrioritizesPrimaryIP(t *testing.T) {
 	srv := NewServer(ServerOptions{
 		UpstreamResolver: staticUpstreamResolver{ips: []string{"127.0.0.1", "127.0.0.2"}},
 	})
+	srv.allowLoopbackUpstream = true
 
 	for i := 0; i < 5; i++ {
 		conn, upIP, derr := srv.dialUpstreamTCP(context.Background(), "edge.example.com", port)
@@ -138,6 +139,7 @@ func TestDialUpstreamTLSExcludesPreviouslyFailedIP(t *testing.T) {
 	srv := NewServer(ServerOptions{
 		UpstreamResolver: staticUpstreamResolver{ips: []string{"127.0.0.1", "127.0.0.2"}},
 	})
+	srv.allowLoopbackUpstream = true
 	gen := &proxyGeneration{
 		sniMode:     "auto",
 		sniStrategy: NewSNIStrategy("auto", false, roots),

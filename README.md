@@ -38,7 +38,7 @@ Two composable modes can be enabled individually or together via `modes.hostsOpt
 - **Multi-Transport Control API v1**: Serves the same HTTP/1.1 JSON + SSE protocol over:
   - **Loopback HTTP+SSE**: Constant-time Bearer token authentication, single-use 30-second SSE tickets, loopback `Host` enforcement, and `Origin` / `Sec-Fetch-Site` checks.
   - **Unix Domain Sockets (Linux/macOS)**: `0700` parent directory, `0600` socket permissions, and `SO_PEERCRED` / `LOCAL_PEERCRED` peer UID verification.
-  - **Windows Named Pipes**: Explicit SDDL DACL (`SYSTEM`, `BUILTIN\Administrators`, owning user SID), remote client rejection, and server Owner SID verification by clients.
+  - **Windows Named Pipes**: Explicit SDDL DACL (`SYSTEM`, `BUILTIN\Administrators`, `OWNER RIGHTS (OW)`), remote client rejection, and server Owner SID verification by clients.
 - **Subscriptions, Scheduling & Observability**: Supports HTTPS-only cloud rule/IP subscriptions with ETag, SHA-256, and optional Ed25519 signature verification; scheduled IP-list auto-updates and periodic throughput speed tests; and structured secret-scrubbed logging (ring buffer, rotated private log file, audit log, redacted support bundle, and Prometheus metrics).
 
 ## Usage

@@ -38,7 +38,7 @@
 - **多傳輸通道 Control API v1**：於以下傳輸通道提供完全一致的 HTTP/1.1 JSON + SSE 協定：
   - **本機回環 HTTP+SSE**：常數時間 Bearer 權杖驗證、一次性 30 秒 SSE 票證、回環 `Host` 標頭強制檢查，以及 `Origin` / `Sec-Fetch-Site` 來源檢查。
   - **Unix 網域通訊端（Linux/macOS）**：`0700` 上層目錄權限、`0600` 通訊端權限，以及 `SO_PEERCRED` / `LOCAL_PEERCRED` 對端 UID 驗證。
-  - **Windows 具名管線**：明確 SDDL DACL（僅允許 `SYSTEM`、`BUILTIN\Administrators` 與所屬使用者 SID）、拒絕遠端用戶端連線，以及用戶端的伺服器擁有者 SID 驗證。
+  - **Windows 具名管線**：明確 SDDL DACL（僅允許 `SYSTEM`、`BUILTIN\Administrators` 與 `OWNER RIGHTS (OW)`）、拒絕遠端用戶端連線，以及用戶端的伺服器擁有者 SID 驗證。
 - **訂閱、排程與可觀測性**：支援僅限 HTTPS 的雲端規則／IP 訂閱（支援 ETag、SHA-256 及選用 Ed25519 簽章驗證）；支援排程 IP 清單自動更新與週期性吞吐量測速；提供經敏感資訊遮蔽的結構化日誌（環形緩衝區、依大小輪替的私密日誌檔、稽核日誌、去識別化診斷支援套件與 Prometheus 指標）。
 
 ## 使用方式

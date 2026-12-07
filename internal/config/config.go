@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"net/url"
@@ -33,9 +34,47 @@ const (
 	DefaultProxyListen     = "127.0.0.1:443"
 	DefaultProxyHTTPListen = "127.0.0.1:80"
 	ProxyHTTPOff           = "off"
+	MinLocalSecretLen      = 16
+	MinExternalSecretLen   = 32
+	maxScoreWeight         = 1000.0
 )
 
-var validTagRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+var (
+	validTagRe     = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+	validNSSUserRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+)
+
+// ValidateSecretStrength verifies that a configured non-empty control secret meets minimum length
+// requirements (>= 16 bytes for loopback/IPC only, >= 32 bytes when external access is enabled).
+func ValidateSecretStrength(secret string, allowExternal bool) error {
+	s := strings.TrimSpace(secret)
+	if s == "" {
+		return nil
+	}
+	minLen := MinLocalSecretLen
+	scope := "local"
+	if allowExternal {
+		minLen = MinExternalSecretLen
+		scope = "external (control.allowExternal=true)"
+	}
+	if len(s) < minLen {
+		return fmt.Errorf("control secret length %d is too short for %s mode (minimum %d bytes)", len(s), scope, minLen)
+	}
+	return nil
+}
+
+func validateScoreWeight(name string, w float64) error {
+	if math.IsNaN(w) || math.IsInf(w, 0) {
+		return fmt.Errorf("%s must be a finite number (NaN/Inf are not allowed)", name)
+	}
+	if w < 0 {
+		return fmt.Errorf("%s must not be negative", name)
+	}
+	if w > maxScoreWeight {
+		return fmt.Errorf("%s (%g) exceeds maximum of %g", name, w, maxScoreWeight)
+	}
+	return nil
+}
 
 // ErrVersionConflict is returned when an optimistic config update encounters a stale version.
 var ErrVersionConflict = errors.New("config version conflict")
@@ -391,6 +430,17 @@ func validateRaw(c v1.Config) error {
 			return fmt.Errorf("invalid control.allowedOrigins entry %q: expected exact origin scheme://host[:port]", rawOrigin)
 		}
 	}
+	if err := validateScoreWeight("score.latencyWeight", c.Score.LatencyWeight); err != nil {
+		return err
+	}
+	if err := validateScoreWeight("score.speedWeight", c.Score.SpeedWeight); err != nil {
+		return err
+	}
+	if nssUser := strings.TrimSpace(c.Proxy.NSSUser); nssUser != "" {
+		if !validNSSUserRe.MatchString(nssUser) || strings.Contains(nssUser, "..") {
+			return fmt.Errorf("invalid proxy.nssUser %q", c.Proxy.NSSUser)
+		}
+	}
 	if nss := strings.TrimSpace(c.Proxy.NSSDataHome); nss != "" {
 		if strings.ContainsAny(nss, "\r\n\x00") {
 			return fmt.Errorf("proxy.nssDataHome must not contain control characters")
@@ -644,10 +694,10 @@ func normalize(c *v1.Config) {
 		c.Speed.ProbeURL = d.Speed.ProbeURL
 	}
 
-	if c.Score.LatencyWeight < 0 {
+	if math.IsNaN(c.Score.LatencyWeight) || math.IsInf(c.Score.LatencyWeight, 0) || c.Score.LatencyWeight < 0 {
 		c.Score.LatencyWeight = 0
 	}
-	if c.Score.SpeedWeight < 0 {
+	if math.IsNaN(c.Score.SpeedWeight) || math.IsInf(c.Score.SpeedWeight, 0) || c.Score.SpeedWeight < 0 {
 		c.Score.SpeedWeight = 0
 	}
 	if c.Score.LatencyWeight == 0 && c.Score.SpeedWeight == 0 {
@@ -700,28 +750,36 @@ func normalize(c *v1.Config) {
 	}
 }
 
-// ValidateControlListen checks loopback constraints, reserved ports, and proxy port conflicts.
+// ValidateControlListen checks loopback constraints, numeric ports, reserved ports, and proxy port conflicts.
 func ValidateControlListen(listenAddr string, allowExternal bool, proxyListen, proxyHTTPListen string) error {
 	listenAddr = strings.TrimSpace(listenAddr)
 	if listenAddr == "" || listenAddr == "off" {
 		return nil
 	}
-	cHost, cPort, err := net.SplitHostPort(listenAddr)
+	cHost, cPortStr, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return fmt.Errorf("invalid control.listen %q: %w", listenAddr, err)
+	}
+	cPort, err := netguard.ParseValidPort(cPortStr, true)
 	if err != nil {
 		return fmt.Errorf("invalid control.listen %q: %w", listenAddr, err)
 	}
 	if !allowExternal && !netguard.IsLoopbackHost(cHost) {
 		return fmt.Errorf("control.listen %q must bind loopback unless allowExternal=true", listenAddr)
 	}
-	if cPort == "443" || cPort == "80" {
-		return fmt.Errorf("control.listen port %s is reserved for the local reverse proxy", cPort)
+	if cPort == 443 || cPort == 80 {
+		return fmt.Errorf("control.listen port %d is reserved for the local reverse proxy", cPort)
 	}
-	if _, pPort, perr := net.SplitHostPort(proxyListen); perr == nil && cPort == pPort {
-		return fmt.Errorf("control.listen port %s conflicts with proxy listener", cPort)
+	if _, pPortStr, perr := net.SplitHostPort(proxyListen); perr == nil {
+		if pPort, pperr := netguard.ParseValidPort(pPortStr, true); pperr == nil && cPort > 0 && pPort > 0 && cPort == pPort {
+			return fmt.Errorf("control.listen port %d conflicts with proxy listener", cPort)
+		}
 	}
 	if proxyHTTPListen != "" && proxyHTTPListen != ProxyHTTPOff {
-		if _, pHTTPPort, herr := net.SplitHostPort(proxyHTTPListen); herr == nil && cPort == pHTTPPort {
-			return fmt.Errorf("control.listen port %s conflicts with proxy HTTP listener", cPort)
+		if _, pHTTPPortStr, herr := net.SplitHostPort(proxyHTTPListen); herr == nil {
+			if pHTTPPort, hperr := netguard.ParseValidPort(pHTTPPortStr, true); hperr == nil && cPort > 0 && pHTTPPort > 0 && cPort == pHTTPPort {
+				return fmt.Errorf("control.listen port %d conflicts with proxy HTTP listener", cPort)
+			}
 		}
 	}
 	return nil
@@ -812,9 +870,25 @@ func validateNormalized(c v1.Config) error {
 		}
 	}
 
-	// Validate proxy listen (strictly loopback!)
-	pHost, _, err := net.SplitHostPort(c.Proxy.Listen)
+	// Validate score weights are finite and bounded.
+	if err := validateScoreWeight("score.latencyWeight", c.Score.LatencyWeight); err != nil {
+		return err
+	}
+	if err := validateScoreWeight("score.speedWeight", c.Score.SpeedWeight); err != nil {
+		return err
+	}
+
+	// Validate configured control secret length.
+	if err := ValidateSecretStrength(c.Control.Secret, c.Control.AllowExternal); err != nil {
+		return err
+	}
+
+	// Validate proxy listen (strictly loopback with valid numeric port!)
+	pHost, pPortStr, err := net.SplitHostPort(c.Proxy.Listen)
 	if err != nil {
+		return fmt.Errorf("invalid proxy.listen %q: %w", c.Proxy.Listen, err)
+	}
+	if _, err := netguard.ParseValidPort(pPortStr, true); err != nil {
 		return fmt.Errorf("invalid proxy.listen %q: %w", c.Proxy.Listen, err)
 	}
 	if !netguard.IsLoopbackHost(pHost) {
@@ -822,12 +896,18 @@ func validateNormalized(c v1.Config) error {
 	}
 
 	if c.Proxy.HTTPListen != ProxyHTTPOff {
-		hHost, _, err := net.SplitHostPort(c.Proxy.HTTPListen)
+		hHost, hPortStr, err := net.SplitHostPort(c.Proxy.HTTPListen)
 		if err != nil {
+			return fmt.Errorf("invalid proxy.httpListen %q: %w", c.Proxy.HTTPListen, err)
+		}
+		if _, err := netguard.ParseValidPort(hPortStr, true); err != nil {
 			return fmt.Errorf("invalid proxy.httpListen %q: %w", c.Proxy.HTTPListen, err)
 		}
 		if !netguard.IsLoopbackHost(hHost) {
 			return fmt.Errorf("proxy.httpListen %q must bind a loopback address", c.Proxy.HTTPListen)
+		}
+		if netguard.ListenAddrsCollide(c.Proxy.Listen, c.Proxy.HTTPListen) {
+			return fmt.Errorf("proxy.listen %q collides with proxy.httpListen %q", c.Proxy.Listen, c.Proxy.HTTPListen)
 		}
 	}
 

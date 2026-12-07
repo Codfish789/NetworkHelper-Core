@@ -38,7 +38,7 @@
 - **マルチトランスポート Control API v1**：以下のトランスポート上で同一の HTTP/1.1 JSON + SSE プロトコルを提供します。
   - **ループバック HTTP+SSE**：定数時間 Bearer トークン認証、使い捨て 30 秒 SSE チケット、ループバック `Host` ヘッダ強制検証、および `Origin` / `Sec-Fetch-Site` チェック。
   - **Unix ドメインソケット（Linux/macOS）**：親ディレクトリ `0700`、ソケット `0600` パーミッション、および `SO_PEERCRED` / `LOCAL_PEERCRED` によるピア UID 検証。
-  - **Windows 名前付きパイプ**：明示的 SDDL DACL（`SYSTEM`、`BUILTIN\Administrators`、所有者ユーザー SID のみ許可）、リモートクライアント拒否、およびクライアント側でのサーバー所有者 SID 検証。
+  - **Windows 名前付きパイプ**：明示的 SDDL DACL（`SYSTEM`、`BUILTIN\Administrators`、`OWNER RIGHTS (OW)` のみ許可）、リモートクライアント拒否、およびクライアント側でのサーバー所有者 SID 検証。
 - **サブスクリプション・スケジューリング・可観測性**：ETag・SHA-256・オプションの Ed25519 署名検証を備えた HTTPS 限定のクラウドルール／IP サブスクリプション、スケジュール実行による IP リスト自動更新および定期スループット速度テスト、機密情報をマスクした構造化ログ（リングバッファ、サイズローテーション対応プライベートログファイル、監査ログ、機密除去済みサポートバンドル、Prometheus メトリクス）をサポートします。
 
 ## 使い方

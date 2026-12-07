@@ -93,9 +93,13 @@ func (d *Daemon) StopProxy(ctx context.Context) error {
 		d.proxyOpMu.Unlock()
 
 		if needRestore {
-			restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
-			_, _ = d.restoreHostsLocked(restoreCtx, false, "")
+			if _, rerr := d.restoreHostsLocked(restoreCtx, false, ""); rerr != nil {
+				d.logs.Error("proxy", fmt.Sprintf("Failed to restore loopback hosts after stopping proxy: %v", rerr), map[string]any{
+					"error": rerr.Error(),
+				})
+			}
 		}
 		d.logs.Info("proxy", "Local proxy stopped", map[string]any{
 			"listen":         st.Listen,
@@ -237,9 +241,16 @@ func (d *Daemon) CARotate(ctx context.Context, reinstallTrust bool) (v1.CAStatus
 	return st, nil
 }
 
+func (d *Daemon) checkRedirectStatus(ctx context.Context, cfg v1.Config) v1.RedirectStatus {
+	if d.redirectStatusFn != nil {
+		return d.redirectStatusFn(ctx, cfg)
+	}
+	return redirect.Status(ctx, cfg)
+}
+
 func (d *Daemon) RedirectStatus(ctx context.Context) v1.RedirectStatus {
 	cfg, _ := d.cfgStore.Snapshot()
-	return redirect.Status(ctx, cfg)
+	return d.checkRedirectStatus(ctx, cfg)
 }
 
 func mapRedirectAPIError(err error) error {
@@ -261,6 +272,7 @@ func (d *Daemon) RedirectInstall(ctx context.Context) (v1.RedirectStatus, error)
 		return st, mapRedirectAPIError(err)
 	}
 	d.auditLog.Record("redirect.install", "api", "ok", st.Detail, nil)
+	d.bus.Publish("redirect.updated", "", st)
 	return st, nil
 }
 
@@ -272,6 +284,7 @@ func (d *Daemon) RedirectRemove(ctx context.Context) (v1.RedirectStatus, error) 
 		return st, mapRedirectAPIError(err)
 	}
 	d.auditLog.Record("redirect.remove", "api", "ok", st.Detail, nil)
+	d.bus.Publish("redirect.updated", "", st)
 	return st, nil
 }
 

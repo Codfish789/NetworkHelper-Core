@@ -31,6 +31,7 @@ const (
 	caCertFileName = "networkhelper-ca.pem"
 	caKeyFileName  = "networkhelper-ca-key.pem"
 	maxLeafCache   = 512
+	maxCAFileBytes = 1 << 20 // 1 MiB strict read cap for CA PEM files
 )
 
 // ErrCANotInitialized indicates CA files are absent.
@@ -119,32 +120,22 @@ func InspectCA(ctx context.Context, caDir string, cfg v1.ProxyConfig) v1.CAStatu
 }
 
 // LoadCA reads and strictly validates an existing CA cert+key pair without modifying disk.
-// Symlinks, non-regular files, and insecure private key permissions are rejected fail-closed.
+// Symlinks, non-regular files, oversized files, and insecure private key permissions are rejected fail-closed.
 func LoadCA(caDir string) (*CAPair, error) {
 	certPath, keyPath := CAPaths(caDir)
-	certInfo, err := os.Lstat(certPath)
+	certPEM, err := atomic.ReadBoundedRegularFile(certPath, maxCAFileBytes)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, ErrCANotInitialized
 		}
-		return nil, fmt.Errorf("stat CA cert: %w", err)
+		return nil, fmt.Errorf("read CA cert: %w", err)
 	}
-	if certInfo.Mode()&os.ModeSymlink != 0 || !certInfo.Mode().IsRegular() {
-		return nil, fmt.Errorf("CA cert path %s is not a regular file", certPath)
-	}
-	if err := atomic.CheckPrivateFile(keyPath); err != nil {
+	keyPEM, err := atomic.ReadBoundedPrivateFile(keyPath, maxCAFileBytes)
+	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, fmt.Errorf("read CA key: %w", err)
 		}
-		return nil, fmt.Errorf("unsafe CA private key %s: %w", keyPath, err)
-	}
-	certPEM, err := os.ReadFile(certPath)
-	if err != nil {
-		return nil, fmt.Errorf("read CA cert: %w", err)
-	}
-	keyPEM, err := os.ReadFile(keyPath)
-	if err != nil {
-		return nil, fmt.Errorf("read CA key: %w", err)
+		return nil, fmt.Errorf("unsafe or unreadable CA private key %s: %w", keyPath, err)
 	}
 	block, _ := pem.Decode(certPEM)
 	if block == nil || block.Type != "CERTIFICATE" {
@@ -241,7 +232,7 @@ func generateCAKeyPair() (certPEM, keyPEM []byte, err error) {
 // InitCA explicitly generates a new local Root CA pair under a cross-process lock when neither file exists.
 // Existing valid pairs are returned unchanged; partial or corrupt pairs fail safely instead of silently replacing.
 func InitCA(caDir string) (*CAPair, error) {
-	if err := os.MkdirAll(caDir, 0o700); err != nil {
+	if err := atomic.EnsurePrivateDir(caDir); err != nil {
 		return nil, fmt.Errorf("create CA dir: %w", err)
 	}
 	lockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -286,7 +277,7 @@ func initCALocked(caDir string) (*CAPair, error) {
 // InstallCATrust initializes (if absent) and installs the local Root CA into OS and Chromium NSS trust stores
 // under ca.nh.lock so concurrent CA rotation/removal cannot race with trust mutations.
 func InstallCATrust(ctx context.Context, caDir string, cfg v1.ProxyConfig) (v1.CAStatus, error) {
-	if err := os.MkdirAll(caDir, 0o700); err != nil {
+	if err := atomic.EnsurePrivateDir(caDir); err != nil {
 		return InspectCA(ctx, caDir, cfg), fmt.Errorf("create CA dir: %w", err)
 	}
 	lockCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -315,18 +306,11 @@ func InstallCATrust(ctx context.Context, caDir string, cfg v1.ProxyConfig) (v1.C
 // trust stores during rotation or removal.
 func loadExistingCACert(caDir string) (*CAPair, error) {
 	certPath, keyPath := CAPaths(caDir)
-	certInfo, err := os.Lstat(certPath)
+	certPEM, err := atomic.ReadBoundedRegularFile(certPath, maxCAFileBytes)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, ErrCANotInitialized
 		}
-		return nil, fmt.Errorf("stat CA cert: %w", err)
-	}
-	if certInfo.Mode()&os.ModeSymlink != 0 || !certInfo.Mode().IsRegular() {
-		return nil, fmt.Errorf("CA cert path %s is not a regular file", certPath)
-	}
-	certPEM, err := os.ReadFile(certPath)
-	if err != nil {
 		return nil, fmt.Errorf("read CA cert: %w", err)
 	}
 	block, _ := pem.Decode(certPEM)
@@ -432,7 +416,7 @@ func (c *LeafCertCache) Size() int {
 // 4. Atomically swaps key and cert on disk with rollback of the previous key if cert write fails.
 // 5. Optionally reinstalls OS/NSS trust for the newly rotated CA.
 func RotateCA(ctx context.Context, caDir string, cfg v1.ProxyConfig, reinstallTrust bool) (v1.CAStatus, error) {
-	if err := os.MkdirAll(caDir, 0o700); err != nil {
+	if err := atomic.EnsurePrivateDir(caDir); err != nil {
 		return InspectCA(ctx, caDir, cfg), fmt.Errorf("create CA dir: %w", err)
 	}
 	lockCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -461,11 +445,9 @@ func RotateCA(ctx context.Context, caDir string, cfg v1.ProxyConfig, reinstallTr
 	wasNSSTrusted := false
 	if existingErr == nil && existing != nil {
 		oldCertPEM = existing.CertPEM
-		if keyInfo, kerr := os.Lstat(keyPath); kerr == nil && keyInfo.Mode()&os.ModeSymlink == 0 && keyInfo.Mode().IsRegular() {
-			if rawKey, rerr := os.ReadFile(keyPath); rerr == nil {
-				oldKeyPEM = rawKey
-				hadOldKey = true
-			}
+		if rawKey, rerr := atomic.ReadBoundedRegularFile(keyPath, maxCAFileBytes); rerr == nil {
+			oldKeyPEM = rawKey
+			hadOldKey = true
 		}
 		sysTrusted, _, _ := inspectSystemTrustFn(ctx, existing)
 		wasSystemTrusted = sysTrusted

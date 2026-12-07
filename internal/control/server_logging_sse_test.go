@@ -34,11 +34,12 @@ func TestControlLogUTF8PathTruncationMethodCapAndCleanSSE(t *testing.T) {
 	}
 	defer d.Close(context.Background())
 
-	_, _, ch, unsub, err := d.Bus().Subscribe(d.Bus().Cursor())
+	sub, err := d.Bus().Subscribe(d.Bus().Cursor())
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
-	defer unsub()
+	defer sub.Close()
+	ch := sub.Events
 
 	ctrl := NewServer(Options{
 		Daemon: d,
@@ -180,5 +181,97 @@ func TestSSEUnserializableEventEmitsResyncAndWriteJSONErrorsCleanly(t *testing.T
 	}
 	if !sawResync {
 		t.Fatalf("expected resync_required fallback for unserializable SSE event seq=%d (err=%v)", poison.Seq, sc.Err())
+	}
+}
+
+func TestSSESlowSubscriberResyncAndMonotonicGapCursor(t *testing.T) {
+	d := newControlTestDaemon(t)
+
+	// 1. Slow subscriber drops events including a terminal job.completed event -> resync channel fires immediately!
+	sub, err := d.Bus().Subscribe(d.Bus().Cursor())
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer sub.Close()
+
+	var lastPublished int64
+	for i := 0; i < 160; i++ {
+		ev := d.Bus().Publish("job.progress", "job-1", map[string]any{"i": i})
+		lastPublished = ev.Seq
+	}
+	termEv := d.Bus().Publish("job.completed", "job-1", map[string]any{"done": true})
+	lastPublished = termEv.Seq
+
+	select {
+	case <-sub.Resync:
+		droppedSeq, ok := sub.ConsumeResync()
+		if !ok || droppedSeq != lastPublished {
+			t.Fatalf("CORE-M3: expected ConsumeResync() == (terminal seq %d, true), got (%d, %v)", lastPublished, droppedSeq, ok)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("CORE-M3: slow subscriber did not receive resync signal after terminal event drop")
+	}
+
+	// 2. HTTP SSE stream with stale cursor triggers gap resync_required with atomic cursor
+	// and strictly monotonic IDs for subsequent live events.
+	for i := 0; i < 1100; i++ {
+		d.Bus().Publish("log.entry", "", map[string]any{"n": i})
+	}
+
+	ctrl := NewServer(Options{
+		Daemon: d,
+		Secret: "test-sse-gap-monotonic-secret",
+		RateLimits: RateLimitConfig{
+			DisableRateLimiting: true,
+		},
+	})
+	ts := httptest.NewServer(ctrl.Handler())
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/events?cursor=1", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer test-sse-gap-monotonic-secret")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET /api/v1/events: %v", err)
+	}
+	defer resp.Body.Close()
+
+	// Publish a live event shortly after connecting so we see resync_required followed by a live event.
+	go func() {
+		time.Sleep(80 * time.Millisecond)
+		d.Bus().Publish("hosts.applied", "", map[string]any{"ok": true})
+	}()
+
+	sc := bufio.NewScanner(resp.Body)
+	var (
+		resyncID int64
+		liveID   int64
+		curID    int64
+		curEvent string
+	)
+	for sc.Scan() {
+		line := sc.Text()
+		if strings.HasPrefix(line, "id: ") {
+			_, _ = fmt.Sscanf(strings.TrimPrefix(line, "id: "), "%d", &curID)
+		} else if strings.HasPrefix(line, "event: ") {
+			curEvent = strings.TrimSpace(strings.TrimPrefix(line, "event: "))
+		} else if line == "" && curEvent != "" {
+			if curEvent == "resync_required" && resyncID == 0 {
+				resyncID = curID
+			} else if curEvent == "hosts.applied" {
+				liveID = curID
+				break
+			}
+			curEvent = ""
+			curID = 0
+		}
+	}
+	if resyncID <= 0 || liveID <= resyncID {
+		t.Fatalf("CORE-M3: expected strictly monotonic SSE IDs after gap resync_required (resyncID=%d, liveID=%d)", resyncID, liveID)
 	}
 }

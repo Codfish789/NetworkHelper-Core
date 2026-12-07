@@ -930,12 +930,12 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	backlog, gap, ch, unsub, err := s.daemon.Bus().Subscribe(afterSeq)
+	sub, err := s.daemon.Bus().Subscribe(afterSeq)
 	if err != nil {
 		writeAPIError(w, err)
 		return
 	}
-	defer unsub()
+	defer sub.Close()
 
 	rc := http.NewResponseController(w)
 	writeChunk := func(format string, args ...any) bool {
@@ -957,6 +957,21 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	writeResync := func(seq int64) bool {
+		fallback := v1.EventEnvelope{
+			InstanceID: s.daemon.Bus().InstanceID(),
+			Generation: s.daemon.Bus().Generation(),
+			Seq:        seq,
+			Type:       "resync_required",
+			Timestamp:  time.Now().UTC(),
+		}
+		fbRaw, fbErr := json.Marshal(fallback)
+		if fbErr != nil {
+			return false
+		}
+		return writeChunk("id: %d\nevent: %s\ndata: %s\n\n", fallback.Seq, fallback.Type, fbRaw)
+	}
+
 	writeEvent := func(ev v1.EventEnvelope) bool {
 		raw, err := json.Marshal(ev)
 		if err != nil {
@@ -967,34 +982,19 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 					"error": err.Error(),
 				})
 			}
-			fallback := v1.EventEnvelope{
-				InstanceID: s.daemon.Bus().InstanceID(),
-				Generation: s.daemon.Bus().Generation(),
-				Seq:        ev.Seq,
-				Type:       "resync_required",
-				Timestamp:  time.Now().UTC(),
-			}
-			fbRaw, fbErr := json.Marshal(fallback)
-			if fbErr != nil {
-				return false
-			}
-			return writeChunk("id: %d\nevent: %s\ndata: %s\n\n", fallback.Seq, fallback.Type, fbRaw)
+			return writeResync(ev.Seq)
 		}
 		return writeChunk("id: %d\nevent: %s\ndata: %s\n\n", ev.Seq, ev.Type, raw)
 	}
 
-	if gap {
-		if !writeEvent(v1.EventEnvelope{
-			InstanceID: s.daemon.Bus().InstanceID(),
-			Generation: s.daemon.Bus().Generation(),
-			Seq:        s.daemon.Bus().Cursor(),
-			Type:       "resync_required",
-			Timestamp:  time.Now().UTC(),
-		}) {
+	if sub.Gap {
+		// Use the atomic snapshot cursor captured under EventBus.mu so subsequent events from sub.Events
+		// always carry strictly monotonic IDs > sub.Cursor.
+		if !writeResync(sub.Cursor) {
 			return
 		}
 	} else {
-		for _, ev := range backlog {
+		for _, ev := range sub.Backlog {
 			if !writeEvent(ev) {
 				return
 			}
@@ -1005,6 +1005,22 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	defer heartbeat.Stop()
 
 	for {
+		// Prioritize slow-subscriber resync signals so dropped terminal events emit resync_required
+		// immediately instead of letting clients drain stale events or hang indefinitely.
+		select {
+		case <-sub.Resync:
+			if sub.IsClosed() {
+				return
+			}
+			if seq, ok := sub.ConsumeResync(); ok {
+				if !writeResync(seq) {
+					return
+				}
+				continue
+			}
+		default:
+		}
+
 		select {
 		case <-r.Context().Done():
 			return
@@ -1012,7 +1028,16 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 			if !writeChunk(": heartbeat\n\n") {
 				return
 			}
-		case ev, open := <-ch:
+		case <-sub.Resync:
+			if sub.IsClosed() {
+				return
+			}
+			if seq, ok := sub.ConsumeResync(); ok {
+				if !writeResync(seq) {
+					return
+				}
+			}
+		case ev, open := <-sub.Events:
 			if !open {
 				return
 			}

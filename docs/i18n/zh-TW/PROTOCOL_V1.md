@@ -19,7 +19,7 @@ Content-Type：`application/json; charset=utf-8`（事件串流：`text/event-st
    - 通訊端目錄權限為 `0700`，通訊端檔案權限為 `0600`。
    - 伺服器與 SDK 用戶端（`pkg/api/v1`）皆會驗證對端憑證（`SO_PEERCRED` / `LOCAL_PEERCRED`），確認符合允許的 UID（擁有者或 root）。
 3. **Windows 具名管線**（`--control-ipc \\.\pipe\networkhelper-core`）
-   - 建立時指定明確 SDDL DACL，僅允許 `SYSTEM`、`BUILTIN\Administrators` 與所屬使用者 SID。
+   - 建立時指定明確 SDDL DACL，僅允許 `SYSTEM`、`BUILTIN\Administrators` 與 `OWNER RIGHTS (OW)`。
    - 啟用 `PIPE_REJECT_REMOTE_CLIENTS` 以封鎖 SMB／網路遠端用戶端。
    - SDK 用戶端（`pkg/api/v1`）在呼叫 `CreateFile` 後立即驗證管線伺服器擁有者 SID（`SY`、`BA` 或目前使用者），以緩解本機管線搶佔風險。
 
@@ -97,8 +97,8 @@ Content-Type：`application/json; charset=utf-8`（事件串流：`text/event-st
 | `POST` | `/api/v1/ca/remove` | 自作業系統與 Chromium NSS 信任存放區移除 CA |
 | `POST` | `/api/v1/ca/rotate` | 產生全新的 Root CA 金鑰對並選擇性重新安裝 OS + NSS 信任（`{"reinstallTrust": true}`） |
 | `GET` | `/api/v1/redirect/status` | 檢視本機回環 443 重新導向狀態 |
-| `POST` | `/api/v1/redirect/install` | 安裝冪等的本機回環重新導向規則（Linux `iptables` / `ip6tables` / `nftables`） |
-| `POST` | `/api/v1/redirect/remove` | 移除本機回環重新導向規則（`iptables` / `ip6tables` / `nftables`） |
+| `POST` | `/api/v1/redirect/install` | 安裝冪等的本機回環重新導向規則（Linux `iptables` / `ip6tables` / `nftables`）並發送 `redirect.updated` SSE 事件 |
+| `POST` | `/api/v1/redirect/remove` | 移除本機回環重新導向規則（`iptables` / `ip6tables` / `nftables`）並發送 `redirect.updated` SSE 事件 |
 | `GET` | `/api/v1/scheduler/status` | 檢視雙週期排程器狀態與近期事件 |
 | `POST` | `/api/v1/scheduler/start` | 啟動排程器（支援選用執行期覆寫參數） |
 | `POST` | `/api/v1/scheduler/stop` | 停止排程器 |
@@ -130,7 +130,7 @@ Content-Type：`application/json; charset=utf-8`（事件串流：`text/event-st
 
 ## 4. SSE 事件封包
 
-在規則新增／更新、部分修補、刪除、生效的群組批次切換與規則包匯入中，`rules.updated` 事件一律送出標準化的 `RulesResponse` 負載（`{version, rules, groups}`）。`cloudflare.updated` 於明確重新整理與排程池更新時送出 `CloudflarePoolStatus`。`speedtest.event` 於排程測速啟動、停止、完成或發生錯誤時送出 `SpeedTestScheduleStatus`。`hosts.applied` 於受管套用及手動原始 hosts 寫入（`action="manual"`）時送出 `ApplyOutcome`。`proxy.started` 與 `proxy.stopped` 送出 `ProxyStatus`（包含重新啟動失敗導致原本執行中的代理停止之情形）。`job.started`、`job.progress`、`job.canceling`、`job.completed`、`job.failed` 與 `job.canceled` 事件皆以完整的 `JobSnapshot` 物件作為 `payload`。選用 `time.Time` 欄位使用 `omitzero`，未設定的時間戳記會直接省略，而不會序列化為 `0001` 年。
+在規則新增／更新、部分修補、刪除、生效的群組批次切換與規則包匯入中，`rules.updated` 事件一律送出標準化的 `RulesResponse` 負載（`{version, rules, groups}`）。`cloudflare.updated` 於明確重新整理與排程池更新時送出 `CloudflarePoolStatus`。`speedtest.event` 於排程測速啟動、停止、完成或發生錯誤時送出 `SpeedTestScheduleStatus`。`hosts.applied` 於受管套用及手動原始 hosts 寫入（`action="manual"`）時送出 `ApplyOutcome`。`proxy.started` 與 `proxy.stopped` 送出 `ProxyStatus`（包含重新啟動失敗導致原本執行中的代理停止之情形）。`redirect.updated` 於安裝或移除作業系統本機回環重新導向規則時送出 `RedirectStatus`。`job.started`、`job.progress`、`job.canceling`、`job.completed`、`job.failed` 與 `job.canceled` 事件皆以完整的 `JobSnapshot` 物件作為 `payload`。選用 `time.Time` 欄位使用 `omitzero`，未設定的時間戳記會直接省略，而不會序列化為 `0001` 年。
 
 ```json
 {

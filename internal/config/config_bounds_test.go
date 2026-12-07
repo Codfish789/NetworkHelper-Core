@@ -1,6 +1,10 @@
 package config
 
 import (
+	"math"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -112,6 +116,122 @@ func TestIntervalAndProbeBounds(t *testing.T) {
 		cfg.Probe.CloudflareCacheDays = invalid
 		if _, err := Prepare(cfg); err == nil {
 			t.Fatalf("expected probe.cloudflareCacheDays=%d to be rejected", invalid)
+		}
+	}
+}
+
+func TestScoreWeightsRejectNaNInfAndExcessive(t *testing.T) {
+	// Direct struct validation via Prepare.
+	for _, bad := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), -0.1, 1000.1} {
+		cfg := Default()
+		cfg.Score.LatencyWeight = bad
+		if _, err := Prepare(cfg); err == nil {
+			t.Fatalf("CORE-M1: expected latencyWeight=%v to be rejected", bad)
+		}
+		cfg2 := Default()
+		cfg2.Score.SpeedWeight = bad
+		if _, err := Prepare(cfg2); err == nil {
+			t.Fatalf("CORE-M1: expected speedWeight=%v to be rejected", bad)
+		}
+	}
+
+	// YAML decoding regression for .nan / .inf / -.inf / > 1000.
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		name string
+		yaml string
+	}{
+		{"latency nan", "score:\n  latencyWeight: .nan\n  speedWeight: 0.3\n"},
+		{"latency inf", "score:\n  latencyWeight: .inf\n  speedWeight: 0.3\n"},
+		{"speed -inf", "score:\n  latencyWeight: 0.7\n  speedWeight: -.inf\n"},
+		{"speed over 1000", "score:\n  latencyWeight: 0.7\n  speedWeight: 1001\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(dir, strings.ReplaceAll(tc.name, " ", "_")+".yaml")
+			if err := os.WriteFile(p, []byte(tc.yaml), 0o600); err != nil {
+				t.Fatalf("write yaml: %v", err)
+			}
+			if _, err := LoadFile(p); err == nil {
+				t.Fatalf("CORE-M1: expected LoadFile(%s) to reject invalid YAML float", tc.name)
+			}
+		})
+	}
+}
+
+func TestSecretStrengthValidation(t *testing.T) {
+	// Empty secret allowed in local-only mode.
+	cfg := Default()
+	cfg.Control.Secret = ""
+	if _, err := Prepare(cfg); err != nil {
+		t.Fatalf("expected empty local secret to be valid, got %v", err)
+	}
+	// Short (<16) local secret rejected.
+	cfgShort := Default()
+	cfgShort.Control.Secret = "short-15-bytes!"
+	if _, err := Prepare(cfgShort); err == nil {
+		t.Fatal("CORE-M2: expected <16 byte local secret to be rejected")
+	}
+	// Exact 16-byte local secret accepted.
+	cfgLocal16 := Default()
+	cfgLocal16.Control.Secret = strings.Repeat("a", MinLocalSecretLen)
+	if _, err := Prepare(cfgLocal16); err != nil {
+		t.Fatalf("expected 16-byte local secret to be valid, got %v", err)
+	}
+	// External mode with <32 byte secret rejected.
+	cfgExtShort := Default()
+	cfgExtShort.Control.AllowExternal = true
+	cfgExtShort.Control.Listen = "0.0.0.0:35566"
+	cfgExtShort.Control.Secret = strings.Repeat("b", MinExternalSecretLen-1)
+	if _, err := Prepare(cfgExtShort); err == nil {
+		t.Fatal("CORE-M2: expected <32 byte external secret to be rejected")
+	}
+	// External mode with 32-byte secret accepted.
+	cfgExt32 := Default()
+	cfgExt32.Control.AllowExternal = true
+	cfgExt32.Control.Listen = "0.0.0.0:35566"
+	cfgExt32.Control.Secret = strings.Repeat("b", MinExternalSecretLen)
+	if _, err := Prepare(cfgExt32); err != nil {
+		t.Fatalf("expected 32-byte external secret to be valid, got %v", err)
+	}
+}
+
+func TestPortValidationAndProxyListenCollision(t *testing.T) {
+	for _, bad := range []string{"127.0.0.1:https", "127.0.0.1:70000", "127.0.0.1:-1", "127.0.0.1:080", "127.0.0.1:"} {
+		if err := ValidateControlListen(bad, false, "", ""); err == nil {
+			t.Fatalf("CORE-M6: expected ValidateControlListen(%q) to fail", bad)
+		}
+		cfg := Default()
+		cfg.Proxy.Listen = bad
+		if _, err := Prepare(cfg); err == nil {
+			t.Fatalf("CORE-M6: expected Prepare with proxy.listen=%q to fail", bad)
+		}
+	}
+
+	// Colliding proxy.listen and proxy.httpListen must be rejected.
+	for _, pair := range [][2]string{
+		{"127.0.0.1:8443", "127.0.0.1:8443"},
+		{"localhost:8443", "127.0.0.1:8443"},
+		{"127.0.0.7:8443", "127.0.0.7:8443"},
+	} {
+		cfg := Default()
+		cfg.Proxy.Listen = pair[0]
+		cfg.Proxy.HTTPListen = pair[1]
+		if _, err := Prepare(cfg); err == nil {
+			t.Fatalf("CORE-M6: expected collision between proxy.listen=%q and proxy.httpListen=%q to be rejected", pair[0], pair[1])
+		}
+	}
+
+	// Distinct ports, httpListen="off", and ephemeral :0 must be accepted.
+	for _, pair := range [][2]string{
+		{"127.0.0.1:443", "127.0.0.1:80"},
+		{"127.0.0.1:8443", "off"},
+		{"127.0.0.1:0", "127.0.0.1:0"},
+	} {
+		cfg := Default()
+		cfg.Proxy.Listen = pair[0]
+		cfg.Proxy.HTTPListen = pair[1]
+		if _, err := Prepare(cfg); err != nil {
+			t.Fatalf("expected proxy.listen=%q httpListen=%q to be valid, got %v", pair[0], pair[1], err)
 		}
 	}
 }

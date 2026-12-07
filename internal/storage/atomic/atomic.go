@@ -36,12 +36,14 @@ func writeFileInternal(path string, data []byte, mode fs.FileMode, private bool)
 		return fmt.Errorf("%w: empty path", ErrUnsafeTarget)
 	}
 	dir := filepath.Dir(path)
-	dirPerm := fs.FileMode(0o755)
 	if private {
-		dirPerm = 0o700
-	}
-	if err := os.MkdirAll(dir, dirPerm); err != nil {
-		return fmt.Errorf("create parent directory: %w", err)
+		if err := EnsurePrivateDir(dir); err != nil {
+			return fmt.Errorf("create private parent directory: %w", err)
+		}
+	} else {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("create parent directory: %w", err)
+		}
 	}
 
 	targetMode := mode
@@ -107,16 +109,39 @@ func writeFileInternal(path string, data []byte, mode fs.FileMode, private bool)
 	return nil
 }
 
-// CheckPrivateFile verifies that path is a regular non-symlink file with safe private permissions.
+// OpenRegularNoFollow opens path read-only without following symlinks or reparse points,
+// verifying on the open descriptor/handle that the target is a regular file.
+func OpenRegularNoFollow(path string) (*os.File, error) {
+	if path == "" {
+		return nil, fmt.Errorf("%w: empty path", ErrUnsafeTarget)
+	}
+	return openRegularNoFollowPlatform(path)
+}
+
+// CheckPrivateFile verifies that path is a regular non-symlink file with safe private permissions,
+// inspecting the opened file descriptor/handle directly without Lstat-then-Open TOCTOU.
 func CheckPrivateFile(path string) error {
-	info, err := os.Lstat(path)
+	f, err := OpenRegularNoFollow(path)
 	if err != nil {
 		return err
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return fmt.Errorf("%w: %s is not a regular file", ErrUnsafeTarget, path)
+	defer f.Close()
+	return verifyPrivateOpenFile(path, f)
+}
+
+// ReadBoundedPrivateFile opens path without following symlinks/reparse points, verifies strict
+// private permissions directly on the open handle, and reads at most maxBytes.
+// Missing files return an error satisfying os.IsNotExist.
+func ReadBoundedPrivateFile(path string, maxBytes int64) ([]byte, error) {
+	f, err := OpenRegularNoFollow(path)
+	if err != nil {
+		return nil, err
 	}
-	return verifyPrivatePermissions(path, info)
+	defer f.Close()
+	if err := verifyPrivateOpenFile(path, f); err != nil {
+		return nil, err
+	}
+	return readBoundedOpenFile(path, f, maxBytes)
 }
 
 // EnsurePrivateDir ensures dir exists as a real non-symlink/non-reparse directory
@@ -180,29 +205,28 @@ func RenameSafeRegularFileOnce(src, dst string) error {
 	return renameSafeFileOncePlatform(src, dst)
 }
 
-// ReadBoundedRegularFile reads a regular non-symlink file enforcing an upper byte limit.
-// Missing files return the underlying os.ErrNotExist error directly.
+// ReadBoundedRegularFile reads a regular non-symlink file enforcing an upper byte limit
+// directly via OpenRegularNoFollow (avoiding Lstat-then-Open TOCTOU).
+// Missing files return an error satisfying os.IsNotExist.
 func ReadBoundedRegularFile(path string, maxBytes int64) ([]byte, error) {
-	if path == "" {
-		return nil, fmt.Errorf("%w: empty path", ErrUnsafeTarget)
-	}
-	info, err := os.Lstat(path)
-	if err != nil {
-		return nil, err
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%w: %s is a symlink or non-regular file", ErrUnsafeTarget, path)
-	}
-	if maxBytes > 0 && info.Size() > maxBytes {
-		return nil, fmt.Errorf("%w: %s (%d > %d bytes)", ErrFileTooLarge, path, info.Size(), maxBytes)
-	}
-	f, err := os.Open(path)
+	f, err := OpenRegularNoFollow(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	if fi, serr := f.Stat(); serr == nil && !fi.Mode().IsRegular() {
+	return readBoundedOpenFile(path, f, maxBytes)
+}
+
+func readBoundedOpenFile(path string, f *os.File, maxBytes int64) ([]byte, error) {
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
 		return nil, fmt.Errorf("%w: %s is not a regular file", ErrUnsafeTarget, path)
+	}
+	if maxBytes > 0 && fi.Size() > maxBytes {
+		return nil, fmt.Errorf("%w: %s (%d > %d bytes)", ErrFileTooLarge, path, fi.Size(), maxBytes)
 	}
 	if maxBytes <= 0 {
 		return io.ReadAll(f)

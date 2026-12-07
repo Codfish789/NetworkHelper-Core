@@ -89,11 +89,12 @@ func TestCommitEvaluatedResultsDriftValidation(t *testing.T) {
 func TestLogRingSanitizesStoredAndPublishedEntries(t *testing.T) {
 	bus := NewEventBus()
 	defer bus.Close()
-	_, _, ch, unsub, err := bus.Subscribe(0)
+	sub, err := bus.Subscribe(0)
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
-	defer unsub()
+	defer sub.Close()
+	ch := sub.Events
 
 	ring := NewLogRing(bus, nil)
 	ring.Warn("ctrl\x1b[31m\ncomp", "msg \x1b]0;pwn\x07\x1b[2Jline\r\n\x07\u0085\u2028\u2029", map[string]any{

@@ -13,26 +13,26 @@ func TestEventBusBacklogAndGapDetection(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		bus.Publish("test.tick", "", i)
 	}
-	backlog, gap, _, cancel, err := bus.Subscribe(7)
+	sub, err := bus.Subscribe(7)
 	if err != nil {
 		t.Fatalf("Subscribe failed: %v", err)
 	}
-	defer cancel()
-	if gap || len(backlog) != 3 || backlog[0].Seq != 8 || backlog[2].Seq != 10 {
-		t.Fatalf("unexpected backlog: gap=%v len=%d", gap, len(backlog))
+	defer sub.Close()
+	if sub.Gap || sub.Cursor != 10 || len(sub.Backlog) != 3 || sub.Backlog[0].Seq != 8 || sub.Backlog[2].Seq != 10 {
+		t.Fatalf("unexpected backlog: gap=%v cursor=%d len=%d", sub.Gap, sub.Cursor, len(sub.Backlog))
 	}
 
 	// Overflow ring buffer to trigger gap detection
 	for i := 0; i < defaultEventRingCap+20; i++ {
 		bus.Publish("test.fill", "", i)
 	}
-	_, gap2, _, cancel2, err := bus.Subscribe(1)
+	sub2, err := bus.Subscribe(1)
 	if err != nil {
 		t.Fatalf("Subscribe 2 failed: %v", err)
 	}
-	defer cancel2()
-	if !gap2 {
-		t.Fatalf("expected resync gap=true when cursor fell behind ring buffer")
+	defer sub2.Close()
+	if !sub2.Gap || sub2.Cursor != bus.Cursor() {
+		t.Fatalf("expected resync gap=true with atomic cursor when cursor fell behind ring buffer: gap=%v cursor=%d", sub2.Gap, sub2.Cursor)
 	}
 }
 

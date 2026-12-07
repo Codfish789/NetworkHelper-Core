@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/Codfish789/NetworkHelper-Core/internal/storage/atomic"
 )
 
 // ErrTimeout is returned when a cross-process file lock cannot be acquired in time.
@@ -53,8 +56,11 @@ func Acquire(ctx context.Context, lockPath string, opts Options) (*Handle, error
 	if opts.PollInterval <= 0 {
 		opts.PollInterval = DefaultOptions().PollInterval
 	}
-	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
-		return nil, fmt.Errorf("create lock parent dir: %w", err)
+	lockDir := filepath.Dir(lockPath)
+	if _, serr := os.Lstat(lockDir); os.IsNotExist(serr) {
+		if err := atomic.EnsurePrivateDir(lockDir); err != nil {
+			return nil, fmt.Errorf("create lock parent dir: %w", err)
+		}
 	}
 
 	deadline := time.Now().Add(opts.Timeout)
@@ -112,18 +118,29 @@ func (h *Handle) Release() error {
 	return closeErr
 }
 
-// InspectHolder returns a best-effort human-readable summary of the last recorded lock owner.
+// InspectHolder returns a best-effort human-readable summary of the active lock owner.
+// Opens the lock file with no-follow semantics and non-destructively probes whether the OS lock
+// is actively held so stale metadata left behind after a crash is not reported as an active lock.
 func InspectHolder(lockPath string) string {
-	info, err := os.Lstat(lockPath)
-	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() > 4096 {
+	f, err := atomic.OpenRegularNoFollow(lockPath)
+	if err != nil {
 		return ""
 	}
-	data, err := os.ReadFile(lockPath)
-	if err != nil || len(data) == 0 {
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() > 4096 {
+		return ""
+	}
+	data, err := io.ReadAll(io.LimitReader(f, 4097))
+	if err != nil || len(data) == 0 || len(data) > 4096 {
 		return ""
 	}
 	var m Metadata
 	if json.Unmarshal(data, &m) != nil || m.PID <= 0 {
+		return ""
+	}
+	if held, perr := probeLockHeld(f); perr == nil && !held {
 		return ""
 	}
 	return fmt.Sprintf("pid=%d since=%s", m.PID, m.AcquiredAt.UTC().Format(time.RFC3339))

@@ -111,6 +111,7 @@ func TestMITMProxyRandomSNIAndAllowlistTunnel(t *testing.T) {
 		UpstreamRootCAs:  upRootPool,
 		UpstreamPort:     upPort,
 	})
+	srv.allowLoopbackUpstream = true
 	cfg := v1.ProxyConfig{
 		Enabled:        true,
 		Listen:         "127.0.0.1:0",
@@ -229,6 +230,7 @@ func TestDialUpstreamTCPCancelDoesNotDeadlock(t *testing.T) {
 	srv := NewServer(ServerOptions{
 		UpstreamResolver: staticUpstream{ips: []string{"127.0.0.1", "127.0.0.2"}},
 	})
+	srv.allowLoopbackUpstream = true
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	done := make(chan struct{})
@@ -346,6 +348,7 @@ func TestProxyUpgradeRejectsNon101Response(t *testing.T) {
 		UpstreamResolver: staticUpstream{ips: []string{"127.0.0.1"}},
 		UpstreamHTTPPort: upPort,
 	})
+	srv.allowLoopbackUpstream = true
 	cfg := v1.ProxyConfig{
 		Enabled:        true,
 		Listen:         "127.0.0.1:0",
@@ -423,6 +426,7 @@ func TestProxyOnLogEmitsDebugAndWarnEvents(t *testing.T) {
 			logMu.Unlock()
 		},
 	})
+	srv.allowLoopbackUpstream = true
 	cfg := v1.ProxyConfig{
 		Listen:         "127.0.0.1:0",
 		HTTPListen:     "127.0.0.1:0",
@@ -475,5 +479,30 @@ func TestProxyOnLogEmitsDebugAndWarnEvents(t *testing.T) {
 	}
 	if !sawDebugOK || !sawWarnFail {
 		t.Fatalf("expected both debug ok and warn upstream_error logs, got sawDebugOK=%v sawWarnFail=%v events=%+v", sawDebugOK, sawWarnFail, events)
+	}
+}
+
+func TestProxyValidateStartConfigCollisionAndPorts(t *testing.T) {
+	caDir := filepath.Join(t.TempDir(), "ca")
+
+	for _, bad := range []v1.ProxyConfig{
+		{Listen: "127.0.0.1:https", HTTPListen: "off"},
+		{Listen: "127.0.0.1:70000", HTTPListen: "off"},
+		{Listen: "127.0.0.1:8443", HTTPListen: "127.0.0.1:8443"},
+		{Listen: "localhost:8443", HTTPListen: "127.0.0.1:8443"},
+	} {
+		if err := ValidateStartConfig(bad, caDir); err == nil {
+			t.Fatalf("CORE-M6: expected ValidateStartConfig(%+v) to fail", bad)
+		}
+	}
+}
+
+func TestProxyDialUpstreamRejectsNonPublicIPsByDefault(t *testing.T) {
+	srv := NewServer(ServerOptions{
+		UpstreamResolver: staticUpstream{ips: []string{"127.0.0.1", "169.254.169.254", "10.0.0.1", "::1"}},
+	})
+	_, _, err := srv.dialUpstreamTCP(context.Background(), "example.com", 443)
+	if err == nil || !strings.Contains(err.Error(), "no routable public upstream candidates") {
+		t.Fatalf("CORE-L7: expected default proxy to reject non-public upstream IPs, got err=%v", err)
 	}
 }

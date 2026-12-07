@@ -63,6 +63,37 @@ func replaceFile(tmpPath, targetPath string, mode fs.FileMode, private bool) err
 	return nil
 }
 
+func openRegularNoFollowPlatform(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, fmt.Errorf("%w: %s is a symlink", ErrUnsafeTarget, path)
+		}
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("%w: %s is not a regular file", ErrUnsafeTarget, path)
+	}
+	return f, nil
+}
+
+func verifyPrivateOpenFile(path string, f *os.File) error {
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: %s is not a regular file", ErrUnsafeTarget, path)
+	}
+	return verifyPrivatePermissions(path, info)
+}
+
 func verifyPrivatePermissions(path string, info fs.FileInfo) error {
 	perm := info.Mode().Perm()
 	if perm&0o077 != 0 {

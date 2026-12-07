@@ -19,7 +19,7 @@ Machine-readable schema: [api/openapi-v1.yaml](../api/openapi-v1.yaml)
    - Socket directory created `0700`, socket `0600`.
    - Server and SDK clients (`pkg/api/v1`) both verify peer credentials (`SO_PEERCRED` / `LOCAL_PEERCRED`) matching allowed UIDs (owner or root).
 3. **Windows Named Pipe** (`--control-ipc \\.\pipe\networkhelper-core`)
-   - Created with explicit SDDL DACL allowing only `SYSTEM`, `BUILTIN\Administrators`, and the owning user SID.
+   - Created with explicit SDDL DACL allowing only `SYSTEM`, `BUILTIN\Administrators`, and `OWNER RIGHTS (OW)`.
    - Created with `PIPE_REJECT_REMOTE_CLIENTS` to block SMB/network clients.
    - SDK clients (`pkg/api/v1`) verify pipe server Owner SID (`SY`, `BA`, or current user) immediately after `CreateFile` to mitigate local pipe squatting.
 
@@ -97,8 +97,8 @@ All `4xx` / `5xx` responses return:
 | `POST` | `/api/v1/ca/remove` | Remove CA from OS + Chromium NSS trust stores |
 | `POST` | `/api/v1/ca/rotate` | Generate a fresh Root CA keypair and optionally reinstall OS + NSS trust (`{"reinstallTrust": true}`) |
 | `GET` | `/api/v1/redirect/status` | Inspect loopback 443 redirection state |
-| `POST` | `/api/v1/redirect/install` | Install idempotent loopback redirection (Linux `iptables` / `ip6tables` / `nftables`) |
-| `POST` | `/api/v1/redirect/remove` | Remove loopback redirection (`iptables` / `ip6tables` / `nftables`) |
+| `POST` | `/api/v1/redirect/install` | Install idempotent loopback redirection (Linux `iptables` / `ip6tables` / `nftables`) and emit `redirect.updated` SSE event |
+| `POST` | `/api/v1/redirect/remove` | Remove loopback redirection (`iptables` / `ip6tables` / `nftables`) and emit `redirect.updated` SSE event |
 | `GET` | `/api/v1/scheduler/status` | Inspect dual-cycle scheduler status and recent events |
 | `POST` | `/api/v1/scheduler/start` | Start scheduler (optional runtime overrides) |
 | `POST` | `/api/v1/scheduler/stop` | Stop scheduler |
@@ -130,7 +130,7 @@ All `4xx` / `5xx` responses return:
 
 ## 4. SSE Event Envelope
 
-`rules.updated` events always emit the normalized `RulesResponse` payload (`{version, rules, groups}`) across rule upserts, patches, deletes, effective group toggles, and pack imports. `cloudflare.updated` emits `CloudflarePoolStatus` on explicit refreshes and scheduled pool updates. `speedtest.event` emits `SpeedTestScheduleStatus` when scheduled speed testing starts, stops, completes, or errors. `hosts.applied` emits `ApplyOutcome` for managed applies and manual raw hosts writes (`action="manual"`). `proxy.started` and `proxy.stopped` emit `ProxyStatus` (including when a running proxy stops during a failed restart). `job.started`, `job.progress`, `job.canceling`, `job.completed`, `job.failed`, and `job.canceled` events emit the full `JobSnapshot` object as `payload`. Optional `time.Time` fields use `omitzero` so unset timestamps are omitted rather than serialized as year `0001`.
+`rules.updated` events always emit the normalized `RulesResponse` payload (`{version, rules, groups}`) across rule upserts, patches, deletes, effective group toggles, and pack imports. `cloudflare.updated` emits `CloudflarePoolStatus` on explicit refreshes and scheduled pool updates. `speedtest.event` emits `SpeedTestScheduleStatus` when scheduled speed testing starts, stops, completes, or errors. `hosts.applied` emits `ApplyOutcome` for managed applies and manual raw hosts writes (`action="manual"`). `proxy.started` and `proxy.stopped` emit `ProxyStatus` (including when a running proxy stops during a failed restart). `redirect.updated` emits `RedirectStatus` when OS loopback redirection is installed or removed. `job.started`, `job.progress`, `job.canceling`, `job.completed`, `job.failed`, and `job.canceled` events emit the full `JobSnapshot` object as `payload`. Optional `time.Time` fields use `omitzero` so unset timestamps are omitted rather than serialized as year `0001`.
 
 ```json
 {

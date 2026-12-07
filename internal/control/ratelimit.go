@@ -18,13 +18,14 @@ const (
 // RateLimitConfig tunes per-client control-plane rate limits.
 // Zero values fall back to safe production defaults.
 type RateLimitConfig struct {
-	AuthFailureBurst    int
-	AuthFailureWindow   time.Duration
-	SSETicketBurst      int
-	SSETicketWindow     time.Duration
-	MutationBurst       int
-	MutationWindow      time.Duration
-	DisableRateLimiting bool
+	AuthFailureBurst      int
+	AuthFailureWindow     time.Duration
+	LocalAuthFailureDelay time.Duration
+	SSETicketBurst        int
+	SSETicketWindow       time.Duration
+	MutationBurst         int
+	MutationWindow        time.Duration
+	DisableRateLimiting   bool
 }
 
 func defaultRateLimitConfig(in RateLimitConfig) RateLimitConfig {
@@ -33,6 +34,9 @@ func defaultRateLimitConfig(in RateLimitConfig) RateLimitConfig {
 	}
 	if in.AuthFailureWindow <= 0 {
 		in.AuthFailureWindow = 60 * time.Second
+	}
+	if in.LocalAuthFailureDelay <= 0 {
+		in.LocalAuthFailureDelay = 200 * time.Millisecond
 	}
 	if in.SSETicketBurst <= 0 {
 		in.SSETicketBurst = 20
@@ -154,10 +158,25 @@ func (l *keyedLimiter) isBlocked(key string) (bool, int) {
 	return true, secs
 }
 
-// recordPenalty consumes 1 token on a failed authentication attempt.
+// recordPenalty consumes 1 token on a failed authentication attempt. When already
+// exhausted (<1 token), any partial fractional refill is cleared so sustained brute-force
+// traffic cannot gradually refill a free unthrottled attempt.
 func (l *keyedLimiter) recordPenalty(key string) (blocked bool, retryAfter int) {
-	allowed, retry := l.allow(key)
-	return !allowed, retry
+	now := time.Now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	b := l.getLocked(key, now)
+	if b.tokens >= 1.0 {
+		b.tokens -= 1.0
+		return false, 0
+	}
+	b.tokens = 0
+	needed := 1.0 / l.refillRate
+	secs := int(math.Ceil(needed))
+	if secs < 1 {
+		secs = 1
+	}
+	return true, secs
 }
 
 func isIPCRemoteAddr(addr string) bool {

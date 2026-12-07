@@ -3,6 +3,7 @@
 package atomic
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -105,5 +106,55 @@ func TestWindowsProgramDataCanonicalizationAndExistingDACLTightening(t *testing.
 	}
 	if ctrl&windows.SE_DACL_PROTECTED == 0 {
 		t.Fatalf("expected EnsurePrivateDir to set SE_DACL_PROTECTED on pre-existing directory")
+	}
+
+	// 4. CORE-M5: OpenRegularNoFollow must reject hardlinked files on Windows.
+	origFile := filepath.Join(t.TempDir(), "orig.key")
+	if err := WritePrivateFile(origFile, []byte("secret-data")); err != nil {
+		t.Fatalf("WritePrivateFile orig: %v", err)
+	}
+	hardLink := filepath.Join(filepath.Dir(origFile), "hardlink.key")
+	if err := os.Link(origFile, hardLink); err != nil {
+		t.Fatalf("os.Link: %v", err)
+	}
+	if f, err := OpenRegularNoFollow(hardLink); !errors.Is(err, ErrUnsafeTarget) {
+		if f != nil {
+			_ = f.Close()
+		}
+		t.Fatalf("CORE-M5: expected OpenRegularNoFollow to reject hardlinked file with ErrUnsafeTarget, got %v", err)
+	}
+
+	// 5. CORE-M5: WritePrivateFile creates brand-new parent directories with SE_DACL_PROTECTED.
+	newParent := filepath.Join(t.TempDir(), "fresh-private-dir")
+	if err := WritePrivateFile(filepath.Join(newParent, "ca.key"), []byte("key")); err != nil {
+		t.Fatalf("WritePrivateFile nested: %v", err)
+	}
+	pNewParent, err := windows.UTF16PtrFromString(newParent)
+	if err != nil {
+		t.Fatalf("UTF16PtrFromString newParent: %v", err)
+	}
+	hNew, err := windows.CreateFile(
+		pNewParent,
+		windows.READ_CONTROL,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT,
+		0,
+	)
+	if err != nil {
+		t.Fatalf("open newParent handle: %v", err)
+	}
+	defer func() { _ = windows.CloseHandle(hNew) }()
+	sdNew, err := windows.GetSecurityInfo(hNew, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatalf("GetSecurityInfo newParent: %v", err)
+	}
+	ctrlNew, _, err := sdNew.Control()
+	if err != nil {
+		t.Fatalf("sdNew.Control: %v", err)
+	}
+	if ctrlNew&windows.SE_DACL_PROTECTED == 0 {
+		t.Fatalf("CORE-M5: expected WritePrivateFile parent dir to have SE_DACL_PROTECTED")
 	}
 }

@@ -51,17 +51,18 @@ type proxyGeneration struct {
 
 // Server is a loopback-only local MITM HTTPS + optional HTTP reverse proxy.
 type Server struct {
-	mu               sync.Mutex
-	running          bool
-	cfg              v1.ProxyConfig
-	caDir            string
-	allowlistPtr     atomic.Pointer[Allowlist]
-	gen              *proxyGeneration
-	upstreamResolver UpstreamResolver
-	upstreamRootCAs  *x509.CertPool
-	upstreamPort     int // default 443; overridable in tests
-	upstreamHTTPPort int // default 80; overridable in tests
-	onLog            LogFunc
+	mu                    sync.Mutex
+	running               bool
+	cfg                   v1.ProxyConfig
+	caDir                 string
+	allowlistPtr          atomic.Pointer[Allowlist]
+	gen                   *proxyGeneration
+	upstreamResolver      UpstreamResolver
+	upstreamRootCAs       *x509.CertPool
+	upstreamPort          int // default 443; overridable in tests
+	upstreamHTTPPort      int // default 80; overridable in tests
+	allowLoopbackUpstream bool
+	onLog                 LogFunc
 
 	startedAt       time.Time
 	restartRequired bool
@@ -101,18 +102,34 @@ func NewServer(opts ServerOptions) *Server {
 	}
 }
 
-// ValidateStartConfig verifies loopback listen addresses and ensures the local CA is valid
-// before stopping an active proxy listener during a restart.
-func ValidateStartConfig(cfg v1.ProxyConfig, caDir string) error {
-	host, _, err := net.SplitHostPort(cfg.Listen)
+func validateListenAddrs(cfg v1.ProxyConfig) error {
+	host, portStr, err := net.SplitHostPort(cfg.Listen)
 	if err != nil || !netguard.IsLoopbackHost(host) {
 		return fmt.Errorf("refusing to bind proxy.listen %q: must be loopback", cfg.Listen)
 	}
+	if _, perr := netguard.ParseValidPort(portStr, true); perr != nil {
+		return fmt.Errorf("refusing to bind proxy.listen %q: %w", cfg.Listen, perr)
+	}
 	if cfg.HTTPListen != "" && cfg.HTTPListen != proxyHTTPOff {
-		hHost, _, herr := net.SplitHostPort(cfg.HTTPListen)
+		hHost, hPortStr, herr := net.SplitHostPort(cfg.HTTPListen)
 		if herr != nil || !netguard.IsLoopbackHost(hHost) {
 			return fmt.Errorf("refusing to bind proxy.httpListen %q: must be loopback", cfg.HTTPListen)
 		}
+		if _, perr := netguard.ParseValidPort(hPortStr, true); perr != nil {
+			return fmt.Errorf("refusing to bind proxy.httpListen %q: %w", cfg.HTTPListen, perr)
+		}
+		if netguard.ListenAddrsCollide(cfg.Listen, cfg.HTTPListen) {
+			return fmt.Errorf("refusing to bind proxy: proxy.listen %q collides with proxy.httpListen %q", cfg.Listen, cfg.HTTPListen)
+		}
+	}
+	return nil
+}
+
+// ValidateStartConfig verifies loopback listen addresses, port validity, listener collisions,
+// and ensures the local CA is valid before stopping an active proxy listener during a restart.
+func ValidateStartConfig(cfg v1.ProxyConfig, caDir string) error {
+	if err := validateListenAddrs(cfg); err != nil {
+		return err
 	}
 	if _, err := InitCA(caDir); err != nil {
 		return fmt.Errorf("initialize local CA: %w", err)
@@ -129,19 +146,9 @@ func (s *Server) Start(cfg v1.ProxyConfig, caDir string, effectiveAllowed []stri
 		return fmt.Errorf("proxy is already running")
 	}
 
-	host, _, err := net.SplitHostPort(cfg.Listen)
-	if err != nil || !netguard.IsLoopbackHost(host) {
-		startErr := fmt.Errorf("refusing to bind proxy.listen %q: must be loopback", cfg.Listen)
-		s.setLastError(startErr.Error())
-		return startErr
-	}
-	if cfg.HTTPListen != "" && cfg.HTTPListen != proxyHTTPOff {
-		hHost, _, herr := net.SplitHostPort(cfg.HTTPListen)
-		if herr != nil || !netguard.IsLoopbackHost(hHost) {
-			startErr := fmt.Errorf("refusing to bind proxy.httpListen %q: must be loopback", cfg.HTTPListen)
-			s.setLastError(startErr.Error())
-			return startErr
-		}
+	if err := validateListenAddrs(cfg); err != nil {
+		s.setLastError(err.Error())
+		return err
 	}
 
 	caPair, err := InitCA(caDir)
@@ -281,6 +288,15 @@ func (s *Server) UpdateAllowlist(allowAll bool, effectiveAllowed []string) {
 
 func (s *Server) currentAllowlist() *Allowlist {
 	return s.allowlistPtr.Load()
+}
+
+// IsDomainAllowed reports whether host is permitted by the currently active proxy allowlist.
+func (s *Server) IsDomainAllowed(host string) bool {
+	al := s.allowlistPtr.Load()
+	if al == nil {
+		return false
+	}
+	return al.Allowed(host)
 }
 
 // MarkRestartRequired flags that staged proxy configuration differs from the active listeners.

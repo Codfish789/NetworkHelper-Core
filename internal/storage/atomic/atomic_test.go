@@ -34,3 +34,30 @@ func TestWriteAndPrivateFile(t *testing.T) {
 		t.Fatalf("expected ErrUnsafeTarget for directory, got %v", err)
 	}
 }
+
+func TestOpenRegularNoFollowAndBoundedPrivateRead(t *testing.T) {
+	dir := t.TempDir()
+
+	// Missing file returns os.ErrNotExist.
+	if _, err := OpenRegularNoFollow(filepath.Join(dir, "missing.txt")); !os.IsNotExist(err) {
+		t.Fatalf("CORE-M5: expected os.IsNotExist on missing file, got %v", err)
+	}
+
+	// Directory returns ErrUnsafeTarget.
+	if _, err := OpenRegularNoFollow(dir); !errors.Is(err, ErrUnsafeTarget) {
+		t.Fatalf("CORE-M5: expected ErrUnsafeTarget on directory, got %v", err)
+	}
+
+	// Bounded private file read enforces maxBytes and verifies private perms on same open handle.
+	privPath := filepath.Join(dir, "nested", "priv.key")
+	if err := WritePrivateFile(privPath, []byte("0123456789")); err != nil {
+		t.Fatalf("WritePrivateFile: %v", err)
+	}
+	got, err := ReadBoundedPrivateFile(privPath, 16)
+	if err != nil || string(got) != "0123456789" {
+		t.Fatalf("ReadBoundedPrivateFile valid: got=%q err=%v", string(got), err)
+	}
+	if _, err := ReadBoundedPrivateFile(privPath, 5); err == nil {
+		t.Fatal("CORE-M5: expected ReadBoundedPrivateFile to reject oversized file")
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 
@@ -128,9 +129,31 @@ func resolveNSSDir(cfg v1.ProxyConfig) string {
 		if !isSafeExistingDir(base) {
 			return ""
 		}
-		cand := filepath.Join(base, "pki", "nssdb")
-		if isSafeExistingDir(cand) {
-			return cand
+		for _, cand := range []string{
+			filepath.Join(base, ".pki", "nssdb"),
+			filepath.Join(base, "pki", "nssdb"),
+		} {
+			if isSafeExistingDir(cand) {
+				return cand
+			}
+		}
+		return ""
+	}
+	if uName := strings.TrimSpace(cfg.NSSUser); uName != "" {
+		if strings.ContainsAny(uName, "/\\ \t\r\n\x00") || strings.Contains(uName, "..") {
+			return ""
+		}
+		u, err := user.Lookup(uName)
+		if err != nil || u == nil || !isSafeExistingDir(u.HomeDir) {
+			return ""
+		}
+		for _, cand := range []string{
+			filepath.Join(u.HomeDir, ".pki", "nssdb"),
+			filepath.Join(u.HomeDir, ".local", "share", "pki", "nssdb"),
+		} {
+			if isSafeExistingDir(cand) {
+				return cand
+			}
 		}
 		return ""
 	}

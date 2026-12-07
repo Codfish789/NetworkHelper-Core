@@ -4,6 +4,7 @@ import (
 	"embed"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"sort"
 	"strconv"
@@ -125,15 +126,19 @@ func ParseAcceptLanguage(header string) (Locale, bool) {
 		segs := strings.Split(part, ";")
 		tag := strings.TrimSpace(segs[0])
 		q := 1.0
+		invalidQ := false
 		for _, param := range segs[1:] {
 			param = strings.TrimSpace(param)
 			if strings.HasPrefix(strings.ToLower(param), "q=") {
-				if v, err := strconv.ParseFloat(strings.TrimSpace(param[2:]), 64); err == nil {
-					q = v
+				v, err := strconv.ParseFloat(strings.TrimSpace(param[2:]), 64)
+				if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 1 {
+					invalidQ = true
+					break
 				}
+				q = v
 			}
 		}
-		if q <= 0 {
+		if invalidQ || q <= 0 {
 			continue
 		}
 		if loc, ok := matchTag(tag); ok {

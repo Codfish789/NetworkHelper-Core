@@ -205,9 +205,11 @@ func (s *Scheduler) runLoop(ctx context.Context, refreshSec, healthSec int, onSt
 			return
 		case <-refreshCh:
 			s.executeRefresh(ctx, "scheduled refresh")
-			if refreshTicker != nil && refreshDur > 0 {
+			if refreshTicker != nil && refreshDur > 0 && ctx.Err() == nil && s.bg.isRunning() {
 				s.mu.Lock()
-				s.nextRefreshAt = time.Now().UTC().Add(refreshDur)
+				if ctx.Err() == nil && s.bg.isRunning() {
+					s.nextRefreshAt = time.Now().UTC().Add(refreshDur)
+				}
 				s.mu.Unlock()
 			}
 		case <-healthCh:
@@ -273,10 +275,12 @@ func (s *Scheduler) executeHealth(ctx context.Context, refreshDur time.Duration,
 	s.mu.Unlock()
 
 	s.executeRefresh(ctx, "health recovery")
-	if refreshTicker != nil && refreshDur > 0 {
+	if refreshTicker != nil && refreshDur > 0 && ctx.Err() == nil && s.bg.isRunning() {
 		refreshTicker.Reset(refreshDur)
 		s.mu.Lock()
-		s.nextRefreshAt = time.Now().UTC().Add(refreshDur)
+		if ctx.Err() == nil && s.bg.isRunning() {
+			s.nextRefreshAt = time.Now().UTC().Add(refreshDur)
+		}
 		s.mu.Unlock()
 	}
 }

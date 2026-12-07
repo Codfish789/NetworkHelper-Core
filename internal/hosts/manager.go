@@ -65,7 +65,8 @@ func NewManager(hostsPath, backupDir string) *Manager {
 // Path returns the active hosts file path.
 func (m *Manager) Path() string { return m.hostsPath }
 
-// CanWrite verifies non-destructively whether the current process has permission to write hosts.
+// CanWrite verifies non-destructively whether the current process has permission to write hosts
+// and create temporary files in its parent directory for atomic replacement.
 func (m *Manager) CanWrite() error {
 	info, err := os.Lstat(m.hostsPath)
 	if err != nil {
@@ -78,7 +79,22 @@ func (m *Manager) CanWrite() error {
 	if err != nil {
 		return err
 	}
-	return f.Close()
+	if err := f.Close(); err != nil {
+		return err
+	}
+	// Verify parent directory writability needed for atomic temp-file creation without leaving files behind.
+	var rnd [8]byte
+	if _, rerr := rand.Read(rnd[:]); rerr != nil {
+		return rerr
+	}
+	probePath := filepath.Join(filepath.Dir(m.hostsPath), ".nh-write-probe-"+hex.EncodeToString(rnd[:]))
+	pf, perr := os.OpenFile(probePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if perr != nil {
+		return fmt.Errorf("hosts parent directory not writable: %w", perr)
+	}
+	_ = pf.Close()
+	_ = os.Remove(probePath)
+	return nil
 }
 
 // Read returns the raw hosts file bytes after rejecting symlinks, non-regular files, and oversized files.
@@ -389,20 +405,31 @@ func (m *Manager) backupDirectory() string {
 
 func (m *Manager) writeBackup(raw []byte) error {
 	dir := m.backupDirectory()
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
+	writeFn := atomic.WritePrivateFile
+	if m.backupDir != "" {
+		if err := atomic.EnsurePrivateDir(dir); err != nil {
+			return err
+		}
+	} else {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+		// Avoid tightening ACLs/modes of system directories like /etc when backupDir is unset.
+		writeFn = func(path string, data []byte) error {
+			return atomic.WriteFile(path, data, 0o600)
+		}
 	}
 	// Preserve an immutable initial baseline copy separately from rolling 10-backup rotation.
 	initialPath := filepath.Join(dir, InitialBackupID)
 	if _, err := os.Lstat(initialPath); os.IsNotExist(err) {
-		if werr := atomic.WritePrivateFile(initialPath, raw); werr != nil {
+		if werr := writeFn(initialPath, raw); werr != nil {
 			return werr
 		}
 	}
 	var rnd [4]byte
 	_, _ = rand.Read(rnd[:])
 	name := fmt.Sprintf("hosts.orig-%s-%s.bak", time.Now().UTC().Format("20060102-150405.000"), hex.EncodeToString(rnd[:]))
-	if err := atomic.WritePrivateFile(filepath.Join(dir, name), raw); err != nil {
+	if err := writeFn(filepath.Join(dir, name), raw); err != nil {
 		return err
 	}
 	// Retain at most 10 rolling backups while never deleting hosts.initial.bak.

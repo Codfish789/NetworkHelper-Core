@@ -418,6 +418,9 @@ func (d *Daemon) evaluateSingleRule(
 				} else {
 					res.Reason = "Suspected SNI/TLS blocking across candidates. Hosts rewrite skipped to avoid broken entries."
 				}
+				for i := range metrics {
+					netprobe.SanitizeCandidateMetric(&metrics[i])
+				}
 				res.Candidates = metrics
 				res.DurationMs = time.Since(start).Milliseconds()
 				return res

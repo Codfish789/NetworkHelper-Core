@@ -38,4 +38,22 @@ func TestRunServeRejectsExternalNoSecretAndEmptySecretFile(t *testing.T) {
 	if code := runServe([]string{"--data-dir", dir, "--control-listen", "127.0.0.1:0", "--secret-file", emptySec}); code != 2 {
 		t.Fatalf("expected exit 2 for empty --secret-file, got %d", code)
 	}
+
+	// CORE-M2: short (<16 bytes) local secret file must be rejected.
+	shortLocalSec := filepath.Join(dir, "short-local.secret")
+	if err := atomic.WritePrivateFile(shortLocalSec, []byte("short-secret\n")); err != nil {
+		t.Fatalf("write short local secret file: %v", err)
+	}
+	if code := runServe([]string{"--data-dir", dir, "--control-listen", "127.0.0.1:0", "--secret-file", shortLocalSec}); code != 2 {
+		t.Fatalf("CORE-M2: expected exit 2 for <16-byte local --secret-file, got %d", code)
+	}
+
+	// CORE-M2: 20-byte (<32 bytes) secret file must be rejected for external control bind.
+	shortExtSec := filepath.Join(dir, "short-ext.secret")
+	if err := atomic.WritePrivateFile(shortExtSec, []byte("0123456789abcdefghij\n")); err != nil {
+		t.Fatalf("write short ext secret file: %v", err)
+	}
+	if code := runServe([]string{"--data-dir", dir, "--control-listen", "0.0.0.0:35999", "--secret-file", shortExtSec}); code != 2 {
+		t.Fatalf("CORE-M2: expected exit 2 for <32-byte external --secret-file, got %d", code)
+	}
 }

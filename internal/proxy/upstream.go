@@ -85,12 +85,29 @@ func (s *Server) dialUpstreamTCP(ctx context.Context, domain string, port int) (
 }
 
 func (s *Server) dialUpstreamTCPExcluding(ctx context.Context, domain string, port int, exclude map[string]bool) (net.Conn, string, error) {
-	ips, err := s.resolveUpstreamIPs(ctx, domain)
+	rawIPs, err := s.resolveUpstreamIPs(ctx, domain)
 	if err != nil {
 		return nil, "", fmt.Errorf("no upstream candidates for %s: %w", domain, err)
 	}
-	if len(ips) == 0 {
+	if len(rawIPs) == 0 {
 		return nil, "", fmt.Errorf("no upstream candidates for %s", domain)
+	}
+	// Defense-in-depth SSRF boundary: enforce publicly routable upstream IPs regardless of
+	// custom UpstreamResolver implementation (loopback permitted only for in-package unit tests).
+	ips := make([]string, 0, len(rawIPs))
+	for _, rawIP := range rawIPs {
+		if pub, ok := netguard.ParseRoutablePublicIP(rawIP); ok {
+			ips = append(ips, pub)
+			continue
+		}
+		if s.allowLoopbackUpstream {
+			if ip := net.ParseIP(rawIP); ip != nil && ip.IsLoopback() {
+				ips = append(ips, ip.String())
+			}
+		}
+	}
+	if len(ips) == 0 {
+		return nil, "", fmt.Errorf("no routable public upstream candidates for %s", domain)
 	}
 	if len(exclude) > 0 {
 		filtered := make([]string, 0, len(ips))

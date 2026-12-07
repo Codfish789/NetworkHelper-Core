@@ -466,18 +466,25 @@ func (d *Daemon) WriteHostsRaw(ctx context.Context, req v1.HostsRawWriteRequest)
 			return v1.NewAPIError(v1.ErrCodeValidationFailed, err.Error(), false, nil)
 		}
 
-		if err := d.hostsMgr.CanWrite(); err != nil {
-			d.auditLog.Record("hosts.manual_write", "api", "error", err.Error(), nil)
-			return v1.NewAPIError(v1.ErrCodeHostsPermissionDenied, fmt.Sprintf("hosts file not writable: %v", err), false, nil)
-		}
-
 		expectedDigest := strings.TrimSpace(req.ExpectedDigest)
-		if expectedDigest == "" {
-			if _, serr := os.Lstat(d.hostsMgr.Path()); serr == nil {
+		if _, serr := os.Lstat(d.hostsMgr.Path()); serr == nil {
+			if expectedDigest == "" {
 				msg := "expectedDigest is required when updating an existing hosts file"
 				d.auditLog.Record("hosts.manual_write", "api", "error", msg, nil)
 				return v1.NewAPIError(v1.ErrCodeValidationFailed, msg, false, nil)
 			}
+		} else if os.IsNotExist(serr) {
+			msg := fmt.Sprintf("hosts file not found: %v", serr)
+			d.auditLog.Record("hosts.manual_write", "api", "error", msg, nil)
+			return v1.NewAPIError(v1.ErrCodeNotFound, msg, false, nil)
+		} else {
+			d.auditLog.Record("hosts.manual_write", "api", "error", serr.Error(), nil)
+			return v1.NewAPIError(v1.ErrCodeHostsPermissionDenied, fmt.Sprintf("hosts file not accessible: %v", serr), false, nil)
+		}
+
+		if err := d.hostsMgr.CanWrite(); err != nil {
+			d.auditLog.Record("hosts.manual_write", "api", "error", err.Error(), nil)
+			return v1.NewAPIError(v1.ErrCodeHostsPermissionDenied, fmt.Sprintf("hosts file not writable: %v", err), false, nil)
 		}
 
 		createBackup := cfg.Hosts.Backup

@@ -70,11 +70,12 @@ func TestLogRingSecretScrubbingAndFieldCloning(t *testing.T) {
 	var mirror bytes.Buffer
 	bus := NewEventBus()
 	defer bus.Close()
-	_, _, ch, unsub, err := bus.Subscribe(0)
+	sub, err := bus.Subscribe(0)
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
-	defer unsub()
+	defer sub.Close()
+	ch := sub.Events
 
 	logDir := filepath.Join(t.TempDir(), "logs")
 	ring := NewLogRingWithFile(bus, &mirror, logDir, v1.LoggingConfig{

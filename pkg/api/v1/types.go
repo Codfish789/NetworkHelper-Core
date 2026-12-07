@@ -115,8 +115,8 @@ type ProxyConfig struct {
 	Listen           string   `yaml:"listen" json:"listen"`
 	HTTPListen       string   `yaml:"httpListen" json:"httpListen"`
 	CADir            string   `yaml:"caDir,omitempty" json:"caDir,omitempty"`
-	NSSUser          string   `yaml:"nssUser,omitempty" json:"nssUser,omitempty"`
-	NSSDataHome      string   `yaml:"nssDataHome,omitempty" json:"nssDataHome,omitempty"`
+	NSSUser          string   `yaml:"nssUser,omitempty" json:"nssUser,omitempty"`         // Optional Linux username whose Chromium NSS DB (~/.pki/nssdb) is targeted in user mode; cleared in service mode
+	NSSDataHome      string   `yaml:"nssDataHome,omitempty" json:"nssDataHome,omitempty"` // Optional Linux base directory containing .pki/nssdb or pki/nssdb in user mode; cleared in service mode
 	InsecureUpstream bool     `yaml:"insecureUpstream" json:"insecureUpstream"`
 	SNIMode          string   `yaml:"sniMode" json:"sniMode"` // auto | real | random | empty
 	AllowedDomains   []string `yaml:"allowedDomains,omitempty" json:"allowedDomains,omitempty"`

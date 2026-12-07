@@ -13,6 +13,7 @@ import (
 const (
 	defaultEventRingCap = 512
 	maxSubscribers      = 32
+	subscriberBufSize   = 128
 )
 
 // ErrTooManySubscribers indicates the EventBus concurrent SSE subscriber cap was reached.
@@ -20,6 +21,88 @@ var ErrTooManySubscribers = v1.NewAPIError(v1.ErrCodeJobBusy, "maximum concurren
 
 // ErrEventBusClosed indicates the EventBus is shutting down and no longer accepts subscriptions.
 var ErrEventBusClosed = v1.NewAPIError(v1.ErrCodeInternalError, "event bus closed for shutdown", true, nil)
+
+type eventSubState struct {
+	ch         chan v1.EventEnvelope
+	resyncCh   chan struct{}
+	dropped    bool
+	droppedSeq int64
+	closed     bool
+}
+
+// EventSubscription represents an active EventBus subscription with an atomic snapshot cursor,
+// replay backlog, event channel, and coalesced slow-consumer resync notification.
+type EventSubscription struct {
+	Backlog []v1.EventEnvelope
+	Gap     bool
+	Cursor  int64
+	Events  <-chan v1.EventEnvelope
+	Resync  <-chan struct{}
+
+	bus   *EventBus
+	id    uint64
+	state *eventSubState
+}
+
+// ConsumeResync atomically drains any stale buffered events behind a slow-consumer drop,
+// clears the dropped flag, and returns the exact sequence number for emitting resync_required.
+// Returns (0, false) if no drop is pending or the subscription/bus has closed.
+func (s *EventSubscription) ConsumeResync() (int64, bool) {
+	if s == nil || s.bus == nil || s.state == nil {
+		return 0, false
+	}
+	b := s.bus
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || s.state.closed || !s.state.dropped {
+		return 0, false
+	}
+	// Drain stale buffered events so resync_required is never followed by older sequence IDs.
+drainCh:
+	for {
+		select {
+		case <-s.state.ch:
+		default:
+			break drainCh
+		}
+	}
+	select {
+	case <-s.state.resyncCh:
+	default:
+	}
+	seq := s.state.droppedSeq
+	s.state.dropped = false
+	s.state.droppedSeq = 0
+	return seq, true
+}
+
+// IsClosed reports whether the subscription or underlying EventBus has been closed.
+func (s *EventSubscription) IsClosed() bool {
+	if s == nil || s.bus == nil || s.state == nil {
+		return true
+	}
+	s.bus.mu.Lock()
+	closed := s.bus.closed || s.state.closed
+	s.bus.mu.Unlock()
+	return closed
+}
+
+// Close unsubscribes and closes the subscription event channel cleanly.
+func (s *EventSubscription) Close() {
+	if s == nil || s.bus == nil {
+		return
+	}
+	b := s.bus
+	b.mu.Lock()
+	if st, ok := b.subs[s.id]; ok {
+		delete(b.subs, s.id)
+		if !st.closed {
+			st.closed = true
+			close(st.ch)
+		}
+	}
+	b.mu.Unlock()
+}
 
 // EventBus distributes versioned, monotonically sequenced runtime events to SSE subscribers
 // without ever blocking producers on slow consumers.
@@ -32,7 +115,7 @@ type EventBus struct {
 	seq     int64
 	ring    []v1.EventEnvelope
 	ringCap int
-	subs    map[uint64]chan v1.EventEnvelope
+	subs    map[uint64]*eventSubState
 	nextSub uint64
 }
 
@@ -47,7 +130,7 @@ func NewEventBus() *EventBus {
 		generation: 1,
 		ringCap:    defaultEventRingCap,
 		ring:       make([]v1.EventEnvelope, 0, defaultEventRingCap),
-		subs:       make(map[uint64]chan v1.EventEnvelope),
+		subs:       make(map[uint64]*eventSubState),
 	}
 }
 
@@ -70,14 +153,19 @@ func (b *EventBus) Close() {
 		return
 	}
 	b.closed = true
-	for id, ch := range b.subs {
+	for id, st := range b.subs {
 		delete(b.subs, id)
-		close(ch)
+		if !st.closed {
+			st.closed = true
+			close(st.ch)
+		}
 	}
 	b.mu.Unlock()
 }
 
 // Publish appends an event to the ring buffer and fans it out non-blockingly to subscribers.
+// If a slow subscriber's buffer overflows, its dropped flag and coalesced resync signal are set
+// under b.mu so the SSE handler emits resync_required even if no further events arrive.
 func (b *EventBus) Publish(eventType, jobID string, payload any) v1.EventEnvelope {
 	b.mu.Lock()
 	if b.closed {
@@ -100,29 +188,47 @@ func (b *EventBus) Publish(eventType, jobID string, payload any) v1.EventEnvelop
 	} else {
 		b.ring = append(b.ring, ev)
 	}
-	for _, ch := range b.subs {
+	for _, st := range b.subs {
+		if st.dropped {
+			st.droppedSeq = ev.Seq
+			select {
+			case st.resyncCh <- struct{}{}:
+			default:
+			}
+			continue
+		}
 		select {
-		case ch <- ev:
+		case st.ch <- ev:
 		default:
-			// Slow subscriber drops event; client detects sequence gap and resyncs snapshot.
+			st.dropped = true
+			st.droppedSeq = ev.Seq
+			select {
+			case st.resyncCh <- struct{}{}:
+			default:
+			}
 		}
 	}
 	b.mu.Unlock()
 	return ev
 }
 
-// Subscribe registers an SSE consumer starting after afterSeq.
+// Subscribe registers an SSE consumer starting after afterSeq and returns an atomic snapshot
+// cursor captured under b.mu alongside any replay backlog and gap indicator.
 // Returns ErrTooManySubscribers instead of evicting existing active subscribers when full.
-func (b *EventBus) Subscribe(afterSeq int64) (backlog []v1.EventEnvelope, gap bool, ch <-chan v1.EventEnvelope, cancel func(), err error) {
+func (b *EventBus) Subscribe(afterSeq int64) (*EventSubscription, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
 	if b.closed {
-		return nil, false, nil, nil, ErrEventBusClosed
+		return nil, ErrEventBusClosed
 	}
 	if len(b.subs) >= maxSubscribers {
-		return nil, false, nil, nil, ErrTooManySubscribers
+		return nil, ErrTooManySubscribers
 	}
+
+	var backlog []v1.EventEnvelope
+	var gap bool
+	cursor := b.seq
 
 	if afterSeq > 0 {
 		if len(b.ring) == 0 {
@@ -145,16 +251,20 @@ func (b *EventBus) Subscribe(afterSeq int64) (backlog []v1.EventEnvelope, gap bo
 
 	b.nextSub++
 	id := b.nextSub
-	subCh := make(chan v1.EventEnvelope, 128)
-	b.subs[id] = subCh
-
-	unsub := func() {
-		b.mu.Lock()
-		if c, ok := b.subs[id]; ok {
-			delete(b.subs, id)
-			close(c)
-		}
-		b.mu.Unlock()
+	st := &eventSubState{
+		ch:       make(chan v1.EventEnvelope, subscriberBufSize),
+		resyncCh: make(chan struct{}, 1),
 	}
-	return backlog, gap, subCh, unsub, nil
+	b.subs[id] = st
+
+	return &EventSubscription{
+		Backlog: backlog,
+		Gap:     gap,
+		Cursor:  cursor,
+		Events:  st.ch,
+		Resync:  st.resyncCh,
+		bus:     b,
+		id:      id,
+		state:   st,
+	}, nil
 }

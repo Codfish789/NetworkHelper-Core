@@ -116,14 +116,7 @@ func (l *Logger) loadExisting() {
 	if l.path == "" {
 		return
 	}
-	if err := atomicfs.VerifySafeRegularOrAbsent(l.path); err != nil {
-		return
-	}
-	info, err := os.Lstat(l.path)
-	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return
-	}
-	f, err := os.Open(l.path)
+	f, err := atomicfs.OpenRegularNoFollow(l.path)
 	if err != nil {
 		return
 	}

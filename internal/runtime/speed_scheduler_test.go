@@ -114,11 +114,12 @@ func TestSpeedTestSchedulerLifecycleReconfigureAndEvents(t *testing.T) {
 	}
 
 	// Subscribe to SSE events to verify speedtest.event notifications.
-	_, _, ch, unsub, err := d.Bus().Subscribe(d.Bus().Cursor())
+	sub, err := d.Bus().Subscribe(d.Bus().Cursor())
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
-	defer unsub()
+	defer sub.Close()
+	ch := sub.Events
 
 	// Start scheduler manually.
 	st1 := d.SpeedTestScheduler().Start()
@@ -250,11 +251,12 @@ func TestControlAPIHostsRawEndpoints(t *testing.T) {
 	}
 
 	// Subscribe to verify hosts.applied SSE event on successful manual write.
-	_, _, ch, unsub, err := d.Bus().Subscribe(d.Bus().Cursor())
+	sub, err := d.Bus().Subscribe(d.Bus().Cursor())
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
-	defer unsub()
+	defer sub.Close()
+	ch := sub.Events
 
 	// 4. PUT /api/v1/hosts/raw valid write with backup=true and flushDns=false
 	backupTrue := true
@@ -513,5 +515,40 @@ func TestControlAPISpeedTestAndCDNRefreshEndpoints(t *testing.T) {
 	}
 	if stSDK, err := cli.SpeedTestStatus(ctx); err != nil || stSDK.RunCount < 1 {
 		t.Fatalf("client.SpeedTestStatus: st=%+v err=%v", stSDK, err)
+	}
+}
+
+func TestSpeedTestSchedulerRunNowRespectsApplyOnSuccess(t *testing.T) {
+	d, ts, secret, _ := newTestDaemonAndServer(t)
+	ctx := context.Background()
+
+	// Disable rules so the scheduled apply job finishes immediately offline.
+	rules, _, _ := d.RuleStore().Snapshot()
+	for _, r := range rules {
+		if r.Enabled {
+			f := false
+			_, _, _, _ = d.RuleStore().Patch(ctx, r.ID, v1.RulePatch{Enabled: &f})
+		}
+	}
+	applyTrue := true
+	if _, err := d.UpdateConfig(ctx, v1.ConfigPatchRequest{
+		SpeedTestSchedule: &v1.SpeedTestSchedulePatch{
+			ApplyOnSuccess: &applyTrue,
+		},
+	}); err != nil {
+		t.Fatalf("UpdateConfig applyOnSuccess=true: %v", err)
+	}
+
+	resp, raw := doAPIJSON(t, http.MethodPost, ts.URL+"/api/v1/speed-test/run", secret, map[string]any{})
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST /speed-test/run status=%d body=%s", resp.StatusCode, string(raw))
+	}
+	var job v1.JobSnapshot
+	if err := json.Unmarshal(raw, &job); err != nil {
+		t.Fatalf("decode JobSnapshot: %v", err)
+	}
+	d.Jobs().WaitAll(2 * time.Second)
+	if job.Kind != "apply" {
+		t.Fatalf("CORE-L3: expected JobSnapshot.Kind='apply' when applyOnSuccess=true, got %q", job.Kind)
 	}
 }

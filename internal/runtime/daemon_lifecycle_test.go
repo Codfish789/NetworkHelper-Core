@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -167,11 +168,12 @@ func TestUpdateConfigSNIGuardRollbackOnBindFailureAndAlignment(t *testing.T) {
 	}
 
 	// 3. Direct RestartProxy failure after stopping a running proxy must publish "proxy.stopped".
-	_, _, ch, unsub, err := d.Bus().Subscribe(d.Bus().Cursor())
+	sub, err := d.Bus().Subscribe(d.Bus().Cursor())
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
-	defer unsub()
+	defer sub.Close()
+	ch := sub.Events
 
 	// Point stored config directly at occupiedAddr without triggering UpdateConfig rollback.
 	if _, _, err := d.ConfigStore().Update(ctx, nil, func(c *v1.Config) error {
@@ -292,11 +294,12 @@ func TestCloudflareRefreshPublishesSSEEvent(t *testing.T) {
 		t.Fatalf("update config: %v", err)
 	}
 
-	_, _, ch, unsub, err := d.Bus().Subscribe(d.Bus().Cursor())
+	sub, err := d.Bus().Subscribe(d.Bus().Cursor())
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
-	defer unsub()
+	defer sub.Close()
+	ch := sub.Events
 
 	st, err := d.CloudflareRefresh(context.Background(), netprobe.CDNProviderCloudflare)
 	if err != nil {
@@ -539,5 +542,148 @@ func TestDirectIPResolversFromConfigExcludesHostnamesAndEnsuresDoT(t *testing.T)
 		if r.Type != "dot" {
 			t.Fatalf("expected raw-IP DoT fallback resolver, got %+v", r)
 		}
+	}
+}
+
+func TestDaemonCloseRestoresLoopbackHostsOnCoordinatorTimeout(t *testing.T) {
+	origCoord := daemonCloseCoordTimeout
+	daemonCloseCoordTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { daemonCloseCoordTimeout = origCoord })
+
+	dir := t.TempDir()
+	hostsFile := filepath.Join(dir, "hosts")
+	if err := os.WriteFile(hostsFile, []byte("127.0.0.1 localhost\n"), 0o644); err != nil {
+		t.Fatalf("seed hosts: %v", err)
+	}
+	d, err := NewDaemon(DaemonOptions{
+		DataDir:   dir,
+		HostsPath: hostsFile,
+		Mode:      "user",
+	})
+	if err != nil {
+		t.Fatalf("NewDaemon: %v", err)
+	}
+	d.IPUpdater().Stop()
+	ctx := context.Background()
+
+	httpOff := config.ProxyHTTPOff
+	if _, err := d.UpdateConfig(ctx, v1.ConfigPatchRequest{
+		HostsOptimize:   boolPtr(false),
+		SNIGuard:        boolPtr(true),
+		ProxyListen:     strPtr("127.0.0.1:0"),
+		ProxyHTTPListen: &httpOff,
+	}); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+	if _, _, err := d.ConfigStore().Update(ctx, nil, func(c *v1.Config) error {
+		c.Hosts.FlushDNS = false
+		return nil
+	}); err != nil {
+		t.Fatalf("disable flushDns: %v", err)
+	}
+
+	cfg, _ := d.ConfigStore().Snapshot()
+	if err := d.hostsMgr.Apply(ctx, cfg.Hosts.Tag, []v1.HostsEntry{
+		{IP: cfg.Hosts.LoopbackIP, Domain: "store.steampowered.com", RuleID: "steam-store"},
+	}, "", false); err != nil {
+		t.Fatalf("hosts Apply: %v", err)
+	}
+
+	// Hold coordinator longer than daemonCloseCoordTimeout so Close must hit the fallback restore path.
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	doneHold := make(chan struct{})
+	go func() {
+		defer close(doneHold)
+		_ = d.coordinator.Do(ctx, "stuck-mutation", func() error {
+			close(entered)
+			<-release
+			return nil
+		})
+	}()
+	<-entered
+
+	if err := d.Close(ctx); err != nil {
+		close(release)
+		<-doneHold
+		t.Fatalf("Daemon.Close: %v", err)
+	}
+	close(release)
+	<-doneHold
+
+	rawHosts, err := os.ReadFile(hostsFile)
+	if err != nil {
+		t.Fatalf("read hosts after Close: %v", err)
+	}
+	if strings.Contains(string(rawHosts), "store.steampowered.com") {
+		t.Fatalf("CORE-H2: expected Daemon.Close fallback path to restore loopback hosts when coordinator timed out, got:\n%s", string(rawHosts))
+	}
+}
+
+func TestUpdateConfigSerializedUnderConcurrency(t *testing.T) {
+	d, _ := newRuntimeTestDaemon(t)
+	ctx := context.Background()
+
+	sub, err := d.Bus().Subscribe(d.Bus().Cursor())
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer sub.Close()
+
+	const workers = 8
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			sec := 60 + idx*10
+			if _, uerr := d.UpdateConfig(ctx, v1.ConfigPatchRequest{RefreshSec: &sec}); uerr != nil {
+				errCh <- uerr
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for uerr := range errCh {
+		t.Fatalf("concurrent UpdateConfig failed: %v", uerr)
+	}
+
+	_, finalVer := d.ConfigStore().Snapshot()
+	var seenVersions []int64
+	deadline := time.After(2 * time.Second)
+	for len(seenVersions) < workers {
+		select {
+		case evt := <-sub.Events:
+			if evt.Type == "config.updated" {
+				if resp, ok := evt.Payload.(v1.ConfigResponse); ok {
+					seenVersions = append(seenVersions, resp.Version)
+				}
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for %d config.updated events, got %v", workers, seenVersions)
+		}
+	}
+	for i := 1; i < len(seenVersions); i++ {
+		if seenVersions[i] <= seenVersions[i-1] {
+			t.Fatalf("CORE-H3: expected strictly increasing config.updated versions, got %v", seenVersions)
+		}
+	}
+	if seenVersions[len(seenVersions)-1] != finalVer {
+		t.Fatalf("CORE-H3: final emitted config version %d != snapshot version %d", seenVersions[len(seenVersions)-1], finalVer)
+	}
+}
+
+func TestWriteHostsRawMissingFileReturnsNotFound(t *testing.T) {
+	d, hostsFile := newRuntimeTestDaemon(t)
+	if err := os.Remove(hostsFile); err != nil {
+		t.Fatalf("remove hosts: %v", err)
+	}
+	_, err := d.WriteHostsRaw(context.Background(), v1.HostsRawWriteRequest{
+		Content: "127.0.0.1 localhost\n",
+	})
+	var apiErr *v1.APIError
+	if !errors.As(err, &apiErr) || apiErr.Code != v1.ErrCodeNotFound {
+		t.Fatalf("CORE-L7: expected NOT_FOUND when hosts file is missing, got %v", err)
 	}
 }

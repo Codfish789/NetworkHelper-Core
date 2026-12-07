@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -26,9 +27,14 @@ import (
 	"github.com/Codfish789/NetworkHelper-Core/internal/netguard"
 	"github.com/Codfish789/NetworkHelper-Core/internal/netprobe"
 	"github.com/Codfish789/NetworkHelper-Core/internal/proxy"
-	"github.com/Codfish789/NetworkHelper-Core/internal/redirect"
+	atomicfs "github.com/Codfish789/NetworkHelper-Core/internal/storage/atomic"
 	"github.com/Codfish789/NetworkHelper-Core/internal/storage/state"
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
+)
+
+var (
+	daemonCloseCoordTimeout   = 5 * time.Second
+	daemonCloseRestoreTimeout = 5 * time.Second
 )
 
 // DaemonOptions configures a NetworkHelper-Core Daemon runtime.
@@ -67,6 +73,7 @@ type Daemon struct {
 	ipUpdater   *IPUpdater
 	speedSched  *SpeedTestScheduler
 
+	configPatchMu           sync.Mutex
 	proxyOpMu               sync.Mutex
 	stateSaveMu             sync.Mutex
 	icmpSem                 chan struct{}
@@ -80,6 +87,14 @@ type Daemon struct {
 	activeEntries           []v1.HostsEntry
 	optimizedUpstreams      map[string][]string
 	lastAppliedAt           time.Time
+
+	// Injectable hooks for deterministic unit tests (nil/zero in production).
+	redirectStatusFn             func(context.Context, v1.Config) v1.RedirectStatus
+	healthProxyProbeFn           func(context.Context, string, time.Duration) (bool, float64)
+	healthCandidatesFn           func(context.Context, string) ([]string, error)
+	healthTLSRootCAs             *x509.CertPool
+	healthUpstreamPort           int
+	healthAllowLoopbackUpstreams bool
 }
 
 // NewDaemon initializes and wires all Core subsystems for dataDir.
@@ -87,7 +102,7 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 	if opts.DataDir == "" {
 		return nil, fmt.Errorf("dataDir is required")
 	}
-	if err := os.MkdirAll(opts.DataDir, 0o700); err != nil {
+	if err := atomicfs.EnsurePrivateDir(opts.DataDir); err != nil {
 		return nil, fmt.Errorf("create dataDir: %w", err)
 	}
 	if opts.Mode == "" {
@@ -249,29 +264,49 @@ func (d *Daemon) Close(ctx context.Context) error {
 	d.subMgr.Stop()
 	d.scheduler.Stop()
 	d.jobs.WaitAll(5 * time.Second)
-	closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-	defer cancel()
-	if err := d.coordinator.Do(closeCtx, "daemon:close", func() error {
+	baseCtx := context.WithoutCancel(ctx)
+	coordCtx, coordCancel := context.WithTimeout(baseCtx, daemonCloseCoordTimeout)
+	defer coordCancel()
+
+	restoreLoopbackHosts := func(phase string) {
+		cfg, _ := d.cfgStore.Snapshot()
+		if !d.hasLoopbackHostsEntries(cfg) {
+			return
+		}
+		restoreCtx, restoreCancel := context.WithTimeout(baseCtx, daemonCloseRestoreTimeout)
+		defer restoreCancel()
+		if _, rerr := d.restoreHostsLocked(restoreCtx, false, ""); rerr != nil {
+			d.logs.Error("daemon", fmt.Sprintf("Failed to restore loopback hosts during shutdown (%s): %v", phase, rerr), map[string]any{
+				"phase": phase,
+				"error": rerr.Error(),
+			})
+		}
+	}
+
+	if err := d.coordinator.Do(coordCtx, "daemon:close", func() error {
+		// Restore loopback hosts with a fresh dedicated budget BEFORE waiting on proxy
+		// connection drains so active sockets cannot starve hosts cleanup and strand domains
+		// pointing at loopback on daemon exit.
+		restoreLoopbackHosts("coordinator")
+
+		d.proxyOpMu.Lock()
+		if d.proxySrv.Status().Running {
+			_ = d.proxySrv.Stop()
+		}
+		d.proxyOpMu.Unlock()
+		return nil
+	}); err != nil {
+		d.logs.Warn("daemon", fmt.Sprintf("Shutdown coordinator acquisition failed (%v); running fallback proxy stop and loopback hosts cleanup", err), map[string]any{
+			"error": err.Error(),
+		})
+		// Ensure proxy listeners still close AND loopback hosts are still cleaned up if coordinator timed out.
 		d.proxyOpMu.Lock()
 		if d.proxySrv.Status().Running {
 			_ = d.proxySrv.Stop()
 		}
 		d.proxyOpMu.Unlock()
 
-		cfg, _ := d.cfgStore.Snapshot()
-		if d.hasLoopbackHostsEntries(cfg) {
-			// Prevent stranding hosts at 127.0.0.1 on daemon exit even if the proxy
-			// had already stopped earlier.
-			_, _ = d.restoreHostsLocked(closeCtx, false, "")
-		}
-		return nil
-	}); err != nil {
-		// Ensure proxy listeners still close if shutdown coordinator acquisition timed out.
-		d.proxyOpMu.Lock()
-		if d.proxySrv.Status().Running {
-			_ = d.proxySrv.Stop()
-		}
-		d.proxyOpMu.Unlock()
+		restoreLoopbackHosts("fallback")
 	}
 	if d.restoreNetguardFallback != nil {
 		d.restoreNetguardFallback()
@@ -616,7 +651,7 @@ func (d *Daemon) Snapshot(ctx context.Context) v1.Snapshot {
 		Hosts:             d.hostsMgr.Inspect(cfg.Hosts),
 		Proxy:             d.proxySrv.Status(),
 		CA:                proxy.InspectCA(ctx, caDir, proxyCfg),
-		Redirect:          redirect.Status(ctx, cfg),
+		Redirect:          d.checkRedirectStatus(ctx, cfg),
 		Scheduler:         d.scheduler.Status(),
 		IPAutoUpdate:      d.ipUpdater.Status(),
 		SpeedTestSchedule: d.speedSched.Status(),
@@ -632,7 +667,12 @@ func (d *Daemon) Snapshot(ctx context.Context) v1.Snapshot {
 
 // UpdateConfig transactionally updates config.yaml, refreshes runtime snapshots,
 // invalidates preview plans, and reconciles local proxy lifecycle / restartRequired flags.
+// Serialized by configPatchMu so concurrent config patches cannot interleave proxy restarts,
+// rollback mutations, or config.updated SSE notifications.
 func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v1.ConfigResponse, error) {
+	d.configPatchMu.Lock()
+	defer d.configPatchMu.Unlock()
+
 	var before v1.Config
 	updated, ver, err := d.cfgStore.Update(ctx, req.ExpectedVersion, func(c *v1.Config) error {
 		before = config.Clone(*c)
@@ -884,10 +924,15 @@ func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v
 				if proxyTriggered {
 					rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 					defer cancel()
-					_, _, _ = d.cfgStore.Update(rollbackCtx, &ver, func(c *v1.Config) error {
+					if _, _, rbErr := d.cfgStore.Update(rollbackCtx, &ver, func(c *v1.Config) error {
 						*c = config.Clone(before)
 						return nil
-					})
+					}); rbErr != nil {
+						d.logs.Error("config", fmt.Sprintf("Failed to roll back config after SNI Proxy auto-start failure: %v", rbErr), map[string]any{
+							"version": ver,
+							"error":   rbErr.Error(),
+						})
+					}
 					d.rebuildRuntimeSnapshot()
 					d.SyncProxyAllowlist()
 					d.auditLog.Record("config.patch", "api", "error", fmt.Sprintf("proxy auto-start failed: %v", perr), nil)
@@ -899,13 +944,22 @@ func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v
 				d.logs.Warn("proxy", fmt.Sprintf("Auto-restart SNI Proxy for SNI Guard failed: %v", perr), nil)
 				rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 				defer cancel()
-				_, _, _ = d.cfgStore.Update(rollbackCtx, &ver, func(c *v1.Config) error {
+				if _, _, rbErr := d.cfgStore.Update(rollbackCtx, &ver, func(c *v1.Config) error {
 					*c = config.Clone(before)
 					return nil
-				})
+				}); rbErr != nil {
+					d.logs.Error("config", fmt.Sprintf("Failed to roll back config after SNI Proxy auto-restart failure: %v", rbErr), map[string]any{
+						"version": ver,
+						"error":   rbErr.Error(),
+					})
+				}
 				d.rebuildRuntimeSnapshot()
 				if !d.proxySrv.Status().Running {
-					_ = d.StartProxy()
+					if rerr := d.StartProxy(); rerr != nil {
+						d.logs.Error("proxy", fmt.Sprintf("Failed to restore previous SNI Proxy listener after rollback: %v", rerr), map[string]any{
+							"error": rerr.Error(),
+						})
+					}
 				}
 				d.proxySrv.SetLastError(perr.Error())
 				d.SyncProxyAllowlist()

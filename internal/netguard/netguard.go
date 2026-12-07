@@ -513,6 +513,104 @@ func IsLoopbackHost(host string) bool {
 	return err == nil && ip.Unmap().IsLoopback()
 }
 
+// ParseValidPort strictly parses a canonical decimal TCP/UDP port string in 1..65535
+// (or 0..65535 when allowZero is true). Rejects service names, whitespace, signs,
+// leading zeros (except literal "0" when allowZero is true), and out-of-range values.
+func ParseValidPort(portStr string, allowZero bool) (int, error) {
+	if portStr == "" {
+		return 0, fmt.Errorf("empty port")
+	}
+	if len(portStr) > 1 && portStr[0] == '0' {
+		return 0, fmt.Errorf("invalid port %q: leading zeros are not permitted", portStr)
+	}
+	for i := 0; i < len(portStr); i++ {
+		if portStr[i] < '0' || portStr[i] > '9' {
+			return 0, fmt.Errorf("invalid port %q: must be numeric", portStr)
+		}
+	}
+	p, err := strconv.Atoi(portStr)
+	if err != nil || p < 0 || p > 65535 {
+		return 0, fmt.Errorf("invalid port %q: out of range (1..65535)", portStr)
+	}
+	if p == 0 && !allowZero {
+		return 0, fmt.Errorf("invalid port %q: port 0 is not permitted", portStr)
+	}
+	return p, nil
+}
+
+// ListenAddrsCollide reports whether two host:port TCP listen addresses would collide when bound
+// concurrently (same non-zero port and matching or overlapping wildcard/localhost host).
+// Ephemeral port 0 addresses never collide because the OS assigns distinct ports.
+func ListenAddrsCollide(addrA, addrB string) bool {
+	hostA, portStrA, errA := net.SplitHostPort(strings.TrimSpace(addrA))
+	hostB, portStrB, errB := net.SplitHostPort(strings.TrimSpace(addrB))
+	if errA != nil || errB != nil {
+		return false
+	}
+	portA, errA := ParseValidPort(portStrA, true)
+	portB, errB := ParseValidPort(portStrB, true)
+	if errA != nil || errB != nil || portA == 0 || portB == 0 || portA != portB {
+		return false
+	}
+	return listenHostsOverlap(hostA, hostB)
+}
+
+func listenHostsOverlap(rawA, rawB string) bool {
+	a := strings.ToLower(strings.Trim(strings.TrimSpace(rawA), "[]"))
+	b := strings.ToLower(strings.Trim(strings.TrimSpace(rawB), "[]"))
+
+	// Empty host binds dual-stack wildcard and overlaps every address on the same port.
+	if a == "" || b == "" {
+		return true
+	}
+	if a == b {
+		return true
+	}
+
+	isWildV4 := func(h string) bool { return h == "0.0.0.0" }
+	isWildV6 := func(h string) bool { return h == "::" }
+	isLocalhost := func(h string) bool { return h == "localhost" }
+
+	// :: on dual-stack kernels can overlap 0.0.0.0 as well as IPv6 listeners.
+	if (isWildV4(a) && isWildV6(b)) || (isWildV6(a) && isWildV4(b)) {
+		return true
+	}
+	if isLocalhost(a) {
+		return isWildV4(b) || isWildV6(b) || b == "127.0.0.1" || b == "::1"
+	}
+	if isLocalhost(b) {
+		return isWildV4(a) || isWildV6(a) || a == "127.0.0.1" || a == "::1"
+	}
+
+	ipA, errA := netip.ParseAddr(a)
+	ipB, errB := netip.ParseAddr(b)
+	if errA == nil {
+		ipA = ipA.Unmap()
+	}
+	if errB == nil {
+		ipB = ipB.Unmap()
+	}
+	if errA == nil && errB == nil {
+		if ipA == ipB {
+			return true
+		}
+		if isWildV4(a) && ipB.Is4() {
+			return true
+		}
+		if isWildV4(b) && ipA.Is4() {
+			return true
+		}
+		if isWildV6(a) && ipB.Is6() {
+			return true
+		}
+		if isWildV6(b) && ipA.Is6() {
+			return true
+		}
+		return false
+	}
+	return isWildV4(a) || isWildV6(a) || isWildV4(b) || isWildV6(b)
+}
+
 // VerifyPeerCertificateForHost returns a tls.Config VerifyPeerCertificate callback that strictly
 // validates the peer certificate chain and hostname against realDomain (even when wire SNI is empty/decoy).
 func VerifyPeerCertificateForHost(realDomain string, rootCAs *x509.CertPool) func(rawCerts [][]byte, _ [][]*x509.Certificate) error {

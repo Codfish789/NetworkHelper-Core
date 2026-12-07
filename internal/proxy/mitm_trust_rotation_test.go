@@ -62,6 +62,7 @@ func TestMalformedNonALPNHTTPLinesRejectedWithoutRawBridging(t *testing.T) {
 		UpstreamResolver: staticUpstream{ips: []string{"127.0.0.1"}},
 		UpstreamPort:     upLn.Addr().(*net.TCPAddr).Port,
 	})
+	srv.allowLoopbackUpstream = true
 	cfg := v1.ProxyConfig{
 		Enabled:        true,
 		Listen:         "127.0.0.1:0",
@@ -136,6 +137,7 @@ func TestUpstreamConnectionClosePreservedBeforeStripping(t *testing.T) {
 		UpstreamResolver: staticUpstream{ips: []string{"127.0.0.1"}},
 		UpstreamHTTPPort: upLn.Addr().(*net.TCPAddr).Port,
 	})
+	srv.allowLoopbackUpstream = true
 	cfg := v1.ProxyConfig{
 		Enabled:        true,
 		Listen:         "127.0.0.1:0",

@@ -190,9 +190,9 @@ func VerifyTLSWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, port 
 	}
 	order := []string{"random", "empty", "real"}
 	switch strings.ToLower(strings.TrimSpace(sniMode)) {
-	case "empty":
+	case "empty", "none":
 		order = []string{"empty"}
-	case "random":
+	case "random", "fake":
 		order = []string{"random"}
 	case "real":
 		order = []string{"real"}

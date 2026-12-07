@@ -19,7 +19,7 @@ Content-Type：`application/json; charset=utf-8`（イベントストリーム�
    - ソケットディレクトリは `0700`、ソケットは `0600` で作成されます。
    - サーバーおよび SDK クライアント（`pkg/api/v1`）の双方がピア資格情報（`SO_PEERCRED` / `LOCAL_PEERCRED`）を検証し、許可された UID（所有者または root）と一致することを確認します。
 3. **Windows 名前付きパイプ**（`--control-ipc \\.\pipe\networkhelper-core`）
-   - `SYSTEM`、`BUILTIN\Administrators`、所有者ユーザー SID のみを許可する明示的 SDDL DACL で作成されます。
+   - `SYSTEM`、`BUILTIN\Administrators`、`OWNER RIGHTS (OW)` のみを許可する明示的 SDDL DACL で作成されます。
    - SMB／ネットワーク経由のリモートクライアントを遮断するため `PIPE_REJECT_REMOTE_CLIENTS` を指定して作成されます。
    - SDK クライアント（`pkg/api/v1`）はローカルパイプ乗っ取り対策として、`CreateFile` 直後にパイプサーバーの所有者 SID（`SY`、`BA`、または現在のユーザー）を検証します。
 
@@ -97,8 +97,8 @@ Content-Type：`application/json; charset=utf-8`（イベントストリーム�
 | `POST` | `/api/v1/ca/remove` | OS および Chromium NSS トラストストアから CA を削除 |
 | `POST` | `/api/v1/ca/rotate` | 新しい Root CA 鍵ペアを生成し、オプションで OS + NSS トラストを再インストール（`{"reinstallTrust": true}`） |
 | `GET` | `/api/v1/redirect/status` | ループバック 443 リダイレクト状態を確認 |
-| `POST` | `/api/v1/redirect/install` | 冪等なループバックリダイレクトをインストール（Linux `iptables` / `ip6tables` / `nftables`） |
-| `POST` | `/api/v1/redirect/remove` | ループバックリダイレクトを削除（`iptables` / `ip6tables` / `nftables`） |
+| `POST` | `/api/v1/redirect/install` | 冪等なループバックリダイレクトをインストール（Linux `iptables` / `ip6tables` / `nftables`）し、`redirect.updated` SSE イベントを送出 |
+| `POST` | `/api/v1/redirect/remove` | ループバックリダイレクトを削除（`iptables` / `ip6tables` / `nftables`）し、`redirect.updated` SSE イベントを送出 |
 | `GET` | `/api/v1/scheduler/status` | デュアルサイクルスケジューラの状態と直近イベントを確認 |
 | `POST` | `/api/v1/scheduler/start` | スケジューラを開始（オプションのランタイム上書き対応） |
 | `POST` | `/api/v1/scheduler/stop` | スケジューラを停止 |
@@ -130,7 +130,7 @@ Content-Type：`application/json; charset=utf-8`（イベントストリーム�
 
 ## 4. SSE イベントエンベロープ
 
-`rules.updated` イベントは、ルールの Upsert・パッチ・削除・有効なグループ切替・パックインポートのすべてにおいて、正規化された `RulesResponse` ペイロード（`{version, rules, groups}`）を常に送出します。`cloudflare.updated` は明示的なリフレッシュおよびスケジュール更新時に `CloudflarePoolStatus` を送出します。`speedtest.event` はスケジュール速度テストの開始・停止・完了・エラー時に `SpeedTestScheduleStatus` を送出します。`hosts.applied` は管理適用および手動生 hosts 書き込み（`action="manual"`）時に `ApplyOutcome` を送出します。`proxy.started` と `proxy.stopped` は `ProxyStatus` を送出します（再起動失敗により稼働中プロキシが停止した場合を含む）。`job.started`、`job.progress`、`job.canceling`、`job.completed`、`job.failed`、`job.canceled` イベントは完全な `JobSnapshot` オブジェクトを `payload` として送出します。オプションの `time.Time` フィールドには `omitzero` が使用されており、未設定のタイムスタンプは `0001` 年としてシリアライズされず省略されます。
+`rules.updated` イベントは、ルールの Upsert・パッチ・削除・有効なグループ切替・パックインポートのすべてにおいて、正規化された `RulesResponse` ペイロード（`{version, rules, groups}`）を常に送出します。`cloudflare.updated` は明示的なリフレッシュおよびスケジュール更新時に `CloudflarePoolStatus` を送出します。`speedtest.event` はスケジュール速度テストの開始・停止・完了・エラー時に `SpeedTestScheduleStatus` を送出します。`hosts.applied` は管理適用および手動生 hosts 書き込み（`action="manual"`）時に `ApplyOutcome` を送出します。`proxy.started` と `proxy.stopped` は `ProxyStatus` を送出します（再起動失敗により稼働中プロキシが停止した場合を含む）。`redirect.updated` は OS のループバックリダイレクトをインストールまたは削除した際に `RedirectStatus` を送出します。`job.started`、`job.progress`、`job.canceling`、`job.completed`、`job.failed`、`job.canceled` イベントは完全な `JobSnapshot` オブジェクトを `payload` として送出します。オプションの `time.Time` フィールドには `omitzero` が使用されており、未設定のタイムスタンプは `0001` 年としてシリアライズされず省略されます。
 
 ```json
 {

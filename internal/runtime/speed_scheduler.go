@@ -306,8 +306,12 @@ func (s *SpeedTestScheduler) RunNow(ctx context.Context) (v1.JobSnapshot, error)
 	}
 	cfg, _ := s.daemon.cfgStore.Snapshot()
 	applyOnSuccess := cfg.SpeedTestSchedule.ApplyOnSuccess
+	kind := "probe"
+	if applyOnSuccess {
+		kind = "apply"
+	}
 	fp := fmt.Sprintf("speed-scheduler|apply=%v|%d", applyOnSuccess, time.Now().UnixNano())
-	snap, err := s.daemon.jobs.Start("probe", "speed-scheduler", "", fp, func(jobCtx context.Context, rep JobReporter) (any, error) {
+	snap, err := s.daemon.jobs.Start(kind, "speed-scheduler", "", fp, func(jobCtx context.Context, rep JobReporter) (any, error) {
 		defer s.runActive.Store(false)
 		return s.runCycle(jobCtx, "manual", applyOnSuccess, rep)
 	})

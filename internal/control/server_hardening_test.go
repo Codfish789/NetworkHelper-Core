@@ -208,7 +208,7 @@ func TestClientRateKeyIPv6PrefixAndGlobalExternalFallback(t *testing.T) {
 	d := newControlTestDaemon(t)
 	srv := NewServer(Options{
 		Daemon:        d,
-		Secret:        "ext-token",
+		Secret:        "ext-token-0123456789abcdef0123456789",
 		AllowExternal: true,
 		RateLimits: RateLimitConfig{
 			AuthFailureBurst:  2, // global external burst = 2 * 4 = 8
@@ -233,7 +233,7 @@ func TestClientRateKeyIPv6PrefixAndGlobalExternalFallback(t *testing.T) {
 	// Even with global external bucket saturated, valid local loopback caller still succeeds.
 	localReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:35566/api/v1/info", nil)
 	localReq.RemoteAddr = "127.0.0.1:55555"
-	localReq.Header.Set("Authorization", "Bearer ext-token")
+	localReq.Header.Set("Authorization", "Bearer ext-token-0123456789abcdef0123456789")
 	localRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(localRec, localReq)
 	if localRec.Code != http.StatusOK {
@@ -243,7 +243,7 @@ func TestClientRateKeyIPv6PrefixAndGlobalExternalFallback(t *testing.T) {
 
 func TestHealthzCORSAndUniformMutationRateLimit(t *testing.T) {
 	d := newControlTestDaemon(t)
-	secret := "cors-mut-secret"
+	secret := "cors-mut-secret-0123456789"
 	srv := NewServer(Options{
 		Daemon: d,
 		Secret: secret,
@@ -313,13 +313,13 @@ func TestHandleSSEExitsImmediatelyOnFlushError(t *testing.T) {
 	d := newControlTestDaemon(t)
 	srv := NewServer(Options{
 		Daemon:          d,
-		Secret:          "sse-secret",
+		Secret:          "sse-secret-0123456789abcdef",
 		SSEWriteTimeout: 50 * time.Millisecond,
 	})
 
 	fw := &failingFlushWriter{flushErr: errors.New("write deadline exceeded")}
 	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:35566/api/v1/events", nil)
-	req.Header.Set("Authorization", "Bearer sse-secret")
+	req.Header.Set("Authorization", "Bearer sse-secret-0123456789abcdef")
 
 	done := make(chan struct{})
 	go func() {
@@ -336,10 +336,77 @@ func TestHandleSSEExitsImmediatelyOnFlushError(t *testing.T) {
 		t.Fatal("expected rc.Flush() to invoke FlushError()")
 	}
 	// Verify EventBus subscriber slot was released cleanly (can still subscribe).
-	_, _, _, unsub, err := d.Bus().Subscribe(0)
+	sub, err := d.Bus().Subscribe(0)
 	if err != nil {
 		t.Fatalf("expected EventBus to remain healthy after failed SSE flush: %v", err)
 	}
-	unsub()
+	sub.Close()
 	_ = v1.ErrCodeRateLimited
+}
+
+func TestLoopbackAuthBruteForceThrottledWhileValidTokenSucceeds(t *testing.T) {
+	d := newControlTestDaemon(t)
+	secret := "loopback-throttle-valid-token-1234"
+	delay := 80 * time.Millisecond
+	srv := NewServer(Options{
+		Daemon: d,
+		Secret: secret,
+		RateLimits: RateLimitConfig{
+			AuthFailureBurst:      2,
+			AuthFailureWindow:     time.Minute,
+			LocalAuthFailureDelay: delay,
+		},
+	})
+
+	// Exhaust loopback auth-failure burst (2 x 401).
+	for i := 0; i < 2; i++ {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:35566/api/v1/info", nil)
+		req.RemoteAddr = "127.0.0.1:51234"
+		req.Header.Set("Authorization", "Bearer wrong-guess")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt #%d: expected 401, got %d", i, rec.Code)
+		}
+	}
+
+	// Next wrong guess on loopback must be delayed by LocalAuthFailureDelay and return 429 + Retry-After.
+	start := time.Now()
+	req3 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:35566/api/v1/info", nil)
+	req3.RemoteAddr = "127.0.0.1:51234"
+	req3.Header.Set("Authorization", "Bearer wrong-guess-again")
+	rec3 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec3, req3)
+	elapsed := time.Since(start)
+	if rec3.Code != http.StatusTooManyRequests {
+		t.Fatalf("CORE-M2: expected 429 on throttled loopback brute-force attempt, got %d", rec3.Code)
+	}
+	if rec3.Header().Get("Retry-After") == "" {
+		t.Fatal("CORE-M2: expected Retry-After header on 429")
+	}
+	if elapsed < delay-15*time.Millisecond {
+		t.Fatalf("CORE-M2: expected loopback brute-force penalty delay >= %v, got %v", delay, elapsed)
+	}
+
+	// Canceling context during backoff must fail fast without granting access even with valid secret.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	reqCanceled := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:35566/api/v1/info", nil).WithContext(cancelCtx)
+	reqCanceled.RemoteAddr = "127.0.0.1:51234"
+	reqCanceled.Header.Set("Authorization", "Bearer "+secret)
+	recCanceled := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recCanceled, reqCanceled)
+	if recCanceled.Code == http.StatusOK {
+		t.Fatal("CORE-M2: canceled request during backoff must not return 200 OK")
+	}
+
+	// Legitimate local client with valid Bearer token must STILL succeed (never locked out).
+	reqValid := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:35566/api/v1/info", nil)
+	reqValid.RemoteAddr = "127.0.0.1:51234"
+	reqValid.Header.Set("Authorization", "Bearer "+secret)
+	recValid := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recValid, reqValid)
+	if recValid.Code != http.StatusOK {
+		t.Fatalf("CORE-M2: expected valid token on loopback to succeed despite brute-force throttle, got %d", recValid.Code)
+	}
 }

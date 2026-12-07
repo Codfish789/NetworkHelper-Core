@@ -711,25 +711,102 @@ func (c *Client) StreamEvents(ctx context.Context, cursor int64, handler func(Ev
 
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	var dataBuf strings.Builder
+	var (
+		dataBuf   strings.Builder
+		eventType string
+		eventID   int64
+		hasID     bool
+		lastSeq   = cursor
+		hasSeq    = cursor > 0
+	)
+	dispatch := func() error {
+		if dataBuf.Len() == 0 {
+			eventType = ""
+			eventID = 0
+			hasID = false
+			return nil
+		}
+		raw := dataBuf.String()
+		dataBuf.Reset()
+		evType := eventType
+		evID := eventID
+		evHasID := hasID
+		eventType = ""
+		eventID = 0
+		hasID = false
+
+		var ev EventEnvelope
+		if uerr := json.Unmarshal([]byte(raw), &ev); uerr != nil {
+			return nil
+		}
+		if ev.Type == "" && evType != "" {
+			ev.Type = evType
+		}
+		if ev.Seq == 0 && evHasID && evID > 0 {
+			ev.Seq = evID
+		}
+		seq := ev.Seq
+		if seq <= 0 && evHasID && evID > 0 {
+			seq = evID
+		}
+		if ev.Type == "resync_required" {
+			if seq > lastSeq {
+				lastSeq = seq
+			}
+			if seq > 0 {
+				hasSeq = true
+			}
+			return handler(ev)
+		}
+		if seq > 0 {
+			if hasSeq && seq > lastSeq+1 {
+				// Surface detected sequence gap via a synthetic resync_required envelope
+				// so callers resynchronize snapshot state instead of silently missing events.
+				resyncEv := EventEnvelope{
+					InstanceID: ev.InstanceID,
+					Generation: ev.Generation,
+					Seq:        seq - 1,
+					Type:       "resync_required",
+					Timestamp:  ev.Timestamp,
+					Payload: map[string]any{
+						"reason":      "sequence_gap",
+						"expectedSeq": lastSeq + 1,
+						"receivedSeq": seq,
+					},
+				}
+				if herr := handler(resyncEv); herr != nil {
+					return herr
+				}
+			}
+			if seq > lastSeq {
+				lastSeq = seq
+			}
+			hasSeq = true
+		}
+		return handler(ev)
+	}
+
 	for scanner.Scan() {
 		line := scanner.Text()
 		if line == "" {
-			if dataBuf.Len() > 0 {
-				var ev EventEnvelope
-				if uerr := json.Unmarshal([]byte(dataBuf.String()), &ev); uerr == nil {
-					if herr := handler(ev); herr != nil {
-						return herr
-					}
-				}
-				dataBuf.Reset()
+			if err := dispatch(); err != nil {
+				return err
 			}
 			continue
 		}
 		if strings.HasPrefix(line, ":") {
 			continue
 		}
-		if strings.HasPrefix(line, "data:") {
+		switch {
+		case strings.HasPrefix(line, "id:"):
+			val := strings.TrimSpace(strings.TrimPrefix(line, "id:"))
+			if parsed, perr := strconv.ParseInt(val, 10, 64); perr == nil && parsed > 0 {
+				eventID = parsed
+				hasID = true
+			}
+		case strings.HasPrefix(line, "event:"):
+			eventType = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+		case strings.HasPrefix(line, "data:"):
 			if dataBuf.Len() > 0 {
 				dataBuf.WriteByte('\n')
 			}
@@ -741,13 +818,5 @@ func (c *Client) StreamEvents(ctx context.Context, cursor int64, handler func(Ev
 	if err := scanner.Err(); err != nil {
 		return err
 	}
-	if dataBuf.Len() > 0 {
-		var ev EventEnvelope
-		if uerr := json.Unmarshal([]byte(dataBuf.String()), &ev); uerr == nil {
-			if herr := handler(ev); herr != nil {
-				return herr
-			}
-		}
-	}
-	return nil
+	return dispatch()
 }

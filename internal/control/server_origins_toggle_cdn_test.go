@@ -12,7 +12,7 @@ import (
 
 func TestDynamicAllowedOriginsRevocation(t *testing.T) {
 	d := newControlTestDaemon(t)
-	secret := "test-origins-secret"
+	secret := "test-origins-external-secret-0123456789abcdef"
 	origin := "https://console.example.test"
 
 	// Seed startup config with the allowed origin.
@@ -114,11 +114,12 @@ func TestGroupToggleNoOpDoesNotEmitRulesUpdatedEvent(t *testing.T) {
 	}
 
 	// Subscribe to live events after the first toggle.
-	_, _, ch, unsub, err := d.Bus().Subscribe(d.Bus().Cursor())
+	sub, err := d.Bus().Subscribe(d.Bus().Cursor())
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
-	defer unsub()
+	defer sub.Close()
+	ch := sub.Events
 
 	second := doToggle(`{"group":"*","enabled":true}`)
 	if second.Changed != 0 {
@@ -139,7 +140,7 @@ func TestGroupToggleNoOpDoesNotEmitRulesUpdatedEvent(t *testing.T) {
 
 func TestPatchConfigRejectsInvalidAndConflictingCDNCustomIPs(t *testing.T) {
 	d := newControlTestDaemon(t)
-	secret := "test-cdn-secret"
+	secret := "test-cdn-secret-0123456789"
 	srv := NewServer(Options{
 		Daemon: d,
 		Secret: secret,

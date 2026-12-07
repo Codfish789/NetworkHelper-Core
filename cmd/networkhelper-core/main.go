@@ -3,9 +3,9 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"os/signal"
@@ -95,25 +95,15 @@ func runServe(args []string) int {
 	var fileSecret string
 	var absSecretFile string
 	if sf := strings.TrimSpace(*secretFile); sf != "" {
-		if err := atomic.CheckPrivateFile(sf); err != nil {
-			fmt.Fprintf(os.Stderr, "unsafe --secret-file %s: %v\n", sf, err)
-			return 1
-		}
-		f, oerr := os.Open(sf)
-		if oerr != nil {
-			fmt.Fprintf(os.Stderr, "read --secret-file %s: %v\n", sf, oerr)
-			return 1
-		}
 		const maxSecretFileBytes = 16 << 10
-		rawSec, rerr := io.ReadAll(io.LimitReader(f, maxSecretFileBytes+1))
-		_ = f.Close()
+		rawSec, rerr := atomic.ReadBoundedPrivateFile(sf, maxSecretFileBytes)
 		if rerr != nil {
-			fmt.Fprintf(os.Stderr, "read --secret-file %s: %v\n", sf, rerr)
+			if errors.Is(rerr, atomic.ErrFileTooLarge) {
+				fmt.Fprintf(os.Stderr, "--secret-file %s exceeds maximum size of %d bytes\n", sf, maxSecretFileBytes)
+				return 2
+			}
+			fmt.Fprintf(os.Stderr, "unsafe or unreadable --secret-file %s: %v\n", sf, rerr)
 			return 1
-		}
-		if len(rawSec) > maxSecretFileBytes {
-			fmt.Fprintf(os.Stderr, "--secret-file %s exceeds maximum size of %d bytes\n", sf, maxSecretFileBytes)
-			return 2
 		}
 		fileSecret = strings.TrimSpace(string(rawSec))
 		if fileSecret == "" {
@@ -145,6 +135,11 @@ func runServe(args []string) int {
 	}
 	if err := config.ValidateControlListen(preListen, preCfg.Control.AllowExternal, preCfg.Proxy.Listen, preCfg.Proxy.HTTPListen); err != nil {
 		fmt.Fprintf(os.Stderr, "invalid control listener configuration: %v\n", err)
+		return 2
+	}
+	preExternal := isExternalControlBind(preListen, preCfg.Control.AllowExternal)
+	if _, _, serr := resolveSecret(fileSecret, os.Getenv("NETWORKHELPER_SECRET"), preCfg.Control.Secret, *noSecret, preExternal); serr != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", serr)
 		return 2
 	}
 
@@ -191,33 +186,10 @@ func runServe(args []string) int {
 		return 2
 	}
 
-	secretSource := ""
-	secret := fileSecret
-	if secret != "" {
-		secretSource = "file"
-	}
-	if secret == "" {
-		if envSec := strings.TrimSpace(os.Getenv("NETWORKHELPER_SECRET")); envSec != "" {
-			secret = envSec
-			secretSource = "env"
-		}
-	}
-	if secret == "" {
-		if cfgSec := strings.TrimSpace(cfg.Control.Secret); cfgSec != "" {
-			secret = cfgSec
-			secretSource = "config"
-		}
-	}
-
-	// Refuse unauthenticated external/non-loopback control exposure under all circumstances.
-	isExternalBind := cfg.Control.AllowExternal
-	if listenAddr != "" && listenAddr != "off" {
-		if host, _, herr := net.SplitHostPort(listenAddr); herr == nil && !netguard.IsLoopbackHost(host) {
-			isExternalBind = true
-		}
-	}
-	if isExternalBind && (*noSecret || secret == "") {
-		fmt.Fprintln(os.Stderr, "refusing external/non-loopback control listener without a configured Bearer secret")
+	isExternalBind := isExternalControlBind(listenAddr, cfg.Control.AllowExternal)
+	secret, secretSource, serr := resolveSecret(fileSecret, os.Getenv("NETWORKHELPER_SECRET"), cfg.Control.Secret, *noSecret, isExternalBind)
+	if serr != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", serr)
 		_ = d.Close(context.Background())
 		return 2
 	}
@@ -307,6 +279,42 @@ func runServe(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+func isExternalControlBind(listenAddr string, allowExternal bool) bool {
+	if allowExternal {
+		return true
+	}
+	if listenAddr != "" && listenAddr != "off" {
+		if host, _, herr := net.SplitHostPort(listenAddr); herr == nil && !netguard.IsLoopbackHost(host) {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveSecret selects the active control secret from file > env > config, refusing
+// unauthenticated external bindings and enforcing minimum secret entropy length.
+func resolveSecret(fileSecret, envSecret, cfgSecret string, noSecret, isExternalBind bool) (secret, source string, err error) {
+	if s := strings.TrimSpace(fileSecret); s != "" {
+		secret = s
+		source = "file"
+	} else if s := strings.TrimSpace(envSecret); s != "" {
+		secret = s
+		source = "env"
+	} else if s := strings.TrimSpace(cfgSecret); s != "" {
+		secret = s
+		source = "config"
+	}
+	if isExternalBind && (noSecret || secret == "") {
+		return "", "", fmt.Errorf("refusing external/non-loopback control listener without a configured Bearer secret")
+	}
+	if secret != "" {
+		if verr := config.ValidateSecretStrength(secret, isExternalBind); verr != nil {
+			return "", "", verr
+		}
+	}
+	return secret, source, nil
 }
 
 func buildEndpointDescriptor(

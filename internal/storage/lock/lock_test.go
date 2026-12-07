@@ -3,6 +3,7 @@ package lock
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -39,4 +40,16 @@ func TestAcquireAndTimeout(t *testing.T) {
 		t.Fatalf("re-acquire after release failed: %v", err)
 	}
 	_ = h2.Release()
+}
+
+func TestInspectHolderIgnoresStaleUnlockedMetadata(t *testing.T) {
+	dir := t.TempDir()
+	lp := filepath.Join(dir, "stale.lock")
+	// Simulate a crashed process that left PID metadata behind without holding an OS lock.
+	if err := os.WriteFile(lp, []byte("pid=999999 host=dead-node started=2020-01-01T00:00:00Z\n"), 0o600); err != nil {
+		t.Fatalf("seed stale lock: %v", err)
+	}
+	if holder := InspectHolder(lp); holder != "" {
+		t.Fatalf("CORE-L1: expected InspectHolder to return empty string for stale unlocked lock file, got %q", holder)
+	}
 }

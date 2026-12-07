@@ -103,3 +103,24 @@ func TestHostsInjectionGuardsAndNonNilDiff(t *testing.T) {
 		t.Fatal("expected ComputeDiff to return non-nil slice")
 	}
 }
+
+func TestCanWriteChecksParentDirAndCleansProbeFile(t *testing.T) {
+	dir := t.TempDir()
+	hp := filepath.Join(dir, "hosts")
+	if err := os.WriteFile(hp, []byte("127.0.0.1 localhost\n"), 0o644); err != nil {
+		t.Fatalf("seed hosts: %v", err)
+	}
+	mgr := NewManager(hp, dir)
+	if err := mgr.CanWrite(); err != nil {
+		t.Fatalf("expected CanWrite() == nil on writable hosts file and dir, got %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".nh-write-probe-") {
+			t.Fatalf("CORE-L7: CanWrite left temp probe file behind: %s", e.Name())
+		}
+	}
+}

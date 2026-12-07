@@ -276,9 +276,10 @@ func TestExternalBindDoesNotAutoAllowHostOrigin(t *testing.T) {
 		t.Fatalf("seed allowedOrigins: %v", err)
 	}
 
+	extSecret := "ext-secret-0123456789abcdef0123456789"
 	ctrl := NewServer(Options{
 		Daemon:         d,
-		Secret:         "ext-secret-123",
+		Secret:         extSecret,
 		AllowExternal:  true,
 		AllowedOrigins: origins,
 	})
@@ -287,7 +288,7 @@ func TestExternalBindDoesNotAutoAllowHostOrigin(t *testing.T) {
 
 	// Origin matching r.Host must NOT be auto-allowed when allowExternal=true.
 	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/info", nil)
-	req.Header.Set("Authorization", "Bearer ext-secret-123")
+	req.Header.Set("Authorization", "Bearer "+extSecret)
 	req.Header.Set("Origin", ts.URL)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -300,7 +301,7 @@ func TestExternalBindDoesNotAutoAllowHostOrigin(t *testing.T) {
 
 	// Explicitly allowlisted origin succeeds.
 	req2, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/info", nil)
-	req2.Header.Set("Authorization", "Bearer ext-secret-123")
+	req2.Header.Set("Authorization", "Bearer "+extSecret)
 	req2.Header.Set("Origin", "https://trusted.admin.example")
 	resp2, err := http.DefaultClient.Do(req2)
 	if err != nil {

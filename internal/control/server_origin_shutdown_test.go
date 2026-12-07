@@ -16,7 +16,7 @@ func TestIsAllowedOriginRejectsTauriWhenAllowExternal(t *testing.T) {
 	extSrv := NewServer(Options{
 		AllowExternal:  true,
 		AllowedOrigins: []string{"https://app.example.com"},
-		Secret:         "test-secret",
+		Secret:         "test-external-secret-0123456789abcdef",
 	})
 	if extSrv.isAllowedOrigin("tauri://localhost", "192.168.1.10:35566") {
 		t.Fatalf("tauri://localhost must NOT be implicitly allowed when allowExternal=true")
@@ -27,7 +27,7 @@ func TestIsAllowedOriginRejectsTauriWhenAllowExternal(t *testing.T) {
 
 	localSrv := NewServer(Options{
 		AllowExternal: false,
-		Secret:        "test-secret",
+		Secret:        "test-local-secret-0123456789",
 	})
 	if !localSrv.isAllowedOrigin("tauri://localhost", "127.0.0.1:35566") {
 		t.Fatalf("tauri://localhost should remain allowed in local-only desktop mode")

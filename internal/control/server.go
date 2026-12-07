@@ -46,6 +46,7 @@ type Server struct {
 	sseWriteTimeout time.Duration
 
 	rateDisabled        bool
+	localAuthDelay      time.Duration
 	authLimiter         *keyedLimiter
 	globalAuthLimiter   *keyedLimiter
 	tktLimiter          *keyedLimiter
@@ -88,6 +89,7 @@ func NewServer(opts Options) *Server {
 		mux:               http.NewServeMux(),
 		sseWriteTimeout:   sseTimeout,
 		rateDisabled:      rl.DisableRateLimiting,
+		localAuthDelay:    rl.LocalAuthFailureDelay,
 		authLimiter:       newKeyedLimiter(rl.AuthFailureBurst, rl.AuthFailureWindow),
 		globalAuthLimiter: newKeyedLimiter(rl.AuthFailureBurst*4, rl.AuthFailureWindow),
 		tktLimiter:        newKeyedLimiter(rl.SSETicketBurst, rl.SSETicketWindow),
@@ -246,17 +248,37 @@ func (s *Server) authenticateRequest(w http.ResponseWriter, r *http.Request, all
 	externalRemote := allowExternalLimit && s.allowExternal && !isLoopbackOrIPCRemote(r.RemoteAddr)
 
 	if !externalRemote {
-		// On loopback and local IPC transports, evaluate valid credentials BEFORE checking the
-		// failure rate limiter so an unauthenticated local caller can never lock out legitimate
-		// Desktop/TUI clients sharing the local bucket.
+		// On loopback and local IPC transports, never permanently lock out legitimate Desktop/TUI
+		// clients carrying a valid token, while still throttling loopback brute-force attempts:
+		// once the failure burst is exhausted, apply a bounded context-aware backoff delay BEFORE
+		// evaluating credentials (preventing fast-cancel timing oracles) and return 429 on invalid
+		// guesses while still allowing valid credentials to succeed after the bounded delay.
+		if !s.rateDisabled {
+			if blocked, retry := s.authLimiter.isBlocked(key); blocked {
+				if s.localAuthDelay > 0 {
+					timer := time.NewTimer(s.localAuthDelay)
+					select {
+					case <-timer.C:
+					case <-r.Context().Done():
+						timer.Stop()
+						w.WriteHeader(http.StatusRequestTimeout)
+						return false
+					}
+				}
+				if s.validAuth(r) {
+					return true
+				}
+				if _, nextRetry := s.authLimiter.recordPenalty(key); nextRetry > retry {
+					retry = nextRetry
+				}
+				writeRateLimited(w, "too many failed authentication attempts; retry later", retry)
+				return false
+			}
+		}
 		if s.validAuth(r) {
 			return true
 		}
 		if !s.rateDisabled {
-			if blocked, retry := s.authLimiter.isBlocked(key); blocked {
-				writeRateLimited(w, "too many failed authentication attempts; retry later", retry)
-				return false
-			}
 			if blocked, retry := s.authLimiter.recordPenalty(key); blocked {
 				writeRateLimited(w, "too many failed authentication attempts; retry later", retry)
 				return false
