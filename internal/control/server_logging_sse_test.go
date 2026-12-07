@@ -1,7 +1,10 @@
 package control
 
 import (
+	"bufio"
 	"context"
+	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -106,5 +109,76 @@ func TestControlLogUTF8PathTruncationMethodCapAndCleanSSE(t *testing.T) {
 		if loggedMethod != strings.Repeat("X", maxLoggedAPIMethodBytes)+"..." {
 			t.Fatalf("%s method not capped at %d bytes: %q", label, maxLoggedAPIMethodBytes, loggedMethod)
 		}
+	}
+}
+
+func TestSSEUnserializableEventEmitsResyncAndWriteJSONErrorsCleanly(t *testing.T) {
+	// 1. writeJSON must return HTTP 500 JSON error envelope on marshal failure instead of 200 with empty body.
+	rec := httptest.NewRecorder()
+	writeJSON(rec, http.StatusOK, map[string]float64{"bad": math.Inf(1)})
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected writeJSON marshal failure status 500, got %d body=%q", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"INTERNAL_ERROR"`) {
+		t.Fatalf("expected INTERNAL_ERROR JSON envelope, got %q", rec.Body.String())
+	}
+
+	// 2. handleSSE must not silently close the stream on an unserializable backlog event;
+	//    it must emit resync_required at the bad event's seq so clients advance instead of looping.
+	dir := t.TempDir()
+	hostsFile := filepath.Join(dir, "hosts")
+	if err := os.WriteFile(hostsFile, []byte("127.0.0.1 localhost\n"), 0o644); err != nil {
+		t.Fatalf("seed hosts: %v", err)
+	}
+	d, err := runtime.NewDaemon(runtime.DaemonOptions{
+		DataDir:   dir,
+		HostsPath: hostsFile,
+		Mode:      "user",
+	})
+	if err != nil {
+		t.Fatalf("NewDaemon: %v", err)
+	}
+	defer d.Close(context.Background())
+
+	beforeSeq := d.Bus().Cursor()
+	poison := d.Bus().Publish("rule.probed", "", map[string]float64{"score": math.Inf(1)})
+
+	ctrl := NewServer(Options{
+		Daemon: d,
+		Secret: "test-sse-resync-secret",
+		RateLimits: RateLimitConfig{
+			DisableRateLimiting: true,
+		},
+	})
+	ts := httptest.NewServer(ctrl.Handler())
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/api/v1/events?cursor=%d", ts.URL, beforeSeq), nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer test-sse-resync-secret")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET /api/v1/events: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected HTTP 200 SSE stream, got %d", resp.StatusCode)
+	}
+
+	sc := bufio.NewScanner(resp.Body)
+	sawResync := false
+	for sc.Scan() {
+		line := sc.Text()
+		if line == "event: resync_required" {
+			sawResync = true
+			break
+		}
+	}
+	if !sawResync {
+		t.Fatalf("expected resync_required fallback for unserializable SSE event seq=%d (err=%v)", poison.Seq, sc.Err())
 	}
 }

@@ -483,6 +483,7 @@ func (d *Daemon) evaluateSingleRule(
 	// 6. Deterministic composite scoring & per-domain dual-stack selection.
 	for i := range metrics {
 		metrics[i].Score = netprobe.ScoreCandidate(metrics[i], cfg.Score, speedEnabled)
+		netprobe.SanitizeCandidateMetric(&metrics[i])
 	}
 
 	var selections []v1.DomainSelection

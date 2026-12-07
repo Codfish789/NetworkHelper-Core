@@ -8,6 +8,8 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
+	"math"
 	"math/big"
 	"net"
 	"path/filepath"
@@ -192,5 +194,54 @@ func TestCloudflareAndPingParsing(t *testing.T) {
 		if !ok || ms <= 0 {
 			t.Fatalf("failed to parse ping output %q", sample)
 		}
+	}
+}
+
+func TestScoreCandidateUnreachableAndSanitizeAreJSONSerializable(t *testing.T) {
+	cands := []v1.CandidateMetric{
+		{
+			IP:           "198.51.100.1",
+			TCPReachable: false,
+		},
+		{
+			IP:             "104.16.132.229",
+			TCPReachable:   true,
+			TCPLatencyMs:   24.5,
+			TLSChecked:     true,
+			TLSValid:       true,
+			DomainTLSValid: map[string]bool{"example.com": true},
+		},
+		{
+			IP:            "203.0.113.5",
+			TCPReachable:  true,
+			TCPLatencyMs:  math.NaN(),
+			TLSLatencyMs:  math.Inf(1),
+			JitterMs:      math.Inf(-1),
+			SpeedBytesSec: math.NaN(),
+		},
+	}
+	cfg := v1.ScoreConfig{LatencyWeight: 0.7, SpeedWeight: 0.3}
+	for i := range cands {
+		cands[i].Score = ScoreCandidate(cands[i], cfg, true)
+		SanitizeCandidateMetric(&cands[i])
+		if math.IsInf(cands[i].Score, 0) || math.IsNaN(cands[i].Score) {
+			t.Fatalf("candidate %d has non-finite Score=%v", i, cands[i].Score)
+		}
+	}
+	if cands[0].Score != 0 {
+		t.Fatalf("expected unreachable candidate score=0, got %v", cands[0].Score)
+	}
+	sel := SelectBestForDomain("example.com", cands, "dual", true)
+	if sel.IPv4 != "104.16.132.229" {
+		t.Fatalf("expected reachable verified candidate 104.16.132.229, got %+v", sel)
+	}
+	res := v1.RuleProbeResult{
+		RuleID:     "test-rule",
+		Status:     "ok",
+		Candidates: cands,
+		Selections: []v1.DomainSelection{sel},
+	}
+	if _, err := json.Marshal(res); err != nil {
+		t.Fatalf("RuleProbeResult with unreachable/non-finite candidates must marshal cleanly to JSON: %v", err)
 	}
 }

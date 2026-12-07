@@ -30,6 +30,9 @@ func TestAcquireAndTimeout(t *testing.T) {
 	if err := h1.Release(); err != nil {
 		t.Fatalf("release failed: %v", err)
 	}
+	if holder := InspectHolder(lp); holder != "" {
+		t.Fatalf("expected lock holder metadata cleared after release, got %q", holder)
+	}
 
 	h2, err := Acquire(context.Background(), lp, Options{Timeout: time.Second, PollInterval: 10 * time.Millisecond})
 	if err != nil {

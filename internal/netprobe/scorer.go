@@ -43,32 +43,65 @@ func EffectiveLatencyMs(c v1.CandidateMetric) float64 {
 
 // ScoreCandidate calculates a deterministic composite cost (lower is better):
 // cost = latencyWeight * effectiveLatencyMs + speedWeight * speedPenalty(0..100).
+// Unreachable candidates return 0 (never +Inf/NaN) so CandidateMetric remains strictly JSON-serializable;
+// SelectBestForDomain enforces TCPReachable before considering Score.
 func ScoreCandidate(c v1.CandidateMetric, cfg v1.ScoreConfig, speedEnabled bool) float64 {
 	if !c.TCPReachable {
-		return math.Inf(1)
+		return 0
 	}
 	lat := EffectiveLatencyMs(c)
-	if lat <= 0 {
+	if math.IsNaN(lat) || math.IsInf(lat, 0) || lat <= 0 {
 		lat = 9999
 	}
+	jitter := c.JitterMs
+	if math.IsNaN(jitter) || math.IsInf(jitter, 0) || jitter < 0 {
+		jitter = 0
+	}
 	// Small jitter penalty breaks ties toward stable routes.
-	lat += c.JitterMs * 0.15
+	lat += jitter * 0.15
 
 	if !speedEnabled || cfg.SpeedWeight <= 0 {
+		if math.IsNaN(lat) || math.IsInf(lat, 0) || lat < 0 {
+			return 9999
+		}
 		return lat
 	}
 
 	// Normalize speed into a 0..100 penalty (10 MB/s -> 0 penalty, 0 B/s -> 100 penalty).
 	const refBytesPerSec = 10.0 * 1024 * 1024
 	penalty := 100.0
-	if c.SpeedBytesSec > 0 {
+	if !math.IsNaN(c.SpeedBytesSec) && !math.IsInf(c.SpeedBytesSec, 0) && c.SpeedBytesSec > 0 {
 		ratio := c.SpeedBytesSec / refBytesPerSec
 		if ratio > 1 {
 			ratio = 1
 		}
 		penalty = (1.0 - ratio) * 100.0
 	}
-	return cfg.LatencyWeight*lat + cfg.SpeedWeight*penalty
+	score := cfg.LatencyWeight*lat + cfg.SpeedWeight*penalty
+	if math.IsNaN(score) || math.IsInf(score, 0) || score < 0 {
+		return 9999
+	}
+	return score
+}
+
+// SanitizeCandidateMetric replaces any non-finite (NaN/Inf) float64 fields with 0 so
+// CandidateMetric is always safe for JSON/SSE serialization and state persistence.
+func SanitizeCandidateMetric(c *v1.CandidateMetric) {
+	if c == nil {
+		return
+	}
+	clean := func(v float64) float64 {
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+			return 0
+		}
+		return v
+	}
+	c.TCPLatencyMs = clean(c.TCPLatencyMs)
+	c.TLSLatencyMs = clean(c.TLSLatencyMs)
+	c.ICMPLatencyMs = clean(c.ICMPLatencyMs)
+	c.JitterMs = clean(c.JitterMs)
+	c.SpeedBytesSec = clean(c.SpeedBytesSec)
+	c.Score = clean(c.Score)
 }
 
 // DetectSNIBlocking returns true when >=3 candidates were TLS-probed, none succeeded,

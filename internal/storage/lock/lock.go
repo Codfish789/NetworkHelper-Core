@@ -92,7 +92,7 @@ func Acquire(ctx context.Context, lockPath string, opts Options) (*Handle, error
 	}
 }
 
-// Release unlocks and closes the OS lock handle.
+// Release truncates lock metadata, unlocks, and closes the OS lock handle.
 // Note: We intentionally do not unlink the lock file on Unix to avoid the
 // classic inode-swap race where a waiting process locks an unlinked inode.
 func (h *Handle) Release() error {
@@ -101,6 +101,9 @@ func (h *Handle) Release() error {
 	}
 	f := h.file
 	h.file = nil
+	// Clear holder metadata while still holding the exclusive OS lock so InspectHolder
+	// never reports a stale PID after a clean release.
+	_ = f.Truncate(0)
 	unlockErr := unlockFile(f)
 	closeErr := f.Close()
 	if unlockErr != nil {
