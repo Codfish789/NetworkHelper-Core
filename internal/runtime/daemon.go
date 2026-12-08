@@ -405,22 +405,46 @@ func (d *Daemon) CandidatesForDomain(ctx context.Context, domain string) ([]stri
 	}
 
 	rules, _, _ := d.ruleStore.Snapshot()
+	var resolveDoms []string
+	seenResolve := map[string]bool{}
+	addResolveDom := func(rd string) {
+		rd = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(rd)), ".")
+		if rd == "" || seenResolve[rd] {
+			return
+		}
+		seenResolve[rd] = true
+		resolveDoms = append(resolveDoms, rd)
+	}
 	for _, r := range rules {
 		if !r.Enabled {
 			continue
 		}
+		matched := false
 		for _, dom := range r.Domains {
 			if strings.EqualFold(strings.TrimSuffix(strings.TrimSpace(dom), "."), domain) {
-				for _, sip := range r.StaticIPs {
-					add(sip)
-				}
+				matched = true
+				break
+			}
+		}
+		if matched {
+			for _, sip := range r.StaticIPs {
+				add(sip)
+			}
+			for _, rd := range r.ResolveDomains {
+				addResolveDom(rd)
 			}
 		}
 	}
+	if len(resolveDoms) == 0 {
+		addResolveDom(domain)
+	}
 
-	if res, err := d.currentResolver().Resolve(ctx, domain); err == nil {
-		for _, ip := range res.IPs {
-			add(ip)
+	cas := d.currentResolver()
+	for _, rd := range resolveDoms {
+		if res, err := cas.Resolve(ctx, rd); err == nil {
+			for _, ip := range res.IPs {
+				add(ip)
+			}
 		}
 	}
 	if len(ips) == 0 {

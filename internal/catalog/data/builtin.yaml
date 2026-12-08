@@ -17,6 +17,10 @@
   domains:
     - steamcommunity.com
     - www.steamcommunity.com
+  resolveDomains:
+    - counter-strike.net
+    - teamfortress.com
+    - steamcommunity.com
   probeUrl: https://steamcommunity.com/favicon.ico
 
 - id: steam-api

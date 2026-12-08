@@ -94,7 +94,7 @@ func (u *IPUpdater) startLocked() v1.IPAutoUpdateStatus {
 	started := u.bg.start(func() {
 		now := time.Now().UTC()
 		u.mu.Lock()
-		u.windowStart = now
+		u.windowStart = time.Time{}
 		u.attemptsInWindow = 0
 		u.nextAttemptAt = now.Add(spacing)
 		u.recordLocked("started", 0, u.lastPoolSize, fmt.Sprintf("IP auto-update started (%d attempts / %ds, spacing=%ds)", ipCfg.AttemptsPerInterval, ipCfg.IntervalSec, spacingSec))
@@ -311,9 +311,16 @@ func (u *IPUpdater) executeAttempt(ctx context.Context, reason string, spacing t
 	}
 	interval := time.Duration(intervalSec) * time.Second
 
+	maxAttempts := ipCfg.AttemptsPerInterval
+	if maxAttempts <= 0 {
+		maxAttempts = 1
+	} else if maxAttempts > maxIPUpdateAttemptsCap {
+		maxAttempts = maxIPUpdateAttemptsCap
+	}
+
 	now := time.Now().UTC()
 	u.mu.Lock()
-	if u.windowStart.IsZero() || now.Sub(u.windowStart) >= interval {
+	if u.windowStart.IsZero() || u.attemptsInWindow >= maxAttempts || now.Sub(u.windowStart) >= interval {
 		u.windowStart = now
 		u.attemptsInWindow = 0
 	}

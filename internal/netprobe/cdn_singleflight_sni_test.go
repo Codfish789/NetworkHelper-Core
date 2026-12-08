@@ -262,3 +262,71 @@ func TestVerifyTLSWithSNIEvasionPartitionsBudget(t *testing.T) {
 		t.Fatalf("expected partitioned budget to finish well within timeout, took %v", elapsed)
 	}
 }
+
+func TestVerifyTLSWithSNIEvasionPromotesRealOnDefaultCert(t *testing.T) {
+	mkCert := func(cn string, serial int64) (tls.Certificate, *x509.Certificate) {
+		priv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(serial),
+			Subject:      pkix.Name{CommonName: cn},
+			DNSNames:     []string{cn},
+			NotBefore:    time.Now().Add(-time.Hour),
+			NotAfter:     time.Now().Add(time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		}
+		der, _ := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+		parsed, _ := x509.ParseCertificate(der)
+		return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}, parsed
+	}
+	fallbackCert, fallbackParsed := mkCert("a248.e.akamai.net", 904)
+	realCert, realParsed := mkCert("community.cloudflare.steamstatic.com", 905)
+	roots := x509.NewCertPool()
+	roots.AddCert(fallbackParsed)
+	roots.AddCert(realParsed)
+
+	var seenSNIs []string
+	var mu sync.Mutex
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				tlsConn := tls.Server(conn, &tls.Config{
+					GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+						mu.Lock()
+						seenSNIs = append(seenSNIs, hello.ServerName)
+						mu.Unlock()
+						// Simulate high-RTT (~350ms) Akamai virtual-host edge that returns
+						// a default fallback cert on unknown/empty SNI and real cert on real SNI.
+						time.Sleep(350 * time.Millisecond)
+						if hello.ServerName == "community.cloudflare.steamstatic.com" {
+							return &tls.Config{Certificates: []tls.Certificate{realCert}}, nil
+						}
+						return &tls.Config{Certificates: []tls.Certificate{fallbackCert}}, nil
+					},
+				})
+				_ = tlsConn.Handshake()
+			}(c)
+		}
+	}()
+
+	port := ln.Addr().(*net.TCPAddr).Port
+	res := VerifyTLSWithSNIEvasion(context.Background(), nil, "127.0.0.1", port, "community.cloudflare.steamstatic.com", "auto", 1200*time.Millisecond, roots)
+	if !res.OK {
+		t.Fatalf("expected VerifyTLSWithSNIEvasion to promote real SNI after default fallback cert mismatch, got %+v", res)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenSNIs) != 2 || seenSNIs[0] != "edge-probe.invalid" || seenSNIs[1] != "community.cloudflare.steamstatic.com" {
+		t.Fatalf("expected attempt order [edge-probe.invalid, realDomain] (skipping redundant empty SNI), got %v", seenSNIs)
+	}
+}

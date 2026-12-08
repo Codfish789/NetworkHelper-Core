@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -271,8 +272,26 @@ func (s *Scheduler) executeHealth(ctx context.Context, refreshDur time.Duration,
 		s.daemon.bus.Publish("scheduler.event", "", st)
 		return
 	}
+	var failSummaries []string
+	for _, it := range rep.Items {
+		if !it.Healthy {
+			errMsg := strings.TrimSpace(it.Error)
+			if errMsg == "" {
+				errMsg = "unhealthy"
+			}
+			failSummaries = append(failSummaries, fmt.Sprintf("%s(%s): %s", it.Domain, it.IP, errMsg))
+			if len(failSummaries) >= 5 {
+				break
+			}
+		}
+	}
 	s.recordLocked("unhealthy", fmt.Sprintf("detected %d/%d unhealthy entries; triggering recovery", rep.Unhealthy, rep.Total))
 	s.mu.Unlock()
+	s.daemon.logs.Warn("scheduler", fmt.Sprintf("Health check detected %d/%d unhealthy entries; triggering recovery", rep.Unhealthy, rep.Total), map[string]any{
+		"unhealthy": rep.Unhealthy,
+		"total":     rep.Total,
+		"failures":  strings.Join(failSummaries, "; "),
+	})
 
 	s.executeRefresh(ctx, "health recovery")
 	if refreshTicker != nil && refreshDur > 0 && ctx.Err() == nil && s.bg.isRunning() {

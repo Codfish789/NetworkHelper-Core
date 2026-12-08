@@ -318,6 +318,14 @@ func (d *Daemon) evaluateSingleRule(
 			if !detectedProviders[pid] {
 				continue
 			}
+			// Akamai is customer-slot routed rather than global Anycast and ships no public
+			// edge IP list; skip injecting synthetic builtin .1 guesses during automatic rule
+			// probing unless the user explicitly configured custom Akamai IPs or a source URL.
+			if pid == netprobe.CDNProviderAkamai &&
+				len(netprobe.CDNProviderCustomIPs(cfg.Probe, pid)) == 0 &&
+				netprobe.EffectiveProviderSource(pid, cfg.Probe) == "" {
+				continue
+			}
 			cdnIPs := d.cfPool.CandidatesForProvider(ctx, pid, cfg.Probe, false)
 			if len(cdnIPs) > 0 {
 				batches = append(batches, providerBatch{pid: pid, ips: cdnIPs})
@@ -566,24 +574,42 @@ func (d *Daemon) measureSeedBatch(
 }
 
 // looksLikeSyntheticLocalTCPBatch reports whether a TCP probe batch resembles
-// synthetic local TUN SYN-ACKs (>= 4 TCP-reachable candidates with median latency < 8ms).
+// synthetic local TUN SYN-ACKs: either >= 4 TCP-reachable candidates with median latency < 8ms,
+// or >= 3 candidates with ICMP RTT >= 40ms where median TCP latency is < 25% of median ICMP RTT
+// (e.g., 10-15ms local TUN SYN-ACKs against 250-350ms remote edges).
 func looksLikeSyntheticLocalTCPBatch(metrics []v1.CandidateMetric) bool {
 	var rtts []float64
+	var icmpRtts []float64
 	for _, m := range metrics {
 		if m.TCPReachable && m.TCPLatencyMs > 0 {
 			rtts = append(rtts, m.TCPLatencyMs)
+			if m.ICMPLatencyMs > 0 {
+				icmpRtts = append(icmpRtts, m.ICMPLatencyMs)
+			}
 		}
 	}
 	if len(rtts) < 4 {
 		return false
 	}
-	sort.Float64s(rtts)
-	mid := len(rtts) / 2
-	median := rtts[mid]
-	if len(rtts)%2 == 0 {
-		median = (rtts[mid-1] + rtts[mid]) / 2.0
+	medianOf := func(xs []float64) float64 {
+		sort.Float64s(xs)
+		mid := len(xs) / 2
+		if len(xs)%2 == 0 {
+			return (xs[mid-1] + xs[mid]) / 2.0
+		}
+		return xs[mid]
 	}
-	return median < 8.0
+	medianTCP := medianOf(rtts)
+	if medianTCP < 8.0 {
+		return true
+	}
+	if len(icmpRtts) >= 3 {
+		medianICMP := medianOf(icmpRtts)
+		if medianICMP >= 40.0 && medianTCP < medianICMP*0.25 {
+			return true
+		}
+	}
+	return false
 }
 
 func effectiveTLSProbeLimit(metrics []v1.CandidateMetric, maxTLSProbes int) int {
@@ -619,12 +645,30 @@ func (d *Daemon) verifyTLSBatch(
 		maxProbes = 8
 	}
 	var idxs []int
+	selected := make(map[int]bool, maxProbes+4)
 	for i := range metrics {
 		if metrics[i].TCPReachable {
 			idxs = append(idxs, i)
+			selected[i] = true
 			if len(idxs) >= maxProbes {
 				break
 			}
+		}
+	}
+	// Never allow synthetic CDN pool seeds to completely starve real static/DNS candidates:
+	// include up to 4 additional TCP-reachable static/dns candidates if any were pushed past maxProbes.
+	extraDirect := 0
+	for i := range metrics {
+		if extraDirect >= 4 {
+			break
+		}
+		if selected[i] || !metrics[i].TCPReachable {
+			continue
+		}
+		if metrics[i].Source == "static" || metrics[i].Source == "dns" {
+			idxs = append(idxs, i)
+			selected[i] = true
+			extraDirect++
 		}
 	}
 	var wg sync.WaitGroup

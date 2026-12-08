@@ -356,6 +356,17 @@ func TestRunHealthCheckLoopbackVerificationAndRecovery(t *testing.T) {
 	if !foundUnhealthy {
 		t.Fatalf("expected scheduler to record 'unhealthy' event, got %+v", st.RecentEvents)
 	}
+	warnLogs := d.Logs().Query("warn", 20, 0)
+	foundWarn := false
+	for _, le := range warnLogs {
+		if le.Component == "scheduler" && strings.Contains(le.Message, "unhealthy") {
+			foundWarn = true
+			break
+		}
+	}
+	if !foundWarn {
+		t.Fatalf("expected scheduler warn log detailing unhealthy entries, got %+v", warnLogs)
+	}
 
 	// 6. Stopped proxy must report loopback entry unhealthy immediately.
 	if err := d.proxySrv.Stop(); err != nil {
@@ -467,5 +478,71 @@ func TestRunHealthCheckLoopbackSNIEvasionCompatibility(t *testing.T) {
 	}
 	if repReal.Unhealthy != 1 || repReal.Items[0].Healthy || repReal.Items[0].TLSValid {
 		t.Fatalf("sniMode=real: expected unhealthy on DPI-blocked real SNI, got %+v", repReal.Items)
+	}
+}
+
+func TestLooksLikeSyntheticLocalTCPBatchDetectsTCPICMPRatio(t *testing.T) {
+	// Simulates a local TUN proxy (e.g. 198.18.0.1) returning 11-14ms TCP SYN-ACKs
+	// against remote edges whose real ICMP RTT is ~300ms.
+	tunBatch := []v1.CandidateMetric{
+		{IP: "23.35.102.114", TCPReachable: true, TCPLatencyMs: 11.4, ICMPLatencyMs: 320},
+		{IP: "184.26.172.21", TCPReachable: true, TCPLatencyMs: 11.8, ICMPLatencyMs: 310},
+		{IP: "104.86.110.1", TCPReachable: true, TCPLatencyMs: 12.1, ICMPLatencyMs: 295},
+		{IP: "23.32.240.1", TCPReachable: true, TCPLatencyMs: 12.5, ICMPLatencyMs: 340},
+	}
+	if !looksLikeSyntheticLocalTCPBatch(tunBatch) {
+		t.Fatalf("expected 12ms TCP vs 315ms ICMP batch to be classified as synthetic local TUN")
+	}
+
+	// Normal direct internet connection where TCP RTT roughly tracks ICMP RTT must not trigger.
+	normalBatch := []v1.CandidateMetric{
+		{IP: "23.35.102.114", TCPReachable: true, TCPLatencyMs: 32.0, ICMPLatencyMs: 31.0},
+		{IP: "184.26.172.21", TCPReachable: true, TCPLatencyMs: 34.0, ICMPLatencyMs: 33.0},
+		{IP: "23.33.37.237", TCPReachable: true, TCPLatencyMs: 35.0, ICMPLatencyMs: 34.0},
+		{IP: "23.35.100.199", TCPReachable: true, TCPLatencyMs: 33.0, ICMPLatencyMs: 32.0},
+	}
+	if looksLikeSyntheticLocalTCPBatch(normalBatch) {
+		t.Fatalf("did not expect normal direct batch (TCP ~ ICMP) to be classified as synthetic local TUN")
+	}
+}
+
+func TestVerifyTLSBatchDoesNotStarveDirectDNSBehindCDNSeeds(t *testing.T) {
+	d, _ := newHealthTestDaemon(t)
+	ctx := context.Background()
+	lim := d.currentLimiter()
+
+	// 4 synthetic CDN seeds ranked ahead of 2 real DNS candidates, with maxProbes=3.
+	metrics := []v1.CandidateMetric{
+		{IP: "198.51.100.1", Source: "akamai", TCPReachable: true, TCPLatencyMs: 10.0},
+		{IP: "198.51.100.2", Source: "akamai", TCPReachable: true, TCPLatencyMs: 11.0},
+		{IP: "198.51.100.3", Source: "akamai", TCPReachable: true, TCPLatencyMs: 12.0},
+		{IP: "198.51.100.4", Source: "akamai", TCPReachable: true, TCPLatencyMs: 13.0},
+		{IP: "198.51.100.10", Source: "dns", TCPReachable: true, TCPLatencyMs: 25.0},
+		{IP: "198.51.100.11", Source: "static", TCPReachable: true, TCPLatencyMs: 26.0},
+	}
+	// Cancel context before dialing so verifyTLSBatch marks selected entries TLSChecked=true instantly without network I/O.
+	cCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	d.verifyTLSBatch(cCtx, lim, metrics, []string{"example.test"}, 443, 3, 50*time.Millisecond, true, "auto")
+	if !metrics[4].TLSChecked || !metrics[5].TLSChecked {
+		t.Fatalf("expected dns/static candidates past maxProbes to still be TLS-checked; got dns=%v static=%v", metrics[4].TLSChecked, metrics[5].TLSChecked)
+	}
+}
+
+func TestBuiltinSteamCommunityResolveDomains(t *testing.T) {
+	d, _ := newHealthTestDaemon(t)
+	rules, _, _ := d.RuleStore().Snapshot()
+	var sc *v1.Rule
+	for i := range rules {
+		if rules[i].ID == "steam-community" {
+			sc = &rules[i]
+			break
+		}
+	}
+	if sc == nil {
+		t.Fatal("builtin steam-community rule not found")
+	}
+	if len(sc.ResolveDomains) < 3 || sc.ResolveDomains[0] != "counter-strike.net" || sc.ResolveDomains[1] != "teamfortress.com" {
+		t.Fatalf("expected steam-community resolveDomains to prioritize unpoisoned Valve Akamai hostnames, got %v", sc.ResolveDomains)
 	}
 }

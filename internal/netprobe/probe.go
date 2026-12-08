@@ -183,11 +183,14 @@ func ProbeTLSWithoutSNI(ctx context.Context, lim *Limiter, ip string, port int, 
 
 // VerifyTLSWithSNIEvasion connects to ip:port using anti-SNI evasion (decoy or empty ServerName)
 // while STILL strictly verifying the peer certificate chain and hostname against realDomain.
-// The total wall-clock budget across fallback modes is partitioned within timeout.
+// The total wall-clock budget across fallback modes is partitioned within timeout, while
+// ensuring SNI-based virtual hosts that answer decoy SNI with a default fallback cert
+// (TLSKindCert) immediately try real SNI with sufficient handshake budget.
 func VerifyTLSWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, port int, realDomain, sniMode string, timeout time.Duration, rootCAs *x509.CertPool) TLSResult {
 	if timeout <= 0 {
 		timeout = 2 * time.Second
 	}
+	autoMode := false
 	order := []string{"random", "empty", "real"}
 	switch strings.ToLower(strings.TrimSpace(sniMode)) {
 	case "empty", "none":
@@ -196,42 +199,73 @@ func VerifyTLSWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, port 
 		order = []string{"random"}
 	case "real":
 		order = []string{"real"}
+	default:
+		autoMode = true
 	}
 	deadline := time.Now().Add(timeout)
 	var last TLSResult
-	for idx, mode := range order {
+	for idx := 0; idx < len(order); idx++ {
+		mode := order[idx]
 		rem := time.Until(deadline)
-		if rem <= 0 || ctx.Err() != nil {
+		if ctx.Err() != nil {
 			if last.Error == "" {
-				last = TLSResult{OK: false, Kind: TLSKindTimeout, Error: context.DeadlineExceeded.Error()}
+				last = TLSResult{OK: false, Kind: TLSKindTimeout, Error: ctx.Err().Error()}
 			}
 			break
+		}
+		if rem <= 0 {
+			// If a prior anti-SNI attempt completed a real TLS handshake and only failed certificate
+			// hostname matching (e.g., Akamai default a248.e.akamai.net cert), the edge is alive and
+			// requires real SNI; do not starve the "real" attempt down to 0ms on high-RTT links.
+			if mode == "real" && last.Kind == TLSKindCert {
+				rem = min(timeout, 1500*time.Millisecond)
+			} else {
+				if last.Error == "" {
+					last = TLSResult{OK: false, Kind: TLSKindTimeout, Error: context.DeadlineExceeded.Error()}
+				}
+				break
+			}
 		}
 		modesLeft := len(order) - idx
 		modeTimeout := rem
 		if modesLeft > 1 {
-			modeTimeout = rem / time.Duration(modesLeft)
+			if idx == 0 && len(order) == 3 {
+				// Give the primary anti-SNI attempt half the total timeout (e.g. 1000ms of 2000ms)
+				// instead of 1/3 (666ms), so 300-450ms RTT edges do not time out on every slice.
+				modeTimeout = rem / 2
+			} else {
+				modeTimeout = rem / time.Duration(modesLeft)
+			}
 			if modeTimeout < 200*time.Millisecond && rem >= 200*time.Millisecond {
 				modeTimeout = 200 * time.Millisecond
 			}
 		}
-		if mode == "real" {
-			res := VerifyTLS(ctx, lim, ip, port, realDomain, modeTimeout, rootCAs)
-			if res.OK {
-				return res
+		if mode == "real" && last.Kind == TLSKindCert {
+			minReal := min(timeout, 1500*time.Millisecond)
+			if modeTimeout < minReal {
+				modeTimeout = minReal
 			}
-			last = res
-			continue
 		}
-		wireSNI := ""
-		if mode == "random" {
-			wireSNI = "edge-probe.invalid"
+		var res TLSResult
+		if mode == "real" {
+			res = VerifyTLS(ctx, lim, ip, port, realDomain, modeTimeout, rootCAs)
+		} else {
+			wireSNI := ""
+			if mode == "random" {
+				wireSNI = "edge-probe.invalid"
+			}
+			res = dialTLSCustomVerify(ctx, lim, ip, port, wireSNI, realDomain, modeTimeout, rootCAs)
 		}
-		res := dialTLSCustomVerify(ctx, lim, ip, port, wireSNI, realDomain, modeTimeout, rootCAs)
 		if res.OK {
 			return res
 		}
 		last = res
+		// Under "auto", if decoy SNI ("random") completed TLS cleanly without DPI reset/timeout
+		// and returned a default fallback certificate (TLSKindCert), try "real" before "empty"
+		// so SNI-selected virtual-host CDNs (e.g. Akamai *.steamstatic.com) succeed immediately.
+		if autoMode && idx == 0 && mode == "random" && res.Kind == TLSKindCert && len(order) == 3 {
+			order = []string{"random", "real", "empty"}
+		}
 	}
 	return last
 }

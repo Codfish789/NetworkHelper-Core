@@ -295,7 +295,7 @@ func (d *Daemon) RunHealthCheck(ctx context.Context, rep JobReporter) (v1.Health
 								if ctx.Err() != nil {
 									break
 								}
-								tcpRes := netprobe.MeasureTCP(ctx, lim, candIP, probePort, 1, 1, timeout)
+								tcpRes := netprobe.MeasureTCP(ctx, lim, candIP, probePort, 2, 1, timeout)
 								if !tcpRes.Reachable {
 									lastErr = "upstream TCP connection failed"
 									continue
@@ -346,7 +346,7 @@ func (d *Daemon) RunHealthCheck(ctx context.Context, rep JobReporter) (v1.Health
 					return
 				}
 
-				tcpRes := netprobe.MeasureTCP(ctx, lim, ent.IP, port, 1, 1, timeout)
+				tcpRes := netprobe.MeasureTCP(ctx, lim, ent.IP, port, 2, 1, timeout)
 				item.TCPReachable = tcpRes.Reachable
 				item.LatencyMs = tcpRes.MedianMs
 

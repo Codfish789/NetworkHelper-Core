@@ -314,3 +314,44 @@ func TestIPAutoUpdateIntervalAttemptsAndCustomFeeds(t *testing.T) {
 		t.Fatalf("expected IPUpdater stopped after disabling in config")
 	}
 }
+
+func TestIPUpdaterWindowAttemptsNeverExceedCapOrResetEarly(t *testing.T) {
+	ctx := context.Background()
+	d, err := NewDaemon(DaemonOptions{DataDir: t.TempDir(), Mode: "user"})
+	if err != nil {
+		t.Fatalf("NewDaemon: %v", err)
+	}
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = d.Close(closeCtx)
+	})
+	d.IPUpdater().Stop()
+
+	interval3600 := 3600
+	attempts3 := 3
+	backoff0 := 0
+	ipPatch := v1.IPAutoUpdatePatch{
+		Enabled:               boolPtr(false),
+		IntervalSec:           &interval3600,
+		AttemptsPerInterval:   &attempts3,
+		RetryBackoffSec:       &backoff0,
+		RefreshCloudflarePool: boolPtr(false),
+		ProbeOnUpdate:         boolPtr(false),
+		ApplyOnUpdate:         boolPtr(false),
+	}
+	if _, err := d.UpdateConfig(ctx, v1.ConfigPatchRequest{IPAutoUpdate: &ipPatch}); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+
+	wantSeq := []int{1, 2, 3, 1, 2, 3}
+	for i, want := range wantSeq {
+		st := d.IPUpdater().RunNow(ctx)
+		if st.AttemptsInWindow != want {
+			t.Fatalf("attempt %d: got AttemptsInWindow=%d, want %d (events=%+v)", i+1, st.AttemptsInWindow, want, st.RecentEvents)
+		}
+		if st.AttemptsInWindow > 3 {
+			t.Fatalf("attempt %d: AttemptsInWindow=%d exceeded AttemptsPerInterval=3", i+1, st.AttemptsInWindow)
+		}
+	}
+}
