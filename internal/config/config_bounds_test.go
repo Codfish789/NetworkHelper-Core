@@ -43,6 +43,36 @@ func TestIntervalAndProbeBounds(t *testing.T) {
 		}
 	}
 
+	// Shared scheduler validation: autoStart=true or requireActive=true rejects 0/0, while autoStart=false allows 0/0.
+	cfgZeroDisabled := Default()
+	cfgZeroDisabled.Scheduler.AutoStart = false
+	cfgZeroDisabled.Scheduler.RefreshIntervalSec = 0
+	cfgZeroDisabled.Scheduler.HealthCheckSec = 0
+	if _, err := Prepare(cfgZeroDisabled); err != nil {
+		t.Fatalf("expected 0/0 with autoStart=false to be allowed, got %v", err)
+	}
+	if err := ValidateSchedulerConfig(cfgZeroDisabled.Scheduler, true); err == nil {
+		t.Fatal("expected ValidateSchedulerConfig(0/0, requireActive=true) to reject")
+	}
+
+	cfgZeroAuto := Default()
+	cfgZeroAuto.Scheduler.AutoStart = true
+	cfgZeroAuto.Scheduler.RefreshIntervalSec = 0
+	cfgZeroAuto.Scheduler.HealthCheckSec = 0
+	if _, err := Prepare(cfgZeroAuto); err == nil {
+		t.Fatal("expected autoStart=true with 0/0 intervals to be rejected by Prepare")
+	}
+
+	for _, pair := range [][2]int{{0, 600}, {600, 0}, {10, 10}, {604800, 604800}} {
+		cfg := Default()
+		cfg.Scheduler.AutoStart = true
+		cfg.Scheduler.RefreshIntervalSec = pair[0]
+		cfg.Scheduler.HealthCheckSec = pair[1]
+		if _, err := Prepare(cfg); err != nil {
+			t.Fatalf("expected autoStart=true with %d/%d to be valid, got %v", pair[0], pair[1], err)
+		}
+	}
+
 	// IPAutoUpdate.IntervalSec: 0 (defaults to 3600) or [60, 604800].
 	for _, valid := range []int{0, 60, 3600, 604800} {
 		cfg := Default()

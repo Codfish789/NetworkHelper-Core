@@ -187,6 +187,10 @@ func (u *IPUpdater) Status() v1.IPAutoUpdateStatus {
 
 func (u *IPUpdater) statusLocked(ipCfg v1.IPAutoUpdateConfig, running bool) v1.IPAutoUpdateStatus {
 	_, spacingSec := computeAttemptSpacing(ipCfg)
+	nextAttempt := u.nextAttemptAt
+	if !running {
+		nextAttempt = time.Time{}
+	}
 	return v1.IPAutoUpdateStatus{
 		Running:               running,
 		Enabled:               ipCfg.Enabled,
@@ -201,7 +205,7 @@ func (u *IPUpdater) statusLocked(ipCfg v1.IPAutoUpdateConfig, running bool) v1.I
 		AttemptsInWindow:      u.attemptsInWindow,
 		TotalAttempts:         u.totalAttempts,
 		LastAttemptAt:         u.lastAttemptAt,
-		NextAttemptAt:         u.nextAttemptAt,
+		NextAttemptAt:         nextAttempt,
 		LastSuccessAt:         u.lastSuccessAt,
 		LastPoolSize:          u.lastPoolSize,
 		LastError:             u.lastError,
@@ -239,9 +243,11 @@ func (u *IPUpdater) runLoop(ctx context.Context, spacing time.Duration) {
 			return
 		case <-ticker.C:
 			u.executeAttempt(ctx, "scheduled", spacing)
-			if u.bg.isRunning() {
+			if ctx.Err() == nil && u.bg.isRunning() {
 				u.mu.Lock()
-				u.nextAttemptAt = time.Now().UTC().Add(spacing)
+				if ctx.Err() == nil && u.bg.isRunning() {
+					u.nextAttemptAt = time.Now().UTC().Add(spacing)
+				}
 				u.mu.Unlock()
 			}
 		}

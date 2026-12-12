@@ -7,13 +7,14 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Codfish789/NetworkHelper-Core/internal/config"
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
 )
 
 const (
 	maxSchedulerEvents   = 50
-	minSchedulerInterval = 10
-	maxSchedulerInterval = 604800
+	minSchedulerInterval = config.MinSchedulerIntervalSec
+	maxSchedulerInterval = config.MaxSchedulerIntervalSec
 )
 
 // Scheduler runs independent periodic full-refresh and health-check recovery cycles.
@@ -33,6 +34,13 @@ type Scheduler struct {
 	lastHealthAt     time.Time
 	lastError        string
 	events           []v1.SchedulerEvent
+
+	// Injectable hooks for deterministic unit tests (nil in production).
+	tickIntervalFn            func(sec int) time.Duration
+	refreshFn                 func(ctx context.Context, reason string) (v1.ApplyOutcome, error)
+	healthFn                  func(ctx context.Context) (v1.HealthReport, error)
+	beforeNextRefreshUpdateFn func()
+	onLoopLifecycleFn         func() func()
 }
 
 // NewScheduler constructs a stopped Scheduler attached to daemon.
@@ -59,17 +67,14 @@ func (s *Scheduler) Start(req v1.SchedulerStartRequest) (v1.SchedulerStatus, err
 	if req.RefreshOnStartup != nil {
 		onStartup = *req.RefreshOnStartup
 	}
-	if refreshSec < 0 || healthSec < 0 {
-		return s.Status(), v1.NewAPIError(v1.ErrCodeValidationFailed, "scheduler intervals cannot be negative", false, nil)
+	effective := v1.SchedulerConfig{
+		RefreshIntervalSec: refreshSec,
+		HealthCheckSec:     healthSec,
+		RefreshOnStartup:   onStartup,
+		AutoStart:          cfg.Scheduler.AutoStart,
 	}
-	if refreshSec > 0 && (refreshSec < minSchedulerInterval || refreshSec > maxSchedulerInterval) {
-		return s.Status(), v1.NewAPIError(v1.ErrCodeValidationFailed, "refreshIntervalSec must be 0 or between 10 and 604800 seconds", false, nil)
-	}
-	if healthSec > 0 && (healthSec < minSchedulerInterval || healthSec > maxSchedulerInterval) {
-		return s.Status(), v1.NewAPIError(v1.ErrCodeValidationFailed, "healthCheckSec must be 0 or between 10 and 604800 seconds", false, nil)
-	}
-	if refreshSec == 0 && healthSec == 0 {
-		return s.Status(), v1.NewAPIError(v1.ErrCodeValidationFailed, "refreshIntervalSec and healthCheckSec cannot both be 0", false, nil)
+	if err := config.ValidateSchedulerConfig(effective, true); err != nil {
+		return s.Status(), v1.NewAPIError(v1.ErrCodeValidationFailed, err.Error(), false, nil)
 	}
 
 	var st v1.SchedulerStatus
@@ -133,14 +138,16 @@ func (s *Scheduler) Status() v1.SchedulerStatus {
 }
 
 func (s *Scheduler) statusLocked(running bool) v1.SchedulerStatus {
-	cfg, _ := s.daemon.cfgStore.Snapshot()
 	refSec := s.refreshSec
 	hSec := s.healthSec
 	onStart := s.refreshOnStartup
-	if !running && refSec == 0 && hSec == 0 {
+	nextRefresh := s.nextRefreshAt
+	if !running {
+		cfg, _ := s.daemon.cfgStore.Snapshot()
 		refSec = cfg.Scheduler.RefreshIntervalSec
 		hSec = cfg.Scheduler.HealthCheckSec
 		onStart = cfg.Scheduler.RefreshOnStartup
+		nextRefresh = time.Time{}
 	}
 	return v1.SchedulerStatus{
 		Running:            running,
@@ -150,7 +157,7 @@ func (s *Scheduler) statusLocked(running bool) v1.SchedulerStatus {
 		RunCount:           s.runCount,
 		HealthCount:        s.healthCount,
 		LastRefreshAt:      s.lastRefreshAt,
-		NextRefreshAt:      s.nextRefreshAt,
+		NextRefreshAt:      nextRefresh,
 		LastHealthAt:       s.lastHealthAt,
 		LastError:          s.lastError,
 		RecentEvents:       append([]v1.SchedulerEvent(nil), s.events...),
@@ -177,12 +184,24 @@ func clampSchedulerDuration(sec int) time.Duration {
 	return time.Duration(sec) * time.Second
 }
 
+func (s *Scheduler) effectiveTickDuration(sec int) time.Duration {
+	if s.tickIntervalFn != nil {
+		return s.tickIntervalFn(sec)
+	}
+	return clampSchedulerDuration(sec)
+}
+
 func (s *Scheduler) runLoop(ctx context.Context, refreshSec, healthSec int, onStartup bool) {
+	if s.onLoopLifecycleFn != nil {
+		if onExit := s.onLoopLifecycleFn(); onExit != nil {
+			defer onExit()
+		}
+	}
 	if onStartup {
 		s.executeRefresh(ctx, "startup refresh")
 	}
 
-	refreshDur := clampSchedulerDuration(refreshSec)
+	refreshDur := s.effectiveTickDuration(refreshSec)
 	var refreshTicker *time.Ticker
 	var refreshCh <-chan time.Time
 	if refreshDur > 0 {
@@ -191,7 +210,7 @@ func (s *Scheduler) runLoop(ctx context.Context, refreshSec, healthSec int, onSt
 		defer refreshTicker.Stop()
 	}
 
-	healthDur := clampSchedulerDuration(healthSec)
+	healthDur := s.effectiveTickDuration(healthSec)
 	var healthTicker *time.Ticker
 	var healthCh <-chan time.Time
 	if healthDur > 0 {
@@ -201,19 +220,31 @@ func (s *Scheduler) runLoop(ctx context.Context, refreshSec, healthSec int, onSt
 	}
 
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-refreshCh:
+			if ctx.Err() != nil {
+				return
+			}
 			s.executeRefresh(ctx, "scheduled refresh")
 			if refreshTicker != nil && refreshDur > 0 && ctx.Err() == nil && s.bg.isRunning() {
 				s.mu.Lock()
+				if s.beforeNextRefreshUpdateFn != nil {
+					s.beforeNextRefreshUpdateFn()
+				}
 				if ctx.Err() == nil && s.bg.isRunning() {
 					s.nextRefreshAt = time.Now().UTC().Add(refreshDur)
 				}
 				s.mu.Unlock()
 			}
 		case <-healthCh:
+			if ctx.Err() != nil {
+				return
+			}
 			s.executeHealth(ctx, refreshDur, refreshTicker)
 		}
 	}
@@ -221,7 +252,15 @@ func (s *Scheduler) runLoop(ctx context.Context, refreshSec, healthSec int, onSt
 
 func (s *Scheduler) executeRefresh(ctx context.Context, reason string) {
 	start := time.Now()
-	outcome, err := s.daemon.DirectApply(ctx, v1.ProbeJobRequest{Fresh: true, Source: "scheduler"}, nil)
+	var (
+		outcome v1.ApplyOutcome
+		err     error
+	)
+	if s.refreshFn != nil {
+		outcome, err = s.refreshFn(ctx, reason)
+	} else {
+		outcome, err = s.daemon.DirectApply(ctx, v1.ProbeJobRequest{Fresh: true, Source: "scheduler"}, nil)
+	}
 	running := s.bg.isRunning()
 	s.mu.Lock()
 	now := time.Now().UTC()
@@ -252,7 +291,15 @@ func (s *Scheduler) executeRefresh(ctx context.Context, reason string) {
 }
 
 func (s *Scheduler) executeHealth(ctx context.Context, refreshDur time.Duration, refreshTicker *time.Ticker) {
-	rep, err := s.daemon.RunHealthCheck(ctx, nil)
+	var (
+		rep v1.HealthReport
+		err error
+	)
+	if s.healthFn != nil {
+		rep, err = s.healthFn(ctx)
+	} else {
+		rep, err = s.daemon.RunHealthCheck(ctx, nil)
+	}
 	running := s.bg.isRunning()
 	s.mu.Lock()
 	s.lastHealthAt = time.Now().UTC()
@@ -297,6 +344,9 @@ func (s *Scheduler) executeHealth(ctx context.Context, refreshDur time.Duration,
 	if refreshTicker != nil && refreshDur > 0 && ctx.Err() == nil && s.bg.isRunning() {
 		refreshTicker.Reset(refreshDur)
 		s.mu.Lock()
+		if s.beforeNextRefreshUpdateFn != nil {
+			s.beforeNextRefreshUpdateFn()
+		}
 		if ctx.Err() == nil && s.bg.isRunning() {
 			s.nextRefreshAt = time.Now().UTC().Add(refreshDur)
 		}

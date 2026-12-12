@@ -70,6 +70,11 @@ func (d *Daemon) computeApplyPlan(ctx context.Context, req v1.ProbeJobRequest, r
 			return computedPlan{}, err
 		}
 		freshEntries = entriesFromResults(results)
+		if len(selectedRules) > 0 && len(freshEntries) == 0 {
+			if preserved := countPreservedEntriesOnZeroCandidates(hostsStatus.Entries, selectedRules, len(req.RuleIDs) > 0); preserved > 0 {
+				return computedPlan{}, zeroCandidatesPreserveError(preserved)
+			}
+		}
 	}
 
 	entries := freshEntries
@@ -133,7 +138,7 @@ func (d *Daemon) CommitPreviewPlan(ctx context.Context, planID string) (v1.Apply
 
 func (d *Daemon) commitPreviewPlanLocked(ctx context.Context, planID, actor string) (v1.ApplyOutcome, error) {
 	cfg, cfgVer := d.cfgStore.Snapshot()
-	_, _, rulesVer := d.ruleStore.Snapshot()
+	allRules, _, rulesVer := d.ruleStore.Snapshot()
 
 	if cfg.Modes.SNIGuard {
 		// Enforce lock hierarchy coordinator -> proxyOpMu so proxy stop/restart cannot race with loopback writes.
@@ -147,6 +152,22 @@ func (d *Daemon) commitPreviewPlanLocked(ctx context.Context, planID, actor stri
 	plan, err := d.planner.ValidateForCommit(planID, cfgVer, rulesVer)
 	if err != nil {
 		return v1.ApplyOutcome{}, err
+	}
+
+	liveHosts := d.hostsMgr.Inspect(cfg.Hosts)
+	if plan.HostsDigest != "" && liveHosts.Digest != plan.HostsDigest {
+		d.auditLog.Record("hosts.apply", actor, "error", hosts.ErrDigestMismatch.Error(), nil)
+		return v1.ApplyOutcome{}, v1.NewAPIError(v1.ErrCodePlanConflict, "hosts file changed externally since preview; generate a fresh preview", true, nil)
+	}
+	if config.EffectiveMode(cfg.Modes) == "hosts_optimize" && len(plan.Results) > 0 && len(entriesFromResults(plan.Results)) == 0 {
+		probedRules := rulesForProbeResults(allRules, plan.Results)
+		preserved := countExistingEntriesForRules(liveHosts.Entries, probedRules)
+		if preserved == 0 && len(plan.Entries) == 0 {
+			preserved = len(liveHosts.Entries)
+		}
+		if preserved > 0 {
+			return v1.ApplyOutcome{}, zeroCandidatesPreserveError(preserved)
+		}
 	}
 
 	onHostsCommitted := func() {
@@ -213,13 +234,10 @@ func (d *Daemon) DirectApply(ctx context.Context, req v1.ProbeJobRequest, rep Jo
 		liveHosts := d.hostsMgr.Inspect(cfg.Hosts)
 		// Under hosts_optimize, never wipe existing managed hosts entries when all probed rules
 		// yielded zero valid candidates (e.g. during a transient DNS/network outage).
-		if curMode == "hosts_optimize" && len(cp.selectedRules) > 0 && len(cp.freshEntries) == 0 && len(liveHosts.Entries) > 0 {
-			return v1.NewAPIError(
-				v1.ErrCodeInternalError,
-				"all probed rules yielded zero valid candidates; preserving existing hosts entries",
-				true,
-				map[string]any{"preservedEntries": len(liveHosts.Entries)},
-			)
+		if curMode == "hosts_optimize" && len(cp.selectedRules) > 0 && len(cp.freshEntries) == 0 {
+			if preserved := countPreservedEntriesOnZeroCandidates(liveHosts.Entries, cp.selectedRules, len(req.RuleIDs) > 0); preserved > 0 {
+				return zeroCandidatesPreserveError(preserved)
+			}
 		}
 
 		entries := cp.freshEntries
@@ -297,12 +315,7 @@ func (d *Daemon) commitEvaluatedResults(
 			entries = entriesFromResults(results)
 			liveHosts := d.hostsMgr.Inspect(cfg.Hosts)
 			if len(results) > 0 && len(entries) == 0 && len(liveHosts.Entries) > 0 {
-				return v1.NewAPIError(
-					v1.ErrCodeInternalError,
-					"all probed rules yielded zero valid candidates; preserving existing hosts entries",
-					true,
-					map[string]any{"preservedEntries": len(liveHosts.Entries)},
-				)
+				return zeroCandidatesPreserveError(len(liveHosts.Entries))
 			}
 		} else {
 			selectedRules := filterRules(allRules, nil)
@@ -784,6 +797,72 @@ func (d *Daemon) mergeOptimizedUpstreams(activeEntries []v1.HostsEntry, fresh ma
 	if changed && d.proxySrv != nil {
 		d.proxySrv.CloseIdleUpstreams()
 	}
+}
+
+func zeroCandidatesPreserveError(preserved int) error {
+	return v1.NewAPIError(
+		v1.ErrCodeInternalError,
+		"all probed rules yielded zero valid candidates; preserving existing hosts entries",
+		true,
+		map[string]any{"preservedEntries": preserved},
+	)
+}
+
+func countExistingEntriesForRules(existing []v1.HostsEntry, selected []v1.Rule) int {
+	if len(existing) == 0 || len(selected) == 0 {
+		return 0
+	}
+	selRules := make(map[string]bool, len(selected))
+	selDomains := make(map[string]bool)
+	for _, r := range selected {
+		selRules[r.ID] = true
+		for _, dom := range r.Domains {
+			if norm := strings.ToLower(strings.TrimSpace(dom)); norm != "" {
+				selDomains[norm] = true
+			}
+		}
+	}
+	count := 0
+	for _, e := range existing {
+		if selRules[e.RuleID] || selDomains[strings.ToLower(strings.TrimSpace(e.Domain))] {
+			count++
+		}
+	}
+	return count
+}
+
+func countPreservedEntriesOnZeroCandidates(existing []v1.HostsEntry, selected []v1.Rule, subset bool) int {
+	if len(existing) == 0 || len(selected) == 0 {
+		return 0
+	}
+	if !subset {
+		return len(existing)
+	}
+	return countExistingEntriesForRules(existing, selected)
+}
+
+func rulesForProbeResults(allRules []v1.Rule, results []v1.RuleProbeResult) []v1.Rule {
+	if len(results) == 0 {
+		return nil
+	}
+	byID := make(map[string]v1.Rule, len(allRules))
+	for _, r := range allRules {
+		byID[r.ID] = r
+	}
+	seen := make(map[string]bool, len(results))
+	out := make([]v1.Rule, 0, len(results))
+	for _, res := range results {
+		if res.RuleID == "" || seen[res.RuleID] {
+			continue
+		}
+		seen[res.RuleID] = true
+		if r, ok := byID[res.RuleID]; ok {
+			out = append(out, r)
+		} else {
+			out = append(out, v1.Rule{ID: res.RuleID})
+		}
+	}
+	return out
 }
 
 func mergeSubsetEntries(existing []v1.HostsEntry, selected []v1.Rule, fresh []v1.HostsEntry) []v1.HostsEntry {

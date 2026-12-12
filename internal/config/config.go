@@ -28,16 +28,36 @@ import (
 )
 
 const (
-	DefaultHostsTag        = "networkhelper"
-	DefaultControlListen   = "127.0.0.1:35566"
-	DefaultLoopbackIP      = "127.0.0.1"
-	DefaultProxyListen     = "127.0.0.1:443"
-	DefaultProxyHTTPListen = "127.0.0.1:80"
-	ProxyHTTPOff           = "off"
-	MinLocalSecretLen      = 16
-	MinExternalSecretLen   = 32
-	maxScoreWeight         = 1000.0
+	DefaultHostsTag         = "networkhelper"
+	DefaultControlListen    = "127.0.0.1:35566"
+	DefaultLoopbackIP       = "127.0.0.1"
+	DefaultProxyListen      = "127.0.0.1:443"
+	DefaultProxyHTTPListen  = "127.0.0.1:80"
+	ProxyHTTPOff            = "off"
+	MinLocalSecretLen       = 16
+	MinExternalSecretLen    = 32
+	MinSchedulerIntervalSec = 10
+	MaxSchedulerIntervalSec = 604800
+	maxScoreWeight          = 1000.0
 )
+
+// ValidateSchedulerConfig validates scheduler interval bounds and ensures at least one interval
+// is non-zero whenever automatic startup is enabled or an active start is requested.
+func ValidateSchedulerConfig(s v1.SchedulerConfig, requireActive bool) error {
+	if s.RefreshIntervalSec < 0 || s.HealthCheckSec < 0 {
+		return fmt.Errorf("scheduler intervals must not be negative")
+	}
+	if s.RefreshIntervalSec > 0 && (s.RefreshIntervalSec < MinSchedulerIntervalSec || s.RefreshIntervalSec > MaxSchedulerIntervalSec) {
+		return fmt.Errorf("scheduler.refreshIntervalSec must be 0 or between %d and %d seconds", MinSchedulerIntervalSec, MaxSchedulerIntervalSec)
+	}
+	if s.HealthCheckSec > 0 && (s.HealthCheckSec < MinSchedulerIntervalSec || s.HealthCheckSec > MaxSchedulerIntervalSec) {
+		return fmt.Errorf("scheduler.healthCheckSec must be 0 or between %d and %d seconds", MinSchedulerIntervalSec, MaxSchedulerIntervalSec)
+	}
+	if (requireActive || s.AutoStart) && s.RefreshIntervalSec == 0 && s.HealthCheckSec == 0 {
+		return fmt.Errorf("scheduler.refreshIntervalSec and scheduler.healthCheckSec cannot both be 0 when scheduling is enabled")
+	}
+	return nil
+}
 
 var (
 	validTagRe     = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
@@ -375,14 +395,8 @@ func validateRaw(c v1.Config) error {
 	if c.Probe.CloudflareCacheDays < 0 || c.Probe.CloudflareCacheDays > 365 {
 		return fmt.Errorf("probe.cloudflareCacheDays must be between 1 and 365")
 	}
-	if c.Scheduler.RefreshIntervalSec < 0 || c.Scheduler.HealthCheckSec < 0 {
-		return fmt.Errorf("scheduler intervals must not be negative")
-	}
-	if c.Scheduler.RefreshIntervalSec > 0 && (c.Scheduler.RefreshIntervalSec < 10 || c.Scheduler.RefreshIntervalSec > 604800) {
-		return fmt.Errorf("scheduler.refreshIntervalSec must be 0 or between 10 and 604800 seconds")
-	}
-	if c.Scheduler.HealthCheckSec > 0 && (c.Scheduler.HealthCheckSec < 10 || c.Scheduler.HealthCheckSec > 604800) {
-		return fmt.Errorf("scheduler.healthCheckSec must be 0 or between 10 and 604800 seconds")
+	if err := ValidateSchedulerConfig(c.Scheduler, false); err != nil {
+		return err
 	}
 	if c.SpeedTestSchedule.IntervalSec < 0 {
 		return fmt.Errorf("speedTestSchedule.intervalSec must not be negative")

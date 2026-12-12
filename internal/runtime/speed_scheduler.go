@@ -133,6 +133,10 @@ func (s *SpeedTestScheduler) Status() v1.SpeedTestScheduleStatus {
 
 func (s *SpeedTestScheduler) statusLocked(sc v1.SpeedTestScheduleConfig, running bool) v1.SpeedTestScheduleStatus {
 	_, intervalSec := effectiveSpeedTestInterval(sc)
+	nextRun := s.nextRunAt
+	if !running {
+		nextRun = time.Time{}
+	}
 	return v1.SpeedTestScheduleStatus{
 		Running:        running,
 		Enabled:        sc.Enabled,
@@ -140,7 +144,7 @@ func (s *SpeedTestScheduler) statusLocked(sc v1.SpeedTestScheduleConfig, running
 		ApplyOnSuccess: sc.ApplyOnSuccess,
 		RunCount:       s.runCount,
 		LastRunAt:      s.lastRunAt,
-		NextRunAt:      s.nextRunAt,
+		NextRunAt:      nextRun,
 		LastAvgKBps:    s.lastAvgKBps,
 		LastMaxKBps:    s.lastMaxKBps,
 		LastError:      s.lastError,
@@ -236,9 +240,11 @@ func (s *SpeedTestScheduler) runLoop(ctx context.Context, interval time.Duration
 			return
 		case <-ticker.C:
 			s.executeScheduled(ctx)
-			if s.bg.isRunning() {
+			if ctx.Err() == nil && s.bg.isRunning() {
 				s.mu.Lock()
-				s.nextRunAt = time.Now().UTC().Add(interval)
+				if ctx.Err() == nil && s.bg.isRunning() {
+					s.nextRunAt = time.Now().UTC().Add(interval)
+				}
 				s.mu.Unlock()
 			}
 		}

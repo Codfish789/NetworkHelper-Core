@@ -140,9 +140,9 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 	initCfg, _ := cfgStore.Snapshot()
 	logs := NewLogRingWithFile(bus, opts.LogMirror, filepath.Join(opts.DataDir, "logs"), initCfg.Logging)
 	if serr != nil {
-		logs.Warn("state", fmt.Sprintf("State load warning: %v", serr), map[string]any{"error": serr.Error()})
+		logs.Warn("state", fmt.Sprintf("State load failed (%v); preserving existing state.json on disk and starting with empty cached state", serr), map[string]any{"error": serr.Error()})
 	} else if corrupt {
-		logs.Warn("state", "Corrupt state.json detected; starting with empty cached results", nil)
+		logs.Warn("state", "Corrupt state.json detected; preserving existing file on disk and starting with empty cached state", nil)
 	}
 
 	cfPool := netprobe.NewCloudflarePool(filepath.Join(opts.DataDir, "cloudflare-ip.txt"))
@@ -1189,6 +1189,15 @@ func (d *Daemon) persistState(ctx context.Context, updateApplied bool, updateAct
 	d.stateSaveMu.Lock()
 	defer d.stateSaveMu.Unlock()
 
+	var validRuleIDs map[string]bool
+	if d.ruleStore != nil {
+		allRules, _, _ := d.ruleStore.Snapshot()
+		validRuleIDs = make(map[string]bool, len(allRules))
+		for _, r := range allRules {
+			validRuleIDs[r.ID] = true
+		}
+	}
+
 	d.snapMu.Lock()
 	if updateApplied {
 		d.lastAppliedAt = time.Now().UTC()
@@ -1196,11 +1205,24 @@ func (d *Daemon) persistState(ctx context.Context, updateApplied bool, updateAct
 	if updateActiveEntries {
 		d.activeEntries = append([]v1.HostsEntry(nil), activeEntries...)
 	}
+	var resultsCopy []v1.RuleProbeResult
+	if len(d.lastResults) > 0 {
+		resultsCopy = make([]v1.RuleProbeResult, 0, len(d.lastResults))
+		for _, r := range d.lastResults {
+			if validRuleIDs != nil && !validRuleIDs[r.RuleID] {
+				continue
+			}
+			resultsCopy = append(resultsCopy, r)
+		}
+		if len(resultsCopy) != len(d.lastResults) {
+			d.lastResults = append([]v1.RuleProbeResult(nil), resultsCopy...)
+		}
+	}
 	doc := state.Document{
 		LastAppliedAt:      d.lastAppliedAt,
 		ActiveEntries:      append([]v1.HostsEntry(nil), d.activeEntries...),
 		OptimizedUpstreams: cloneUpstreamsMap(d.optimizedUpstreams),
-		LastResults:        append([]v1.RuleProbeResult(nil), d.lastResults...),
+		LastResults:        resultsCopy,
 	}
 	d.snapMu.Unlock()
 	return d.stateStore.Save(ctx, doc)

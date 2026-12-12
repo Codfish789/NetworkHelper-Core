@@ -49,10 +49,12 @@ func (l *bgLoop) start(beforeLaunch func(), fn func(ctx context.Context)) bool {
 	l.running = true
 	l.cancel = cancel
 	l.doneCh = myDone
+	l.mu.Unlock()
+
+	// Keep l.mu a strict leaf lock: run beforeLaunch outside l.mu (callers hold opMu).
 	if beforeLaunch != nil {
 		beforeLaunch()
 	}
-	l.mu.Unlock()
 
 	go func() {
 		defer func() {
@@ -92,25 +94,28 @@ func (l *bgLoop) stop(waitTimeout time.Duration, onStopped func()) bool {
 	l.cancel = nil
 	l.doneCh = nil
 	l.draining = doneCh
-	if onStopped != nil {
-		onStopped()
-	}
 	l.mu.Unlock()
 
 	if cancel != nil {
 		cancel()
 	}
 	if doneCh != nil {
+		timer := time.NewTimer(waitTimeout)
 		select {
 		case <-doneCh:
+			timer.Stop()
 			l.mu.Lock()
 			if l.draining == doneCh {
 				l.draining = nil
 			}
 			l.mu.Unlock()
-		case <-time.After(waitTimeout):
+		case <-timer.C:
 			// Keep l.draining = doneCh so a subsequent start() waits for clean termination.
 		}
+	}
+	// Keep l.mu a strict leaf lock: invoke onStopped outside l.mu after cancellation/drain.
+	if onStopped != nil {
+		onStopped()
 	}
 	return true
 }

@@ -166,7 +166,9 @@ ruleLoop:
 
 	// Update in-memory last results and persist to state.json (best-effort), preserving ActiveEntries.
 	d.mergeLastResults(results, speedEnabled, background)
-	_ = d.persistState(ctx, false, false, nil)
+	if serr := d.persistState(ctx, false, false, nil); serr != nil {
+		d.logs.Warn("state", fmt.Sprintf("Failed to persist probe results to state.json: %v", serr), map[string]any{"error": serr.Error()})
+	}
 	return results, nil
 }
 
