@@ -358,7 +358,7 @@ func (s *SubscriptionStore) transact(ctx context.Context, fn func([]v1.Subscript
 }
 
 func loadSubscriptions(path string) ([]v1.Subscription, error) {
-	raw, err := atomic.ReadBoundedRegularFile(path, maxSubscriptionsBytes)
+	raw, err := atomic.ReadBoundedSafeConfigFile(path, maxSubscriptionsBytes)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil

@@ -147,6 +147,17 @@ func (c *Cascade) Close() {
 	}
 }
 
+// CloseIdle closes idle HTTP connections owned by this Cascade without canceling
+// in-flight lookups (used during hot config reloads so active proxy dials can complete cleanly).
+func (c *Cascade) CloseIdle() {
+	if c == nil {
+		return
+	}
+	if !c.customHTTP && c.httpClient != nil {
+		c.httpClient.CloseIdleConnections()
+	}
+}
+
 // ClearCache purges all cached DNS answers.
 func (c *Cascade) ClearCache() {
 	c.mu.Lock()

@@ -288,15 +288,13 @@ func (s *Server) authenticateRequest(w http.ResponseWriter, r *http.Request, all
 		return false
 	}
 
-	// For non-loopback external callers (allowExternal=true), enforce both per-client (/64 for IPv6)
-	// and global external auth-failure buckets before evaluating credentials.
+	// For non-loopback external callers (allowExternal=true), enforce per-client (/64 for IPv6)
+	// blocking before credential checks so a single brute-forcing peer is stopped immediately,
+	// while evaluating validAuth BEFORE rejecting on the global external failure bucket so an
+	// unauthenticated distributed flood cannot lock out legitimate Bearer-authenticated clients.
 	if !s.rateDisabled {
 		if blocked, retry := s.authLimiter.isBlocked(key); blocked {
 			writeRateLimited(w, "too many failed authentication attempts; retry later", retry)
-			return false
-		}
-		if blocked, retry := s.globalAuthLimiter.isBlocked(globalExternalAuthKey); blocked {
-			writeRateLimited(w, "too many failed external authentication attempts; retry later", retry)
 			return false
 		}
 	}
@@ -304,6 +302,14 @@ func (s *Server) authenticateRequest(w http.ResponseWriter, r *http.Request, all
 		return true
 	}
 	if !s.rateDisabled {
+		if blocked, retry := s.globalAuthLimiter.isBlocked(globalExternalAuthKey); blocked {
+			_, _ = s.authLimiter.recordPenalty(key)
+			if _, nextRetry := s.globalAuthLimiter.recordPenalty(globalExternalAuthKey); nextRetry > retry {
+				retry = nextRetry
+			}
+			writeRateLimited(w, "too many failed external authentication attempts; retry later", retry)
+			return false
+		}
 		b1, r1 := s.authLimiter.recordPenalty(key)
 		b2, r2 := s.globalAuthLimiter.recordPenalty(globalExternalAuthKey)
 		if b1 || b2 {

@@ -54,16 +54,27 @@ func darwinDumpHasDistrustedCert(dumpOut, certCN, sha1Hex, sha256Hex string) boo
 	for _, line := range strings.Split(dumpOut, "\n") {
 		trimmed := strings.TrimSpace(line)
 		low := strings.ToLower(trimmed)
-		if strings.HasPrefix(low, "cert ") && strings.Contains(low, ":") {
-			if stanzaMatches() {
-				return true
+		if colonIdx := strings.IndexByte(low, ':'); strings.HasPrefix(low, "cert ") && colonIdx > len("cert ") {
+			idxStr := strings.TrimSpace(low[len("cert "):colonIdx])
+			isCertIdx := len(idxStr) > 0
+			for i := 0; i < len(idxStr); i++ {
+				if idxStr[i] < '0' || idxStr[i] > '9' {
+					isCertIdx = false
+					break
+				}
 			}
-			inStanza = true
-			headerMatchesCN = targetCN != "" && strings.Contains(low, targetCN)
-			stanzaHasFingerprint = false
-			fingerprintMatches = false
-			hasDeny = false
-			continue
+			if isCertIdx {
+				if stanzaMatches() {
+					return true
+				}
+				inStanza = true
+				headerCN := strings.TrimSpace(low[colonIdx+1:])
+				headerMatchesCN = targetCN != "" && headerCN == targetCN
+				stanzaHasFingerprint = false
+				fingerprintMatches = false
+				hasDeny = false
+				continue
+			}
 		}
 		if !inStanza {
 			continue

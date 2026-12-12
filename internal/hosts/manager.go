@@ -66,7 +66,7 @@ func NewManager(hostsPath, backupDir string) *Manager {
 func (m *Manager) Path() string { return m.hostsPath }
 
 // CanWrite verifies non-destructively whether the current process has permission to write hosts
-// and create temporary files in its parent directory for atomic replacement.
+// without creating temporary files or mutating the hosts file or its parent directory.
 func (m *Manager) CanWrite() error {
 	info, err := os.Lstat(m.hostsPath)
 	if err != nil {
@@ -75,26 +75,7 @@ func (m *Manager) CanWrite() error {
 	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return fmt.Errorf("unsafe hosts file target %s", m.hostsPath)
 	}
-	f, err := os.OpenFile(m.hostsPath, os.O_RDWR, 0)
-	if err != nil {
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	// Verify parent directory writability needed for atomic temp-file creation without leaving files behind.
-	var rnd [8]byte
-	if _, rerr := rand.Read(rnd[:]); rerr != nil {
-		return rerr
-	}
-	probePath := filepath.Join(filepath.Dir(m.hostsPath), ".nh-write-probe-"+hex.EncodeToString(rnd[:]))
-	pf, perr := os.OpenFile(probePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if perr != nil {
-		return fmt.Errorf("hosts parent directory not writable: %w", perr)
-	}
-	_ = pf.Close()
-	_ = os.Remove(probePath)
-	return nil
+	return canWriteTargetPlatform(m.hostsPath)
 }
 
 // Read returns the raw hosts file bytes after rejecting symlinks, non-regular files, and oversized files.

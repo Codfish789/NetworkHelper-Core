@@ -86,7 +86,7 @@ func (d *Daemon) SupportBundle(ctx context.Context) map[string]any {
 		}
 	}
 
-	doc := d.RunDoctor(ctx)
+	doc := d.runDoctorWithHostsStatus(ctx, &snap.Hosts)
 	for i := range doc.Items {
 		doc.Items[i].Detail = scrubTextSecrets(doc.Items[i].Detail)
 		doc.Items[i].Hint = scrubTextSecrets(doc.Items[i].Hint)

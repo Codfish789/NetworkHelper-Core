@@ -230,6 +230,24 @@ func TestClientRateKeyIPv6PrefixAndGlobalExternalFallback(t *testing.T) {
 	if !hitGlobal429 {
 		t.Fatal("expected global external auth-failure fallback bucket to trigger 429 across distinct IPv6 /64 prefixes")
 	}
+	// Even with global external bucket saturated, valid external Bearer-authenticated caller from a fresh IP MUST succeed.
+	validExtReq := httptest.NewRequest(http.MethodGet, "http://10.0.0.5:35566/api/v1/info", nil)
+	validExtReq.RemoteAddr = "[2001:db8:cafe:1::1]:44444"
+	validExtReq.Header.Set("Authorization", "Bearer ext-token-0123456789abcdef0123456789")
+	validExtRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(validExtRec, validExtReq)
+	if validExtRec.Code != http.StatusOK {
+		t.Fatalf("expected valid external Bearer token to succeed despite saturated global failure bucket, got %d", validExtRec.Code)
+	}
+	// Another unauthenticated external caller from a fresh IP MUST still receive 429 while global bucket is saturated.
+	unauthExtReq := httptest.NewRequest(http.MethodGet, "http://10.0.0.5:35566/api/v1/info", nil)
+	unauthExtReq.RemoteAddr = "[2001:db8:cafe:2::1]:44444"
+	unauthExtReq.Header.Set("Authorization", "Bearer still-wrong")
+	unauthExtRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(unauthExtRec, unauthExtReq)
+	if unauthExtRec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected unauthenticated external caller to still receive 429 under saturated global bucket, got %d", unauthExtRec.Code)
+	}
 	// Even with global external bucket saturated, valid local loopback caller still succeeds.
 	localReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:35566/api/v1/info", nil)
 	localReq.RemoteAddr = "127.0.0.1:55555"
@@ -379,13 +397,13 @@ func TestLoopbackAuthBruteForceThrottledWhileValidTokenSucceeds(t *testing.T) {
 	srv.Handler().ServeHTTP(rec3, req3)
 	elapsed := time.Since(start)
 	if rec3.Code != http.StatusTooManyRequests {
-		t.Fatalf("CORE-M2: expected 429 on throttled loopback brute-force attempt, got %d", rec3.Code)
+		t.Fatalf("expected 429 on throttled loopback brute-force attempt, got %d", rec3.Code)
 	}
 	if rec3.Header().Get("Retry-After") == "" {
-		t.Fatal("CORE-M2: expected Retry-After header on 429")
+		t.Fatal("expected Retry-After header on 429")
 	}
 	if elapsed < delay-15*time.Millisecond {
-		t.Fatalf("CORE-M2: expected loopback brute-force penalty delay >= %v, got %v", delay, elapsed)
+		t.Fatalf("expected loopback brute-force penalty delay >= %v, got %v", delay, elapsed)
 	}
 
 	// Canceling context during backoff must fail fast without granting access even with valid secret.
@@ -397,7 +415,7 @@ func TestLoopbackAuthBruteForceThrottledWhileValidTokenSucceeds(t *testing.T) {
 	recCanceled := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(recCanceled, reqCanceled)
 	if recCanceled.Code == http.StatusOK {
-		t.Fatal("CORE-M2: canceled request during backoff must not return 200 OK")
+		t.Fatal("canceled request during backoff must not return 200 OK")
 	}
 
 	// Legitimate local client with valid Bearer token must STILL succeed (never locked out).
@@ -407,6 +425,6 @@ func TestLoopbackAuthBruteForceThrottledWhileValidTokenSucceeds(t *testing.T) {
 	recValid := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(recValid, reqValid)
 	if recValid.Code != http.StatusOK {
-		t.Fatalf("CORE-M2: expected valid token on loopback to succeed despite brute-force throttle, got %d", recValid.Code)
+		t.Fatalf("expected valid token on loopback to succeed despite brute-force throttle, got %d", recValid.Code)
 	}
 }

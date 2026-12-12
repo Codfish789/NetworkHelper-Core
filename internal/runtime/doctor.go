@@ -96,6 +96,14 @@ func (d *Daemon) RunDoctor(ctx context.Context) v1.DoctorReport {
 // RunDoctorLocalized executes a strictly read-only multi-subsystem health diagnostic report
 // localized according to explicitLang / acceptLang / config.language.
 func (d *Daemon) RunDoctorLocalized(ctx context.Context, explicitLang, acceptLang string) v1.DoctorReport {
+	return d.runDoctorInternal(ctx, explicitLang, acceptLang, nil)
+}
+
+func (d *Daemon) runDoctorWithHostsStatus(ctx context.Context, hostsStatus *v1.HostsStatus) v1.DoctorReport {
+	return d.runDoctorInternal(ctx, "", "", hostsStatus)
+}
+
+func (d *Daemon) runDoctorInternal(ctx context.Context, explicitLang, acceptLang string, hostsStatus *v1.HostsStatus) v1.DoctorReport {
 	cfg, _ := d.cfgStore.Snapshot()
 	subs, _ := d.subStore.Snapshot()
 	return buildDoctorReport(ctx, doctorInput{
@@ -103,6 +111,7 @@ func (d *Daemon) RunDoctorLocalized(ctx context.Context, explicitLang, acceptLan
 		dataDir:        d.dataDir,
 		mode:           d.mode,
 		hostsMgr:       d.hostsMgr,
+		hostsStatus:    hostsStatus,
 		proxyStatus:    d.proxySrv.Status(),
 		subs:           subs,
 		ipStatus:       d.ipUpdater.Status(),
@@ -119,6 +128,7 @@ type doctorInput struct {
 	dataDir        string
 	mode           string
 	hostsMgr       *hosts.Manager
+	hostsStatus    *v1.HostsStatus
 	proxyStatus    v1.ProxyStatus
 	subs           []v1.Subscription
 	ipStatus       v1.IPAutoUpdateStatus
@@ -186,7 +196,12 @@ func buildDoctorReport(ctx context.Context, in doctorInput) v1.DoctorReport {
 	}
 
 	// 2. Hosts Writability & Marker Integrity
-	hStatus := in.hostsMgr.Inspect(cfg.Hosts)
+	var hStatus v1.HostsStatus
+	if in.hostsStatus != nil {
+		hStatus = *in.hostsStatus
+	} else {
+		hStatus = in.hostsMgr.Inspect(cfg.Hosts)
+	}
 	if hStatus.Writable {
 		add("hosts-write", tr("doctor.hosts_write.name"), "ok", tr("doctor.hosts_write.ok_detail", hStatus.Path), "")
 	} else {

@@ -44,10 +44,10 @@ func TestBuildPrivateSDDLPreservesUserAccessOutsideProgramData(t *testing.T) {
 		t.Fatalf("Entra user-dir SDDL mismatch:\n got: %s\nwant: %s", gotEntra, wantEntra)
 	}
 
-	// ProgramData service storage MUST stay strictly SY/BA/OW regardless of TokenUser.
+	// ProgramData service storage MUST stay strictly SY/BA (no OW, no TokenUser).
 	gotService := buildPrivateSDDL(`C:\ProgramData\NetworkHelper\core\config.yaml`, userSID, `C:\ProgramData`)
-	if gotService != privateSDDL {
-		t.Fatalf("ProgramData SDDL must not append user SID, got: %s", gotService)
+	if gotService != programDataPrivateSDDL {
+		t.Fatalf("ProgramData SDDL must be strictly SY/BA without OW or user SID, got: %s", gotService)
 	}
 
 	// LocalSystem and broad/invalid SIDs MUST NOT be appended.
@@ -66,8 +66,8 @@ func TestOpenPrivateAppendFileAndDirSDDL(t *testing.T) {
 		t.Fatalf("user dir SDDL mismatch:\n got: %s\nwant: %s", gotUserDir, wantUserDir)
 	}
 	gotSvcDir := buildPrivateDirSDDL(`C:\ProgramData\NetworkHelper\core\logs`, userSID, `C:\ProgramData`)
-	if gotSvcDir != privateDirSDDL {
-		t.Fatalf("ProgramData dir SDDL must not append user SID, got: %s", gotSvcDir)
+	if gotSvcDir != programDataPrivateDirSDDL {
+		t.Fatalf("ProgramData dir SDDL must be strictly SY/BA without OW or user SID, got: %s", gotSvcDir)
 	}
 
 	logPath := filepath.Join(t.TempDir(), "logs", "core.log")

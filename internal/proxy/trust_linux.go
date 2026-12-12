@@ -5,14 +5,16 @@ package proxy
 import (
 	"context"
 	"crypto/sha256"
-	"crypto/x509"
 	"encoding/hex"
 	"encoding/pem"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/Codfish789/NetworkHelper-Core/internal/platform"
 	"github.com/Codfish789/NetworkHelper-Core/internal/storage/atomic"
@@ -20,6 +22,15 @@ import (
 )
 
 const nssNickname = "NetworkHelper-Local-Root-CA"
+
+var nssDBFileNames = []string{
+	"cert9.db",
+	"key4.db",
+	"pkcs11.txt",
+	"secmod.db",
+	"cert8.db",
+	"key3.db",
+}
 
 func linuxAnchorPath() (anchorPath, updateBin, updateName string) {
 	if p, err := platform.ResolveSystemBinary("update-ca-certificates"); err == nil {
@@ -37,26 +48,7 @@ func linuxAnchorPath() (anchorPath, updateBin, updateName string) {
 
 func platformInspectSystemTrust(_ context.Context, pair *CAPair) (trusted bool, untrusted bool, detail string) {
 	anchor, _, _ := linuxAnchorPath()
-	raw, err := os.ReadFile(anchor)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return false, false, "Not installed in Linux system CA anchors"
-		}
-		return false, false, fmt.Sprintf("Failed to inspect %s: %v", anchor, err)
-	}
-	if strings.TrimSpace(string(raw)) != strings.TrimSpace(string(pair.CertPEM)) {
-		return false, false, fmt.Sprintf("Anchor %s holds a different certificate", anchor)
-	}
-	// Verify the anchor is actually compiled into the active OS certificate bundle on disk
-	// (avoiding Go's process-cached x509.SystemCertPool so live install/rotate reflects immediately).
-	if pair.Cert != nil {
-		if pool, ok := loadCertPoolFromPaths(linuxCABundlePaths); ok {
-			if _, verr := pair.Cert.Verify(x509.VerifyOptions{Roots: pool}); verr != nil {
-				return false, false, fmt.Sprintf("Anchor %s exists on disk but is not active in system trust bundle (run update-ca-certificates/update-ca-trust)", anchor)
-			}
-		}
-	}
-	return true, false, fmt.Sprintf("Installed and verified in system trust bundle (%s)", anchor)
+	return inspectLinuxAnchorAndBundle(anchor, linuxCABundlePaths, pair)
 }
 
 func platformInstallSystemTrust(ctx context.Context, pair *CAPair) error {
@@ -79,13 +71,21 @@ func platformInstallSystemTrust(ctx context.Context, pair *CAPair) error {
 	return nil
 }
 
-func platformRemoveSystemTrust(ctx context.Context, _ *CAPair) error {
+func platformRemoveSystemTrust(ctx context.Context, pair *CAPair) error {
 	anchor, updateBin, updateName := linuxAnchorPath()
 	if err := os.Remove(anchor); err != nil {
 		if os.IsNotExist(err) {
-			return nil
+			// Even when the anchor file is already missing, rebuild the OS bundle if the CA
+			// certificate is still orphaned inside the compiled system trust bundle.
+			if pair == nil || pair.Cert == nil {
+				return nil
+			}
+			if verified, _ := certTrustedInBundle(pair.Cert, linuxCABundlePaths); !verified {
+				return nil
+			}
+		} else {
+			return fmt.Errorf("remove anchor %s: %w", anchor, err)
 		}
-		return fmt.Errorf("remove anchor %s: %w", anchor, err)
 	}
 	if updateBin == "" {
 		return nil
@@ -124,46 +124,84 @@ func isSafeExistingDir(dir string) bool {
 	return err == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir()
 }
 
-func resolveNSSDir(cfg v1.ProxyConfig) string {
+type nssTarget struct {
+	dir         string
+	expectedUID *uint32
+	ownerHome   string
+}
+
+func lookupNSSUser(uName string) (*user.User, uint32, bool) {
+	if uName == "" || strings.ContainsAny(uName, "/\\ \t\r\n\x00") || strings.Contains(uName, "..") {
+		return nil, 0, false
+	}
+	u, err := user.Lookup(uName)
+	if err != nil || u == nil || !isSafeExistingDir(u.HomeDir) {
+		return nil, 0, false
+	}
+	uid64, perr := strconv.ParseUint(u.Uid, 10, 32)
+	if perr != nil {
+		return nil, 0, false
+	}
+	return u, uint32(uid64), true
+}
+
+func resolveNSSTargetForEUID(cfg v1.ProxyConfig, euid int) nssTarget {
+	uName := strings.TrimSpace(cfg.NSSUser)
+	var expectedUID *uint32
+	var userHome string
+	if uName != "" {
+		u, uid, ok := lookupNSSUser(uName)
+		if !ok {
+			return nssTarget{}
+		}
+		expectedUID = &uid
+		userHome = u.HomeDir
+	}
+
 	if base := strings.TrimSpace(cfg.NSSDataHome); base != "" {
 		if !isSafeExistingDir(base) {
-			return ""
+			return nssTarget{}
+		}
+		ownerHome := userHome
+		if ownerHome == "" {
+			ownerHome = base
 		}
 		for _, cand := range []string{
 			filepath.Join(base, ".pki", "nssdb"),
 			filepath.Join(base, "pki", "nssdb"),
 		} {
 			if isSafeExistingDir(cand) {
-				return cand
+				return nssTarget{dir: cand, expectedUID: expectedUID, ownerHome: ownerHome}
 			}
 		}
-		return ""
+		return nssTarget{}
 	}
-	if uName := strings.TrimSpace(cfg.NSSUser); uName != "" {
-		if strings.ContainsAny(uName, "/\\ \t\r\n\x00") || strings.Contains(uName, "..") {
-			return ""
-		}
-		u, err := user.Lookup(uName)
-		if err != nil || u == nil || !isSafeExistingDir(u.HomeDir) {
-			return ""
-		}
+
+	if uName != "" {
 		for _, cand := range []string{
-			filepath.Join(u.HomeDir, ".pki", "nssdb"),
-			filepath.Join(u.HomeDir, ".local", "share", "pki", "nssdb"),
+			filepath.Join(userHome, ".pki", "nssdb"),
+			filepath.Join(userHome, ".local", "share", "pki", "nssdb"),
 		} {
 			if isSafeExistingDir(cand) {
-				return cand
+				return nssTarget{dir: cand, expectedUID: expectedUID, ownerHome: userHome}
 			}
 		}
-		return ""
+		return nssTarget{}
 	}
+
+	// Never fall back to ambient $HOME / $XDG_DATA_HOME when running as root (service or sudo mode)
+	// unless proxy.nssUser or proxy.nssDataHome was explicitly configured.
+	if euid == 0 {
+		return nssTarget{}
+	}
+
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
-		return ""
+		return nssTarget{}
 	}
 	homeNSS := filepath.Join(home, ".pki", "nssdb")
 	if isSafeExistingDir(homeNSS) {
-		return homeNSS
+		return nssTarget{dir: homeNSS, ownerHome: home}
 	}
 	xdg := os.Getenv("XDG_DATA_HOME")
 	if xdg == "" {
@@ -171,9 +209,93 @@ func resolveNSSDir(cfg v1.ProxyConfig) string {
 	}
 	cand := filepath.Join(xdg, "pki", "nssdb")
 	if isSafeExistingDir(cand) {
-		return cand
+		return nssTarget{dir: cand, ownerHome: home}
 	}
-	return ""
+	return nssTarget{}
+}
+
+func resolveNSSDir(cfg v1.ProxyConfig) string {
+	return resolveNSSTargetForEUID(cfg, os.Geteuid()).dir
+}
+
+func validateNSSDirAndOwner(nssDir string, expectedUID *uint32, euid int) (dirUID, dirGID uint32, err error) {
+	if !isSafeExistingDir(nssDir) {
+		return 0, 0, fmt.Errorf("unsafe NSS directory %s", nssDir)
+	}
+	info, err := os.Lstat(nssDir)
+	if err != nil {
+		return 0, 0, fmt.Errorf("stat NSS directory %s: %w", nssDir, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return 0, 0, fmt.Errorf("NSS path %s is not a safe directory", nssDir)
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, 0, fmt.Errorf("inspect NSS directory owner %s: unsupported stat metadata", nssDir)
+	}
+	dirUID, dirGID = st.Uid, st.Gid
+	if expectedUID != nil && dirUID != *expectedUID {
+		return 0, 0, fmt.Errorf("NSS directory %s owned by uid %d (expected uid %d)", nssDir, dirUID, *expectedUID)
+	}
+	if euid != 0 && dirUID != uint32(euid) {
+		return 0, 0, fmt.Errorf("NSS directory %s owned by uid %d (expected current euid %d)", nssDir, dirUID, euid)
+	}
+	for _, name := range nssDBFileNames {
+		p := filepath.Join(nssDir, name)
+		fi, lerr := os.Lstat(p)
+		if lerr != nil {
+			if os.IsNotExist(lerr) {
+				continue
+			}
+			return 0, 0, fmt.Errorf("stat NSS database file %s: %w", p, lerr)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			return 0, 0, fmt.Errorf("unsafe NSS database file %s: symlink or non-regular file", p)
+		}
+		if fst, ok := fi.Sys().(*syscall.Stat_t); ok && fst.Uid != dirUID && fst.Uid != 0 {
+			return 0, 0, fmt.Errorf("unsafe owner uid %d on NSS database file %s (expected %d)", fst.Uid, p, dirUID)
+		}
+	}
+	return dirUID, dirGID, nil
+}
+
+func resolveOwnerHome(dirUID uint32, hint string) string {
+	if hint != "" && isSafeExistingDir(hint) {
+		return hint
+	}
+	if u, err := user.LookupId(strconv.FormatUint(uint64(dirUID), 10)); err == nil && u != nil && isSafeExistingDir(u.HomeDir) {
+		return u.HomeDir
+	}
+	return "/"
+}
+
+// runCertutilForNSSDir validates the NSS database directory and inner DB files, dropping root
+// privileges to the directory's owning UID/GID with a sanitized environment before invoking
+// certutil so untrusted user-writable PKCS#11 modules (pkcs11.txt) can never execute as root.
+func runCertutilForNSSDir(ctx context.Context, certutilBin string, target nssTarget, args ...string) (string, error) {
+	euid := os.Geteuid()
+	dirUID, dirGID, err := validateNSSDirAndOwner(target.dir, target.expectedUID, euid)
+	if err != nil {
+		return "", err
+	}
+	cmd := exec.CommandContext(ctx, certutilBin, args...)
+	cmd.Dir = "/"
+	cmd.Env = []string{
+		"PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+		"HOME=" + resolveOwnerHome(dirUID, target.ownerHome),
+		"LANG=C",
+		"LC_ALL=C",
+	}
+	if euid == 0 && dirUID != 0 {
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			Credential: &syscall.Credential{
+				Uid: dirUID,
+				Gid: dirGID,
+			},
+		}
+	}
+	out, runErr := cmd.CombinedOutput()
+	return string(out), runErr
 }
 
 func platformInspectNSSTrust(ctx context.Context, pair *CAPair, cfg v1.ProxyConfig) (bool, string) {
@@ -181,27 +303,30 @@ func platformInspectNSSTrust(ctx context.Context, pair *CAPair, cfg v1.ProxyConf
 	if err != nil {
 		return false, "certutil (libnss3-tools) not installed"
 	}
-	nssDir := resolveNSSDir(cfg)
-	if nssDir == "" {
+	target := resolveNSSTargetForEUID(cfg, os.Geteuid())
+	if target.dir == "" {
 		return false, "no existing Chromium NSS database found"
 	}
-	out, err := platform.RunCommand(ctx, certutilBin, "-d", "sql:"+nssDir, "-L", "-n", nssNickname, "-a")
+	if _, _, verr := validateNSSDirAndOwner(target.dir, target.expectedUID, os.Geteuid()); verr != nil {
+		return false, fmt.Sprintf("unsafe NSS db %s: %v", target.dir, verr)
+	}
+	out, err := runCertutilForNSSDir(ctx, certutilBin, target, "-d", "sql:"+target.dir, "-L", "-n", nssNickname, "-a")
 	if err != nil {
-		return false, fmt.Sprintf("not installed in NSS db %s", nssDir)
+		return false, fmt.Sprintf("not installed in NSS db %s", target.dir)
 	}
 	block, _ := pem.Decode([]byte(out))
 	if block == nil {
-		return false, fmt.Sprintf("not verified in NSS db %s", nssDir)
+		return false, fmt.Sprintf("not verified in NSS db %s", target.dir)
 	}
 	sum := sha256.Sum256(block.Bytes)
 	if !strings.EqualFold(hex.EncodeToString(sum[:]), pair.Fingerprint) {
-		return false, fmt.Sprintf("NSS db %s contains a different certificate under %s", nssDir, nssNickname)
+		return false, fmt.Sprintf("NSS db %s contains a different certificate under %s", target.dir, nssNickname)
 	}
-	listOut, lerr := platform.RunCommand(ctx, certutilBin, "-d", "sql:"+nssDir, "-L")
+	listOut, lerr := runCertutilForNSSDir(ctx, certutilBin, target, "-d", "sql:"+target.dir, "-L")
 	if lerr != nil || !nssHasSSLTrustAttr(listOut, nssNickname) {
-		return false, fmt.Sprintf("certificate in NSS db %s lacks SSL CA trust attribute (C,,)", nssDir)
+		return false, fmt.Sprintf("certificate in NSS db %s lacks SSL CA trust attribute (C,,)", target.dir)
 	}
-	return true, fmt.Sprintf("verified in NSS db %s", nssDir)
+	return true, fmt.Sprintf("verified in NSS db %s", target.dir)
 }
 
 func platformInstallNSSTrust(ctx context.Context, pair *CAPair, cfg v1.ProxyConfig) error {
@@ -209,12 +334,47 @@ func platformInstallNSSTrust(ctx context.Context, pair *CAPair, cfg v1.ProxyConf
 	if err != nil {
 		return nil
 	}
-	nssDir := resolveNSSDir(cfg)
-	if nssDir == "" {
+	euid := os.Geteuid()
+	target := resolveNSSTargetForEUID(cfg, euid)
+	if target.dir == "" {
 		return nil
 	}
-	_, err = platform.RunCommand(ctx, certutilBin, "-d", "sql:"+nssDir, "-A", "-t", "C,,", "-n", nssNickname, "-i", pair.CertPath)
-	return err
+	dirUID, dirGID, verr := validateNSSDirAndOwner(target.dir, target.expectedUID, euid)
+	if verr != nil {
+		return verr
+	}
+	certInputPath := pair.CertPath
+	if euid == 0 && dirUID != 0 {
+		// caDir may be 0700 root-only; stage only the public CA certificate PEM in a temporary
+		// file owned by the dropped UID/GID so unprivileged certutil can read it safely.
+		tmp, terr := os.CreateTemp("", "nh-ca-*.pem")
+		if terr != nil {
+			return fmt.Errorf("create temp CA cert for NSS import: %w", terr)
+		}
+		tmpPath := tmp.Name()
+		defer func() { _ = os.Remove(tmpPath) }()
+		if _, werr := tmp.Write(pair.CertPEM); werr != nil {
+			_ = tmp.Close()
+			return fmt.Errorf("write temp CA cert for NSS import: %w", werr)
+		}
+		if cerr := tmp.Chmod(0o600); cerr != nil {
+			_ = tmp.Close()
+			return fmt.Errorf("chmod temp CA cert for NSS import: %w", cerr)
+		}
+		if oerr := tmp.Chown(int(dirUID), int(dirGID)); oerr != nil {
+			_ = tmp.Close()
+			return fmt.Errorf("chown temp CA cert for NSS import: %w", oerr)
+		}
+		if cerr := tmp.Close(); cerr != nil {
+			return fmt.Errorf("close temp CA cert for NSS import: %w", cerr)
+		}
+		certInputPath = tmpPath
+	}
+	out, rerr := runCertutilForNSSDir(ctx, certutilBin, target, "-d", "sql:"+target.dir, "-A", "-t", "C,,", "-n", nssNickname, "-i", certInputPath)
+	if rerr != nil {
+		return fmt.Errorf("certutil install failed: %w (%s)", rerr, strings.TrimSpace(out))
+	}
+	return nil
 }
 
 func platformRemoveNSSTrust(ctx context.Context, _ *CAPair, cfg v1.ProxyConfig) error {
@@ -222,14 +382,21 @@ func platformRemoveNSSTrust(ctx context.Context, _ *CAPair, cfg v1.ProxyConfig) 
 	if err != nil {
 		return nil
 	}
-	nssDir := resolveNSSDir(cfg)
-	if nssDir == "" {
+	euid := os.Geteuid()
+	target := resolveNSSTargetForEUID(cfg, euid)
+	if target.dir == "" {
 		return nil
+	}
+	if _, _, verr := validateNSSDirAndOwner(target.dir, target.expectedUID, euid); verr != nil {
+		return verr
 	}
 	// If the nickname is absent from NSS db, removal is a no-op rather than a failure.
-	if _, lerr := platform.RunCommand(ctx, certutilBin, "-d", "sql:"+nssDir, "-L", "-n", nssNickname); lerr != nil {
+	if _, lerr := runCertutilForNSSDir(ctx, certutilBin, target, "-d", "sql:"+target.dir, "-L", "-n", nssNickname); lerr != nil {
 		return nil
 	}
-	_, err = platform.RunCommand(ctx, certutilBin, "-d", "sql:"+nssDir, "-D", "-n", nssNickname)
-	return err
+	out, rerr := runCertutilForNSSDir(ctx, certutilBin, target, "-d", "sql:"+target.dir, "-D", "-n", nssNickname)
+	if rerr != nil {
+		return fmt.Errorf("certutil remove failed: %w (%s)", rerr, strings.TrimSpace(out))
+	}
+	return nil
 }

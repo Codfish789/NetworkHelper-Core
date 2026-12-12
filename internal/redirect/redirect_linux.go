@@ -8,10 +8,20 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/Codfish789/NetworkHelper-Core/internal/platform"
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
 )
+
+var linuxFirewallMu sync.Mutex
+
+func runIptables(ctx context.Context, iptBin string, args ...string) (string, error) {
+	fullArgs := make([]string, 0, len(args)+2)
+	fullArgs = append(fullArgs, "-w", "5")
+	fullArgs = append(fullArgs, args...)
+	return platform.RunCommand(ctx, iptBin, fullArgs...)
+}
 
 func iptablesBinary(ipv6 bool) (string, string, error) {
 	name := "iptables"
@@ -64,9 +74,9 @@ func platformStatus(ctx context.Context, cfg v1.Config) v1.RedirectStatus {
 	name, iptBin, iptErr := iptablesBinary(isIPv6(ip))
 	if iptErr == nil {
 		st.Command = CommandStringForTarget(ip, proxyHost, port)
-		hookOut, hookErr := platform.RunCommand(ctx, iptBin, iptablesHookArgs("-C")...)
+		hookOut, hookErr := runIptables(ctx, iptBin, iptablesHookArgs("-C")...)
 		if hookErr == nil {
-			ruleOut, ruleErr := platform.RunCommand(ctx, iptBin, iptablesChainRuleArgs("-C", ip, proxyHost, port)...)
+			ruleOut, ruleErr := runIptables(ctx, iptBin, iptablesChainRuleArgs("-C", ip, proxyHost, port)...)
 			if ruleErr == nil {
 				st.Installed = true
 				st.Detail = fmt.Sprintf("active via %s chain %s (%s:443 -> %s)", name, iptablesChainName, ip, destLabel)
@@ -81,7 +91,7 @@ func platformStatus(ctx context.Context, cfg v1.Config) v1.RedirectStatus {
 			return st
 		}
 		if !useDNAT(proxyHost) {
-			legacyOut, legacyErr := platform.RunCommand(ctx, iptBin, legacyOutputRuleArgs("-C", ip, port)...)
+			legacyOut, legacyErr := runIptables(ctx, iptBin, legacyOutputRuleArgs("-C", ip, port)...)
 			if legacyErr == nil {
 				st.Installed = true
 				st.Detail = fmt.Sprintf("active via legacy %s OUTPUT rule (%s:443 -> %s)", name, ip, destLabel)
@@ -130,23 +140,23 @@ func wrapFirewallErr(prefix string, err error, out string) error {
 func cleanupIptablesChain(ctx context.Context, name, iptBin string) error {
 	// Detach all OUTPUT -> NETWORKHELPER_REDIRECT jump rules first.
 	for i := 0; i < 32; i++ {
-		chkOut, cerr := platform.RunCommand(ctx, iptBin, iptablesHookArgs("-C")...)
+		chkOut, cerr := runIptables(ctx, iptBin, iptablesHookArgs("-C")...)
 		if cerr != nil {
 			if isPermissionErrorOut(chkOut) {
 				return wrapFirewallErr(name+" check failed", cerr, chkOut)
 			}
 			break
 		}
-		out, derr := platform.RunCommand(ctx, iptBin, iptablesHookArgs("-D")...)
+		out, derr := runIptables(ctx, iptBin, iptablesHookArgs("-D")...)
 		if derr != nil {
 			return wrapFirewallErr(name+" detach chain failed", derr, out)
 		}
 	}
 	// Flush and delete the dedicated custom chain regardless of prior config values.
-	if out, ferr := platform.RunCommand(ctx, iptBin, "-t", "nat", "-F", iptablesChainName); ferr != nil && !isChainMissingOut(out) {
+	if out, ferr := runIptables(ctx, iptBin, "-t", "nat", "-F", iptablesChainName); ferr != nil && !isChainMissingOut(out) {
 		return wrapFirewallErr(name+" flush chain failed", ferr, out)
 	}
-	if out, xerr := platform.RunCommand(ctx, iptBin, "-t", "nat", "-X", iptablesChainName); xerr != nil && !isChainMissingOut(out) {
+	if out, xerr := runIptables(ctx, iptBin, "-t", "nat", "-X", iptablesChainName); xerr != nil && !isChainMissingOut(out) {
 		return wrapFirewallErr(name+" delete chain failed", xerr, out)
 	}
 	return nil
@@ -154,14 +164,14 @@ func cleanupIptablesChain(ctx context.Context, name, iptBin string) error {
 
 func cleanupLegacyOutputRules(ctx context.Context, name, iptBin, ip string, port int) error {
 	for i := 0; i < 32; i++ {
-		chkOut, cerr := platform.RunCommand(ctx, iptBin, legacyOutputRuleArgs("-C", ip, port)...)
+		chkOut, cerr := runIptables(ctx, iptBin, legacyOutputRuleArgs("-C", ip, port)...)
 		if cerr != nil {
 			if isPermissionErrorOut(chkOut) {
 				return wrapFirewallErr(name+" legacy check failed", cerr, chkOut)
 			}
 			break
 		}
-		out, derr := platform.RunCommand(ctx, iptBin, legacyOutputRuleArgs("-D", ip, port)...)
+		out, derr := runIptables(ctx, iptBin, legacyOutputRuleArgs("-D", ip, port)...)
 		if derr != nil {
 			return wrapFirewallErr(name+" legacy remove failed", derr, out)
 		}
@@ -170,6 +180,9 @@ func cleanupLegacyOutputRules(ctx context.Context, name, iptBin, ip string, port
 }
 
 func platformInstall(ctx context.Context, cfg v1.Config) (v1.RedirectStatus, error) {
+	linuxFirewallMu.Lock()
+	defer linuxFirewallMu.Unlock()
+
 	ip, proxyHost, port, needed, err := ParseTarget(cfg)
 	if err != nil {
 		return platformStatus(ctx, cfg), err
@@ -178,26 +191,31 @@ func platformInstall(ctx context.Context, cfg v1.Config) (v1.RedirectStatus, err
 		return platformStatus(ctx, cfg), nil
 	}
 
-	if name, iptBin, iptErr := iptablesBinary(isIPv6(ip)); iptErr == nil {
+	isV6 := isIPv6(ip)
+	if name, iptBin, iptErr := iptablesBinary(isV6); iptErr == nil {
 		// Create dedicated custom chain if absent.
-		if out, cerr := platform.RunCommand(ctx, iptBin, "-t", "nat", "-N", iptablesChainName); cerr != nil && !isChainExistsOut(out) {
+		if out, cerr := runIptables(ctx, iptBin, "-t", "nat", "-N", iptablesChainName); cerr != nil && !isChainExistsOut(out) {
 			return platformStatus(ctx, cfg), wrapFirewallErr(name+" create chain failed", cerr, out)
 		}
 		// Replace rules atomically inside the dedicated chain so config changes never leave orphan rules.
-		if out, ferr := platform.RunCommand(ctx, iptBin, "-t", "nat", "-F", iptablesChainName); ferr != nil {
+		if out, ferr := runIptables(ctx, iptBin, "-t", "nat", "-F", iptablesChainName); ferr != nil {
 			return platformStatus(ctx, cfg), wrapFirewallErr(name+" flush chain failed", ferr, out)
 		}
-		if out, aerr := platform.RunCommand(ctx, iptBin, iptablesChainRuleArgs("-A", ip, proxyHost, port)...); aerr != nil {
+		if out, aerr := runIptables(ctx, iptBin, iptablesChainRuleArgs("-A", ip, proxyHost, port)...); aerr != nil {
 			return platformStatus(ctx, cfg), wrapFirewallErr(name+" install rule failed", aerr, out)
 		}
 		// Idempotently ensure OUTPUT jumps to NETWORKHELPER_REDIRECT.
-		if _, chkErr := platform.RunCommand(ctx, iptBin, iptablesHookArgs("-C")...); chkErr != nil {
-			if out, herr := platform.RunCommand(ctx, iptBin, iptablesHookArgs("-A")...); herr != nil {
+		if _, chkErr := runIptables(ctx, iptBin, iptablesHookArgs("-C")...); chkErr != nil {
+			if out, herr := runIptables(ctx, iptBin, iptablesHookArgs("-A")...); herr != nil {
 				return platformStatus(ctx, cfg), wrapFirewallErr(name+" hook OUTPUT failed", herr, out)
 			}
 		}
 		// Clean up any legacy direct OUTPUT rule from previous Core versions.
 		_ = cleanupLegacyOutputRules(ctx, name, iptBin, ip, port)
+		// Best-effort cleanup of the opposite IP family's dedicated chain so v4<->v6 switches never leave stale redirects.
+		if otherName, otherBin, otherErr := iptablesBinary(!isV6); otherErr == nil {
+			_ = cleanupIptablesChain(ctx, otherName, otherBin)
+		}
 		return platformStatus(ctx, cfg), nil
 	}
 
@@ -216,6 +234,9 @@ func platformInstall(ctx context.Context, cfg v1.Config) (v1.RedirectStatus, err
 }
 
 func platformRemove(ctx context.Context, cfg v1.Config) (v1.RedirectStatus, error) {
+	linuxFirewallMu.Lock()
+	defer linuxFirewallMu.Unlock()
+
 	ip, _, port, _, err := ParseTarget(cfg)
 	if err != nil {
 		return platformStatus(ctx, cfg), err

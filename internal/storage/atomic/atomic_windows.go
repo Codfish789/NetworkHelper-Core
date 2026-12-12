@@ -16,8 +16,10 @@ import (
 )
 
 const (
-	privateSDDL    = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)"
-	privateDirSDDL = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)"
+	privateSDDL               = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)"
+	privateDirSDDL            = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)"
+	programDataPrivateSDDL    = "D:P(A;;FA;;;SY)(A;;FA;;;BA)"
+	programDataPrivateDirSDDL = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
 )
 
 func isWindowsUserSID(sid string) bool {
@@ -148,14 +150,15 @@ func isUnderWindowsProgramData(targetPath, programData string) bool {
 
 // buildPrivateSDDL returns the protected Windows SDDL for private files.
 // Under `%ProgramData%` (SYSTEM/service storage), access stays strictly scoped to
-// LocalSystem, Built-in Administrators, and OWNER RIGHTS. Outside `%ProgramData%`
+// LocalSystem and Built-in Administrators (omitting OWNER RIGHTS so a pre-created
+// unprivileged-owned path can never gain access). Outside `%ProgramData%`
 // (user-profile directories such as `%APPDATA%\networkhelper-core`), when invoked
 // under a real user account (even an elevated UAC Administrator token whose default
 // file owner is BUILTIN\Administrators), an explicit ACE for that user's own SID is
 // appended so later non-elevated runs by the same user are never locked out.
 func buildPrivateSDDL(targetPath, tokenUserSID, programData string) string {
 	if isUnderWindowsProgramData(targetPath, programData) {
-		return privateSDDL
+		return programDataPrivateSDDL
 	}
 	sid := strings.TrimSpace(tokenUserSID)
 	if !isWindowsUserSID(sid) {
@@ -166,7 +169,7 @@ func buildPrivateSDDL(targetPath, tokenUserSID, programData string) string {
 
 func buildPrivateDirSDDL(targetPath, tokenUserSID, programData string) string {
 	if isUnderWindowsProgramData(targetPath, programData) {
-		return privateDirSDDL
+		return programDataPrivateDirSDDL
 	}
 	sid := strings.TrimSpace(tokenUserSID)
 	if !isWindowsUserSID(sid) {
@@ -425,6 +428,125 @@ func openRegularNoFollowPlatform(path string) (*os.File, error) {
 	return os.NewFile(uintptr(h), path), nil
 }
 
+const (
+	aceFlagInherited       = 0x10 // INHERITED_ACE
+	windowsWriteAccessMask = windows.FILE_WRITE_DATA |
+		windows.FILE_APPEND_DATA |
+		windows.FILE_WRITE_ATTRIBUTES |
+		windows.FILE_WRITE_EA |
+		windows.WRITE_DAC |
+		windows.WRITE_OWNER |
+		windows.DELETE |
+		windows.GENERIC_WRITE |
+		windows.GENERIC_ALL
+)
+
+func isBroadWindowsGroupSID(sid *windows.SID) bool {
+	for _, typ := range []windows.WELL_KNOWN_SID_TYPE{
+		windows.WinWorldSid,
+		windows.WinAuthenticatedUserSid,
+		windows.WinBuiltinUsersSid,
+		windows.WinBuiltinGuestsSid,
+		windows.WinBuiltinPowerUsersSid,
+		windows.WinInteractiveSid,
+		windows.WinAnonymousSid,
+	} {
+		if wk, err := windows.CreateWellKnownSid(typ); err == nil && sid.Equals(wk) {
+			return true
+		}
+	}
+	return false
+}
+
+func verifyWindowsOwnerSID(path string, ownerSID *windows.SID, underProgramData bool) error {
+	if ownerSID == nil {
+		return fmt.Errorf("%w: missing owner SID on %s", ErrUnsafeTarget, path)
+	}
+	systemSID, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
+	if err != nil {
+		return err
+	}
+	adminsSID, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil {
+		return err
+	}
+	if ownerSID.Equals(systemSID) || ownerSID.Equals(adminsSID) {
+		return nil
+	}
+	if !underProgramData {
+		if tokUser, terr := windows.GetCurrentProcessToken().GetTokenUser(); terr == nil && tokUser != nil && tokUser.User.Sid != nil {
+			if ownerSID.Equals(tokUser.User.Sid) {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("%w: unsafe owner SID %s on %s", ErrUnsafeTarget, ownerSID.String(), path)
+}
+
+func verifySafeConfigOpenFile(path string, f *os.File) error {
+	h := windows.Handle(f.Fd())
+	sd, err := windows.GetSecurityInfo(
+		h,
+		windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.OWNER_SECURITY_INFORMATION,
+	)
+	if err != nil {
+		return fmt.Errorf("inspect security info on %s: %w", path, err)
+	}
+	return verifySafeConfigSecurityDescriptor(path, sd)
+}
+
+func verifySafeConfigSecurityDescriptor(path string, sd *windows.SECURITY_DESCRIPTOR) error {
+	underProgramData := isUnderWindowsProgramData(path, resolveWindowsProgramData())
+	if underProgramData {
+		return verifyPrivateSecurityDescriptor(path, sd)
+	}
+	ownerSID, _, err := sd.Owner()
+	if err != nil || ownerSID == nil {
+		return fmt.Errorf("inspect owner SID on %s: %w", path, err)
+	}
+	if err := verifyWindowsOwnerSID(path, ownerSID, false); err != nil {
+		return err
+	}
+	dacl, defaulted, err := sd.DACL()
+	if err != nil || dacl == nil || defaulted {
+		return fmt.Errorf("missing explicit DACL on config file %s", path)
+	}
+	systemSID, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
+	if err != nil {
+		return err
+	}
+	adminsSID, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil {
+		return err
+	}
+	ownerRightsSID, _ := windows.CreateWellKnownSid(windows.WinCreatorOwnerRightsSid)
+	var currentUserSID *windows.SID
+	if tokUser, terr := windows.GetCurrentProcessToken().GetTokenUser(); terr == nil && tokUser != nil {
+		currentUserSID = tokUser.User.Sid
+	}
+	for i := uint32(0); i < uint32(dacl.AceCount); i++ {
+		var ace *accessAllowedAce
+		r1, _, callErr := procGetAce.Call(uintptr(unsafe.Pointer(dacl)), uintptr(i), uintptr(unsafe.Pointer(&ace)))
+		if r1 == 0 || ace == nil {
+			return fmt.Errorf("GetAce(%d) on %s failed: %w", i, path, callErr)
+		}
+		if ace.Header.AceType != aceTypeAccessAllowed || ace.Mask&windowsWriteAccessMask == 0 {
+			continue
+		}
+		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
+		if sid.Equals(systemSID) || sid.Equals(adminsSID) || sid.Equals(ownerSID) ||
+			(currentUserSID != nil && sid.Equals(currentUserSID)) ||
+			(ownerRightsSID != nil && sid.Equals(ownerRightsSID)) {
+			continue
+		}
+		if isBroadWindowsGroupSID(sid) || ace.Header.AceFlags&aceFlagInherited == 0 {
+			return fmt.Errorf("insecure Windows DACL on config file %s: grants write access to unauthorized principal %s", path, sid.String())
+		}
+	}
+	return nil
+}
+
 func verifyPrivateOpenFile(path string, f *os.File) error {
 	h := windows.Handle(f.Fd())
 	sd, err := windows.GetSecurityInfo(
@@ -455,6 +577,11 @@ func verifyPrivateSecurityDescriptor(path string, sd *windows.SECURITY_DESCRIPTO
 		return fmt.Errorf("inspect owner SID on %s: %w", path, err)
 	}
 
+	underProgramData := isUnderWindowsProgramData(path, resolveWindowsProgramData())
+	if err := verifyWindowsOwnerSID(path, ownerSID, underProgramData); err != nil {
+		return err
+	}
+
 	systemSID, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
 	if err != nil {
 		return err
@@ -470,13 +597,6 @@ func verifyPrivateSecurityDescriptor(path string, sd *windows.SECURITY_DESCRIPTO
 		currentUserSID = tokUser.User.Sid
 	}
 
-	// Verify file owner is the current process user, LocalSystem, or Builtin Administrators.
-	ownerTrusted := ownerSID.Equals(systemSID) || ownerSID.Equals(adminsSID) ||
-		(currentUserSID != nil && ownerSID.Equals(currentUserSID))
-	if !ownerTrusted {
-		return fmt.Errorf("unsafe owner SID %s on private file %s", ownerSID.String(), path)
-	}
-
 	// Enumerate every ACE in the DACL using a strict ACE-type allowlist:
 	// only standard ACCESS_ALLOWED ACEs for trusted principals and explicit ACCESS_DENIED ACEs are accepted.
 	for i := uint32(0); i < uint32(dacl.AceCount); i++ {
@@ -488,9 +608,12 @@ func verifyPrivateSecurityDescriptor(path string, sd *windows.SECURITY_DESCRIPTO
 		switch ace.Header.AceType {
 		case aceTypeAccessAllowed:
 			sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
-			if sid.Equals(systemSID) || sid.Equals(adminsSID) || sid.Equals(ownerSID) ||
+			if sid.Equals(systemSID) || sid.Equals(adminsSID) {
+				continue
+			}
+			if !underProgramData && (sid.Equals(ownerSID) ||
 				(currentUserSID != nil && sid.Equals(currentUserSID)) ||
-				(ownerRightsSID != nil && sid.Equals(ownerRightsSID)) {
+				(ownerRightsSID != nil && sid.Equals(ownerRightsSID))) {
 				continue
 			}
 			return fmt.Errorf("insecure Windows DACL on private file %s: grants access to unauthorized principal %s", path, sid.String())
@@ -563,6 +686,18 @@ func ensurePrivateDirPlatform(dir string) error {
 	if fi.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
 		return fmt.Errorf("%w: %s is not a directory", ErrUnsafeTarget, dir)
 	}
+	curSD, gerr := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if gerr != nil {
+		return fmt.Errorf("inspect owner of private directory %s: %w", dir, gerr)
+	}
+	ownerSID, _, oerr := curSD.Owner()
+	if oerr != nil {
+		return fmt.Errorf("read owner SID of private directory %s: %w", dir, oerr)
+	}
+	underProgramData := isUnderWindowsProgramData(dir, resolveWindowsProgramData())
+	if verr := verifyWindowsOwnerSID(dir, ownerSID, underProgramData); verr != nil {
+		return fmt.Errorf("refuse untrusted private directory %s: %w", dir, verr)
+	}
 	if setErr := windows.SetSecurityInfo(
 		h,
 		windows.SE_FILE_OBJECT,
@@ -616,6 +751,20 @@ func openPrivateAppendFilePlatform(path string) (*os.File, error) {
 	if fi.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY) != 0 {
 		_ = windows.CloseHandle(h)
 		return nil, fmt.Errorf("%w: %s is a reparse point or directory", ErrUnsafeTarget, path)
+	}
+	curSD, gerr := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if gerr != nil {
+		_ = windows.CloseHandle(h)
+		return nil, fmt.Errorf("inspect owner of %s: %w", path, gerr)
+	}
+	ownerSID, _, oerr := curSD.Owner()
+	if oerr != nil {
+		_ = windows.CloseHandle(h)
+		return nil, fmt.Errorf("read owner SID of %s: %w", path, oerr)
+	}
+	if verr := verifyWindowsOwnerSID(path, ownerSID, isUnderWindowsProgramData(path, resolveWindowsProgramData())); verr != nil {
+		_ = windows.CloseHandle(h)
+		return nil, fmt.Errorf("refuse untrusted append target %s: %w", path, verr)
 	}
 	// Enforce the protected DACL directly on the opened handle so pre-existing files
 	// created with inherited permissive ACLs are immediately tightened without TOCTOU.

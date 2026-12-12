@@ -15,12 +15,13 @@ import (
 )
 
 const (
-	MaxRequestLineBytes = 8 * 1024        // 8 KiB
-	MaxHeaderLineBytes  = 64 * 1024       // 64 KiB
-	MaxHeaderTotalBytes = 1 * 1024 * 1024 // 1 MiB
-	MaxHeaderLines      = 256
-	maxClientHelloBytes = 16 * 1024
-	maxHTTPMethodPeek   = 24
+	MaxRequestLineBytes      = 8 * 1024        // 8 KiB
+	MaxHeaderLineBytes       = 64 * 1024       // 64 KiB
+	MaxHeaderTotalBytes      = 1 * 1024 * 1024 // 1 MiB
+	MaxHeaderLines           = 256
+	maxTLSRecordPayloadBytes = 16384 // RFC 8446 §5.1 maximum TLSPlaintext record fragment length
+	maxClientHelloBytes      = 32 * 1024
+	maxHTTPMethodPeek        = 24
 )
 
 // ErrHeaderBudgetExceeded indicates an HTTP/1.x request violated header size or count limits (HTTP 431).
@@ -76,6 +77,60 @@ func ReadBoundedHTTPRequest(br *bufio.Reader) (*http.Request, error) {
 		req.Body = http.NoBody
 	}
 	return req, nil
+}
+
+// ReadBoundedHTTPResponse reads an HTTP/1.x response header block from br while strictly enforcing
+// status-line, single-header-line, total-header-block, and header-line-count limits, without
+// reading ahead past \r\n\r\n so upgraded WebSocket frames remaining in br are never lost.
+func ReadBoundedHTTPResponse(br *bufio.Reader, req *http.Request) (*http.Response, error) {
+	var rawHeader bytes.Buffer
+	lineIdx := 0
+
+	for {
+		line, err := readLineLimited(br, maxLineBudget(lineIdx))
+		if err != nil {
+			return nil, err
+		}
+		if rawHeader.Len()+len(line) > MaxHeaderTotalBytes {
+			return nil, fmt.Errorf("%w: total response header block exceeds %d bytes", ErrHeaderBudgetExceeded, MaxHeaderTotalBytes)
+		}
+		rawHeader.Write(line)
+
+		trimmed := bytes.TrimRight(line, "\r\n")
+		if len(trimmed) == 0 {
+			if lineIdx == 0 {
+				return nil, io.EOF
+			}
+			break
+		}
+		if lineIdx > 0 && lineIdx > MaxHeaderLines {
+			return nil, fmt.Errorf("%w: response header line count exceeds %d", ErrHeaderBudgetExceeded, MaxHeaderLines)
+		}
+		lineIdx++
+	}
+
+	resp, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(rawHeader.Bytes())), req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode == http.StatusSwitchingProtocols ||
+		(resp.StatusCode >= 100 && resp.StatusCode < 200) ||
+		resp.StatusCode == http.StatusNoContent ||
+		resp.StatusCode == http.StatusNotModified ||
+		(req != nil && req.Method == http.MethodHead) {
+		resp.Body = http.NoBody
+		return resp, nil
+	}
+	if len(resp.TransferEncoding) > 0 && strings.EqualFold(resp.TransferEncoding[0], "chunked") {
+		resp.Body = io.NopCloser(httputil.NewChunkedReader(br))
+	} else if resp.ContentLength > 0 {
+		resp.Body = io.NopCloser(io.LimitReader(br, resp.ContentLength))
+	} else if resp.ContentLength == 0 {
+		resp.Body = http.NoBody
+	} else {
+		resp.Body = io.NopCloser(br)
+	}
+	return resp, nil
 }
 
 func maxLineBudget(lineIdx int) int {
@@ -230,7 +285,7 @@ func PeekClientHelloSNI(r io.Reader) (sni string, replay []byte, err error) {
 			return "", replay, nil
 		}
 		recLen := int(binary.BigEndian.Uint16(hdr[3:5]))
-		if recLen <= 0 || len(replay)+recLen > maxClientHelloBytes {
+		if recLen <= 0 || recLen > maxTLSRecordPayloadBytes || len(replay)+recLen > maxClientHelloBytes {
 			return "", replay, nil
 		}
 		payload := make([]byte, recLen)

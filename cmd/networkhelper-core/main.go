@@ -123,8 +123,23 @@ func runServe(args []string) int {
 		return 1
 	}
 
+	// Verify/secure dataDir ownership and ACLs BEFORE parsing config.yaml so a squatted
+	// directory is rejected fail-closed before reading any configuration or secrets.
+	if err := atomic.EnsurePrivateDir(absDir); err != nil {
+		fmt.Fprintf(os.Stderr, "unsafe data-dir %s: %v\n", absDir, err)
+		return 1
+	}
+
+	cfgPath := filepath.Join(absDir, "config.yaml")
+	if modeVal == "service" {
+		if cerr := atomic.CheckPrivateFile(cfgPath); cerr != nil && !os.IsNotExist(cerr) {
+			fmt.Fprintf(os.Stderr, "unsafe config.yaml in service mode: %v\n", cerr)
+			return 1
+		}
+	}
+
 	// Pre-validate config and control listen settings before acquiring locks or starting background subsystems.
-	preCfg, preErr := config.LoadFile(filepath.Join(absDir, "config.yaml"))
+	preCfg, preErr := config.LoadFile(cfgPath)
 	if preErr != nil {
 		fmt.Fprintf(os.Stderr, "invalid config.yaml: %v\n", preErr)
 		return 1

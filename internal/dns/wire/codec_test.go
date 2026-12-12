@@ -122,4 +122,37 @@ func TestParseResponseEnforcesRFC1035LimitsAndQuestionFields(t *testing.T) {
 	if _, err := ParseResponse(fwdPkt, 0x5555); !errors.Is(err, ErrCompressionLoop) {
 		t.Fatalf("expected forward pointer to return ErrCompressionLoop, got %v", err)
 	}
+
+	// 5. Reject compression pointers targeting the 12-byte DNS header (ptr < headerLen) with ErrMalformedPacket.
+	// 5a. Question name pointer pointing to offset 0x0002 (inside header).
+	hdrQPtr := make([]byte, 18)
+	binary.BigEndian.PutUint16(hdrQPtr[0:2], 0x6666)
+	binary.BigEndian.PutUint16(hdrQPtr[2:4], 0x8180)
+	binary.BigEndian.PutUint16(hdrQPtr[4:6], 1)
+	hdrQPtr[12] = 0xC0
+	hdrQPtr[13] = 0x02
+	if _, err := ParseResponse(hdrQPtr, 0x6666); !errors.Is(err, ErrMalformedPacket) {
+		t.Fatalf("expected question compression pointer into DNS header to return ErrMalformedPacket, got %v", err)
+	}
+
+	// 5b. Answer name pointer pointing to offset 0x0000 (inside header).
+	hdrAPtr := append([]byte(nil), respPkt...)
+	binary.BigEndian.PutUint16(hdrAPtr[6:8], 1) // ANCOUNT=1
+	hdrAPtr = append(hdrAPtr, 0xC0, 0x00, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4)
+	if _, err := ParseResponse(hdrAPtr, 0x2222); !errors.Is(err, ErrMalformedPacket) {
+		t.Fatalf("expected answer compression pointer into DNS header to return ErrMalformedPacket, got %v", err)
+	}
+
+	// 5c. Nested pointer chain inside verifyPointerTarget targeting DNS header (ptr < headerLen).
+	nestedBuf := make([]byte, 24)
+	nestedBuf[14] = 1
+	nestedBuf[15] = 'a'
+	nestedBuf[16] = 0xC0
+	nestedBuf[17] = 0x04 // nested pointer into 12-byte header
+	if err := verifyPointerTarget(nestedBuf, 14, 1, 0, 0); !errors.Is(err, ErrMalformedPacket) {
+		t.Fatalf("expected verifyPointerTarget to reject nested header pointer with ErrMalformedPacket, got %v", err)
+	}
+	if err := verifyPointerTarget(nestedBuf, 4, 1, 0, 0); !errors.Is(err, ErrMalformedPacket) {
+		t.Fatalf("expected verifyPointerTarget to reject direct header offset with ErrMalformedPacket, got %v", err)
+	}
 }

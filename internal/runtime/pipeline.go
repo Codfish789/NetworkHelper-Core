@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,8 +26,9 @@ const (
 )
 
 type candSeed struct {
-	ip     string
-	source string
+	ip      string
+	source  string
+	domains []string
 }
 
 // EvaluateRules probes selected rules concurrently (bounded by Limiter), applying
@@ -37,6 +39,27 @@ func (d *Daemon) EvaluateRules(
 	ruleIDs []string,
 	fresh bool,
 	withSpeed bool,
+	rep JobReporter,
+) ([]v1.RuleProbeResult, error) {
+	return d.evaluateRulesInternal(ctx, ruleIDs, fresh, withSpeed, false, rep)
+}
+
+func (d *Daemon) evaluateRulesBackground(
+	ctx context.Context,
+	ruleIDs []string,
+	fresh bool,
+	withSpeed bool,
+	rep JobReporter,
+) ([]v1.RuleProbeResult, error) {
+	return d.evaluateRulesInternal(ctx, ruleIDs, fresh, withSpeed, true, rep)
+}
+
+func (d *Daemon) evaluateRulesInternal(
+	ctx context.Context,
+	ruleIDs []string,
+	fresh bool,
+	withSpeed bool,
+	background bool,
 	rep JobReporter,
 ) ([]v1.RuleProbeResult, error) {
 	cfg, _ := d.cfgStore.Snapshot()
@@ -142,7 +165,7 @@ ruleLoop:
 	})
 
 	// Update in-memory last results and persist to state.json (best-effort), preserving ActiveEntries.
-	d.mergeLastResults(results)
+	d.mergeLastResults(results, speedEnabled, background)
 	_ = d.persistState(ctx, false, false, nil)
 	return results, nil
 }
@@ -237,18 +260,29 @@ func (d *Daemon) evaluateSingleRule(
 	}
 
 	// 1. Gather candidate IPs: staticIPs + DNS resolveDomains + optional Cloudflare anycast pool.
-	seen := map[string]bool{}
+	seedIdx := map[string]int{}
 	var seeds []candSeed
-	addSeed := func(ip, src string) {
+	addSeed := func(ip, src, resolvedDomain string) {
 		norm, ok := netguard.ParseRoutablePublicIP(ip)
-		if !ok || seen[norm] {
+		if !ok {
 			return
 		}
-		seen[norm] = true
-		seeds = append(seeds, candSeed{ip: norm, source: src})
+		dom := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(resolvedDomain)), ".")
+		if idx, exists := seedIdx[norm]; exists {
+			if dom != "" && !slices.Contains(seeds[idx].domains, dom) {
+				seeds[idx].domains = append(seeds[idx].domains, dom)
+			}
+			return
+		}
+		seedIdx[norm] = len(seeds)
+		var doms []string
+		if dom != "" {
+			doms = []string{dom}
+		}
+		seeds = append(seeds, candSeed{ip: norm, source: src, domains: doms})
 	}
 	for _, ip := range rule.StaticIPs {
-		addSeed(ip, "static")
+		addSeed(ip, "static", "")
 	}
 
 	cas := d.currentResolver()
@@ -288,17 +322,33 @@ func (d *Daemon) evaluateSingleRule(
 		return res
 	}
 	var resolverStats []v1.ResolverNodeResult
-	for _, out := range domResults {
+	domainHasOwnDNS := map[string]bool{}
+	domainCDNs := map[string]map[string]bool{}
+	for i, out := range domResults {
 		resolverStats = append(resolverStats, out.stats...)
 		if out.ok {
 			if out.systemFallback {
 				res.SystemFallback = true
 			}
+			dom := resolveDoms[i]
+			normDom := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(dom)), ".")
 			for _, ip := range out.ips {
+				if _, ok := netguard.ParseRoutablePublicIP(ip); !ok {
+					continue
+				}
+				if normDom != "" {
+					domainHasOwnDNS[normDom] = true
+				}
 				if pid := d.cfPool.DetectCDNProvider(ip); pid != "" {
 					detectedProviders[pid] = true
+					if normDom != "" {
+						if domainCDNs[normDom] == nil {
+							domainCDNs[normDom] = map[string]bool{}
+						}
+						domainCDNs[normDom][pid] = true
+					}
 				}
-				addSeed(ip, "dns")
+				addSeed(ip, "dns", dom)
 			}
 		}
 	}
@@ -339,7 +389,7 @@ func (d *Daemon) evaluateSingleRule(
 		for idx := 0; idx < maxBatchLen; idx++ {
 			for _, b := range batches {
 				if idx < len(b.ips) {
-					addSeed(b.ips[idx], b.pid)
+					addSeed(b.ips[idx], b.pid, "")
 				}
 			}
 		}
@@ -352,16 +402,25 @@ func (d *Daemon) evaluateSingleRule(
 		return res
 	}
 
+	ipDomains := make(map[string][]string, len(seeds))
+	for _, s := range seeds {
+		if len(s.domains) > 0 {
+			ipDomains[s.ip] = s.domains
+		}
+	}
+	affinity := &domainAffinity{
+		restrictByDomain: len(rule.ResolveDomains) == 0 && len(rule.Domains) > 1,
+		forceCloudflare:  rule.ForceCloudflare,
+		ipDomains:        ipDomains,
+		domainHasOwnDNS:  domainHasOwnDNS,
+		domainCDNs:       domainCDNs,
+	}
+
 	maxCands := cfg.Probe.MaxCandidatesPerRule
 	if maxCands <= 0 {
 		maxCands = 24
 	}
-	initialSeeds := seeds
-	var reserveSeeds []candSeed
-	if len(initialSeeds) > maxCands {
-		reserveSeeds = initialSeeds[maxCands:]
-		initialSeeds = initialSeeds[:maxCands]
-	}
+	initialSeeds, reserveSeeds := partitionSeedsByDomainCoverage(seeds, rule.Domains, maxCands)
 
 	port := catalog.EffectivePort(rule)
 	timeout := time.Duration(cfg.Probe.TimeoutMs) * time.Millisecond
@@ -387,7 +446,7 @@ func (d *Daemon) evaluateSingleRule(
 	useSNIEvasion := cfg.Modes.SNIGuard
 	if cfg.Probe.TLSCheck {
 		tlsBudget := effectiveTLSProbeLimit(metrics, cfg.Probe.MaxTLSProbes)
-		d.verifyTLSBatch(ctx, lim, metrics, rule.Domains, port, tlsBudget, timeout, useSNIEvasion, cfg.Proxy.SNIMode)
+		d.verifyTLSBatchForDomains(ctx, lim, metrics, rule.Domains, affinity, port, tlsBudget, timeout, useSNIEvasion, cfg.Proxy.SNIMode)
 
 		// 4. SNI-blocking diagnosis & rescue expansion (when running Hosts Optimize without SNI Guard).
 		if !useSNIEvasion && netprobe.DetectSNIBlocking(metrics) {
@@ -397,7 +456,7 @@ func (d *Daemon) evaluateSingleRule(
 					rescueCap = len(reserveSeeds)
 				}
 				extra := d.measureSeedBatch(ctx, lim, reserveSeeds[:rescueCap], port, cfg.Probe, timeout, icmpTimeout)
-				d.verifyTLSBatch(ctx, lim, extra, rule.Domains, port, rescueCap, timeout, false, cfg.Proxy.SNIMode)
+				d.verifyTLSBatchForDomains(ctx, lim, extra, rule.Domains, affinity, port, rescueCap, timeout, false, cfg.Proxy.SNIMode)
 				metrics = append(metrics, extra...)
 				for _, m := range extra {
 					if m.TLSValid {
@@ -499,7 +558,8 @@ func (d *Daemon) evaluateSingleRule(
 
 	var selections []v1.DomainSelection
 	for _, dom := range rule.Domains {
-		sel := netprobe.SelectBestForDomain(dom, metrics, cfg.Probe.PreferFamily, cfg.Probe.TLSCheck)
+		domMetrics := filterMetricsForDomain(metrics, dom, affinity)
+		sel := netprobe.SelectBestForDomain(dom, domMetrics, cfg.Probe.PreferFamily, cfg.Probe.TLSCheck)
 		if sel.IPv4 != "" || sel.IPv6 != "" {
 			selections = append(selections, sel)
 		}
@@ -631,27 +691,90 @@ func effectiveTLSProbeLimit(metrics []v1.CandidateMetric, maxTLSProbes int) int 
 	return maxTLSProbes
 }
 
-func (d *Daemon) verifyTLSBatch(
-	ctx context.Context,
-	lim *netprobe.Limiter,
-	metrics []v1.CandidateMetric,
-	domains []string,
-	port, maxProbes int,
-	timeout time.Duration,
-	useSNIEvasion bool,
-	sniMode string,
-) {
+// partitionSeedsByDomainCoverage splits seeds into initial (bounded by maxCands plus up to
+// 2 reserved DNS seeds per resolved rule domain) and reserve seeds so secondary domains in
+// multi-domain rules are never truncated out before TCP/TLS probing.
+func partitionSeedsByDomainCoverage(seeds []candSeed, ruleDomains []string, maxCands int) (initial, reserve []candSeed) {
+	if len(seeds) <= maxCands {
+		return seeds, nil
+	}
+	chosen := make([]bool, len(seeds))
+	initial = make([]candSeed, 0, maxCands)
+	for i := 0; i < maxCands; i++ {
+		chosen[i] = true
+		initial = append(initial, seeds[i])
+	}
+	// Guarantee at least 2 seeds per resolved rule domain appear in initial.
+	for _, rawDom := range ruleDomains {
+		dom := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(rawDom)), ".")
+		if dom == "" {
+			continue
+		}
+		covered := 0
+		for i, s := range seeds {
+			if chosen[i] && slices.Contains(s.domains, dom) {
+				covered++
+			}
+		}
+		for i := maxCands; i < len(seeds) && covered < 2; i++ {
+			if !chosen[i] && slices.Contains(seeds[i].domains, dom) {
+				chosen[i] = true
+				initial = append(initial, seeds[i])
+				covered++
+			}
+		}
+	}
+	for i := maxCands; i < len(seeds); i++ {
+		if !chosen[i] {
+			reserve = append(reserve, seeds[i])
+		}
+	}
+	return initial, reserve
+}
+
+// selectTLSProbeIndices selects up to maxProbes fastest TCP-reachable candidates, then reserves
+// at least 2 TCP-reachable DNS-resolved candidates per rule domain so secondary domains in
+// multi-domain rules (e.g., checkout.steampowered.com, help.steampowered.com) are never starved
+// of TLS verification, followed by up to 4 additional direct static/DNS candidates.
+func selectTLSProbeIndices(metrics []v1.CandidateMetric, domains []string, ipDomains map[string][]string, maxProbes int) []int {
 	if maxProbes <= 0 {
 		maxProbes = 8
 	}
 	var idxs []int
-	selected := make(map[int]bool, maxProbes+4)
+	selected := make(map[int]bool, maxProbes+8)
 	for i := range metrics {
 		if metrics[i].TCPReachable {
 			idxs = append(idxs, i)
 			selected[i] = true
 			if len(idxs) >= maxProbes {
 				break
+			}
+		}
+	}
+	if len(ipDomains) > 0 {
+		for _, rawDom := range domains {
+			dom := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(rawDom)), ".")
+			if dom == "" {
+				continue
+			}
+			covered := 0
+			for _, idx := range idxs {
+				if slices.Contains(ipDomains[metrics[idx].IP], dom) {
+					covered++
+				}
+			}
+			for i := range metrics {
+				if covered >= 2 {
+					break
+				}
+				if selected[i] || !metrics[i].TCPReachable {
+					continue
+				}
+				if slices.Contains(ipDomains[metrics[i].IP], dom) {
+					idxs = append(idxs, i)
+					selected[i] = true
+					covered++
+				}
 			}
 		}
 	}
@@ -671,6 +794,85 @@ func (d *Daemon) verifyTLSBatch(
 			extraDirect++
 		}
 	}
+	return idxs
+}
+
+type domainAffinity struct {
+	restrictByDomain bool
+	forceCloudflare  bool
+	ipDomains        map[string][]string
+	domainHasOwnDNS  map[string]bool
+	domainCDNs       map[string]map[string]bool
+}
+
+func (a *domainAffinity) eligible(m v1.CandidateMetric, dom string) bool {
+	if a == nil || !a.restrictByDomain {
+		return true
+	}
+	if m.Source == "static" {
+		return true
+	}
+	normDom := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(dom)), ".")
+	if m.Source == "dns" {
+		if slices.Contains(a.ipDomains[m.IP], normDom) {
+			return true
+		}
+		// Never let a sibling domain's wildcard-cert VIP hijack a domain that resolved
+		// its own routable public DNS IPs (e.g., api.github.com VIP serving *.github.com
+		// returning HTTP 400 Bad Request for Host: github.com).
+		return !a.domainHasOwnDNS[normDom]
+	}
+	if m.Source == netprobe.CDNProviderCloudflare && a.forceCloudflare {
+		return true
+	}
+	if a.domainCDNs[normDom][m.Source] {
+		return true
+	}
+	return !a.domainHasOwnDNS[normDom]
+}
+
+func filterMetricsForDomain(metrics []v1.CandidateMetric, dom string, affinity *domainAffinity) []v1.CandidateMetric {
+	if affinity == nil || !affinity.restrictByDomain {
+		return metrics
+	}
+	out := make([]v1.CandidateMetric, 0, len(metrics))
+	for _, m := range metrics {
+		if affinity.eligible(m, dom) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func (d *Daemon) verifyTLSBatch(
+	ctx context.Context,
+	lim *netprobe.Limiter,
+	metrics []v1.CandidateMetric,
+	domains []string,
+	port, maxProbes int,
+	timeout time.Duration,
+	useSNIEvasion bool,
+	sniMode string,
+) {
+	d.verifyTLSBatchForDomains(ctx, lim, metrics, domains, nil, port, maxProbes, timeout, useSNIEvasion, sniMode)
+}
+
+func (d *Daemon) verifyTLSBatchForDomains(
+	ctx context.Context,
+	lim *netprobe.Limiter,
+	metrics []v1.CandidateMetric,
+	domains []string,
+	affinity *domainAffinity,
+	port, maxProbes int,
+	timeout time.Duration,
+	useSNIEvasion bool,
+	sniMode string,
+) {
+	var ipDomains map[string][]string
+	if affinity != nil {
+		ipDomains = affinity.ipDomains
+	}
+	idxs := selectTLSProbeIndices(metrics, domains, ipDomains, maxProbes)
 	var wg sync.WaitGroup
 	for _, i := range idxs {
 		wg.Add(1)
@@ -680,8 +882,13 @@ func (d *Daemon) verifyTLSBatch(
 			m.TLSChecked = true
 			m.DomainTLSValid = make(map[string]bool, len(domains))
 			domResults := make([]netprobe.TLSResult, len(domains))
+			probed := make([]bool, len(domains))
 			var domWG sync.WaitGroup
 			for j, dom := range domains {
+				if !affinity.eligible(*m, dom) {
+					continue
+				}
+				probed[j] = true
 				domWG.Add(1)
 				go func(dIdx int, domain string) {
 					defer domWG.Done()
@@ -699,6 +906,10 @@ func (d *Daemon) verifyTLSBatch(
 			anyValid := false
 			bestTLSLatency := 0.0
 			for j, dom := range domains {
+				if !probed[j] {
+					m.DomainTLSValid[dom] = false
+					continue
+				}
 				tr := domResults[j]
 				m.DomainTLSValid[dom] = tr.OK
 				if tr.OK {

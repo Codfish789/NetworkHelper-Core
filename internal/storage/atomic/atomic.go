@@ -144,6 +144,22 @@ func ReadBoundedPrivateFile(path string, maxBytes int64) ([]byte, error) {
 	return readBoundedOpenFile(path, f, maxBytes)
 }
 
+// ReadBoundedSafeConfigFile opens path without following symlinks/reparse points, verifies
+// trusted ownership and non-group/world-writable permissions directly on the open handle
+// (enforcing strict private permissions under Windows %ProgramData%), and reads at most maxBytes.
+// Missing files return an error satisfying os.IsNotExist.
+func ReadBoundedSafeConfigFile(path string, maxBytes int64) ([]byte, error) {
+	f, err := OpenRegularNoFollow(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if err := verifySafeConfigOpenFile(path, f); err != nil {
+		return nil, err
+	}
+	return readBoundedOpenFile(path, f, maxBytes)
+}
+
 // EnsurePrivateDir ensures dir exists as a real non-symlink/non-reparse directory
 // with private permissions (0700 on Unix; protected DACL on Windows).
 func EnsurePrivateDir(dir string) error {

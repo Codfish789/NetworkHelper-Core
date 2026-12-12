@@ -21,9 +21,12 @@ type UpstreamResolver interface {
 }
 
 const (
-	maxTransportCache    = 128
-	proxyHTTPOff         = "off"
-	httpHeaderReadBudget = 15 * time.Second
+	maxTransportCache     = 128
+	maxLastHostIPEntries  = maxTransportCache * 4
+	maxUnhealthyIPEntries = 512
+	unhealthyIPCooldown   = 90 * time.Second
+	proxyHTTPOff          = "off"
+	httpHeaderReadBudget  = 15 * time.Second
 )
 
 // LogFunc receives structured diagnostic log events from the local reverse proxy.
@@ -39,7 +42,10 @@ type proxyGeneration struct {
 	connSem      chan struct{}
 	wg           sync.WaitGroup
 	conns        sync.Map // net.Conn -> struct{}
-	lastHostIP   sync.Map // host string -> last upstream IP string
+	lastHostIPMu sync.RWMutex
+	lastHostIP   map[string]string // host string -> last upstream IP string (bounded)
+	unhealthyMu  sync.Mutex
+	unhealthyIPs map[string]time.Time // ip -> cooldown expiry (bounded)
 	sniMode      string
 	sniStrategy  *SNIStrategy
 	leafCache    *LeafCertCache
@@ -47,6 +53,77 @@ type proxyGeneration struct {
 	transportMu  sync.Mutex
 	transports   map[string]*list.Element
 	transportLRU *list.List
+}
+
+func (g *proxyGeneration) setLastHostIP(host, ip string) {
+	if g == nil || host == "" || ip == "" {
+		return
+	}
+	g.lastHostIPMu.Lock()
+	if g.lastHostIP == nil {
+		g.lastHostIP = make(map[string]string)
+	} else if len(g.lastHostIP) >= maxLastHostIPEntries {
+		clear(g.lastHostIP)
+	}
+	g.lastHostIP[host] = ip
+	g.lastHostIPMu.Unlock()
+}
+
+func (g *proxyGeneration) getLastHostIP(host string) string {
+	if g == nil || host == "" {
+		return ""
+	}
+	g.lastHostIPMu.RLock()
+	ip := g.lastHostIP[host]
+	g.lastHostIPMu.RUnlock()
+	return ip
+}
+
+func (g *proxyGeneration) markIPUnhealthy(ip string, ttl time.Duration) {
+	if g == nil || ip == "" || ttl <= 0 {
+		return
+	}
+	now := time.Now()
+	exp := now.Add(ttl)
+	g.unhealthyMu.Lock()
+	if g.unhealthyIPs == nil {
+		g.unhealthyIPs = make(map[string]time.Time)
+	} else if len(g.unhealthyIPs) >= maxUnhealthyIPEntries {
+		for k, v := range g.unhealthyIPs {
+			if !now.Before(v) {
+				delete(g.unhealthyIPs, k)
+			}
+		}
+		if len(g.unhealthyIPs) >= maxUnhealthyIPEntries {
+			clear(g.unhealthyIPs)
+		}
+	}
+	g.unhealthyIPs[ip] = exp
+	g.unhealthyMu.Unlock()
+}
+
+func (g *proxyGeneration) isIPUnhealthy(ip string) bool {
+	if g == nil || ip == "" {
+		return false
+	}
+	now := time.Now()
+	g.unhealthyMu.Lock()
+	exp, ok := g.unhealthyIPs[ip]
+	if ok && !now.Before(exp) {
+		delete(g.unhealthyIPs, ip)
+		ok = false
+	}
+	g.unhealthyMu.Unlock()
+	return ok
+}
+
+func (g *proxyGeneration) clearUnhealthyIPs() {
+	if g == nil {
+		return
+	}
+	g.unhealthyMu.Lock()
+	clear(g.unhealthyIPs)
+	g.unhealthyMu.Unlock()
 }
 
 // Server is a loopback-only local MITM HTTPS + optional HTTP reverse proxy.
@@ -192,6 +269,8 @@ func (s *Server) Start(cfg v1.ProxyConfig, caDir string, effectiveAllowed []stri
 		httpsLn:      httpsLn,
 		httpLn:       httpLn,
 		connSem:      make(chan struct{}, maxConns),
+		lastHostIP:   make(map[string]string),
+		unhealthyIPs: make(map[string]time.Time),
 		sniMode:      cfg.SNIMode,
 		sniStrategy:  NewSNIStrategy(cfg.SNIMode, cfg.InsecureUpstream, s.upstreamRootCAs),
 		leafCache:    NewLeafCertCache(caPair, maxLeafCache),
@@ -284,6 +363,36 @@ func (s *Server) UpdateAllowlist(allowAll bool, effectiveAllowed []string) {
 	s.cfg.AllowAll = allowAll
 	s.mu.Unlock()
 	s.allowlistPtr.Store(NewAllowlist(allowAll, effectiveAllowed))
+}
+
+// CloseIdleUpstreams closes all cached upstream idle connections, clears per-host transports,
+// and resets stale upstream IP cooldowns in the active proxy generation.
+func (s *Server) CloseIdleUpstreams() {
+	s.mu.Lock()
+	gen := s.gen
+	s.mu.Unlock()
+	if gen == nil {
+		return
+	}
+	gen.transportMu.Lock()
+	for k, elem := range gen.transports {
+		if entry, ok := elem.Value.(*transportCacheEntry); ok && entry.tr != nil {
+			entry.tr.CloseIdleConnections()
+		}
+		delete(gen.transports, k)
+	}
+	if gen.transportLRU != nil {
+		gen.transportLRU.Init()
+	}
+	gen.transportMu.Unlock()
+	gen.clearUnhealthyIPs()
+}
+
+func (s *Server) activeGeneration() *proxyGeneration {
+	s.mu.Lock()
+	gen := s.gen
+	s.mu.Unlock()
+	return gen
 }
 
 func (s *Server) currentAllowlist() *Allowlist {

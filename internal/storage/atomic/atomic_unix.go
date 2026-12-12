@@ -83,6 +83,31 @@ func openRegularNoFollowPlatform(path string) (*os.File, error) {
 	return f, nil
 }
 
+func verifyUnixOwner(path string, info fs.FileInfo) error {
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		uid := os.Geteuid()
+		if int(st.Uid) != uid && st.Uid != 0 {
+			return fmt.Errorf("%w: unsafe owner uid %d on %s (expected current uid %d or root)", ErrUnsafeTarget, st.Uid, path, uid)
+		}
+	}
+	return nil
+}
+
+func verifySafeConfigOpenFile(path string, f *os.File) error {
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: %s is not a regular file", ErrUnsafeTarget, path)
+	}
+	perm := info.Mode().Perm()
+	if perm&0o022 != 0 {
+		return fmt.Errorf("insecure permissions %04o on config file %s (must not be group/world writable)", perm, path)
+	}
+	return verifyUnixOwner(path, info)
+}
+
 func verifyPrivateOpenFile(path string, f *os.File) error {
 	info, err := f.Stat()
 	if err != nil {
@@ -99,13 +124,7 @@ func verifyPrivatePermissions(path string, info fs.FileInfo) error {
 	if perm&0o077 != 0 {
 		return fmt.Errorf("insecure permissions %04o on private file %s (must not be group/world accessible)", perm, path)
 	}
-	if st, ok := info.Sys().(*syscall.Stat_t); ok {
-		uid := os.Geteuid()
-		if int(st.Uid) != uid && st.Uid != 0 {
-			return fmt.Errorf("unsafe owner uid %d on private file %s (expected current uid %d or root)", st.Uid, path, uid)
-		}
-	}
-	return nil
+	return verifyUnixOwner(path, info)
 }
 
 func ensurePrivateDirPlatform(dir string) error {
@@ -131,17 +150,28 @@ func ensurePrivateDirPlatform(dir string) error {
 	if !info.IsDir() {
 		return fmt.Errorf("%w: %s is not a directory", ErrUnsafeTarget, dir)
 	}
-	if info.Mode().Perm()&0o077 != 0 {
-		f, oerr := os.OpenFile(dir, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
-		if oerr != nil {
-			return fmt.Errorf("open directory %s: %w", dir, oerr)
+	if err := verifyUnixOwner(dir, info); err != nil {
+		return err
+	}
+	f, oerr := os.OpenFile(dir, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if oerr != nil {
+		if errors.Is(oerr, syscall.ELOOP) {
+			return fmt.Errorf("%w: directory %s is a symlink", ErrUnsafeTarget, dir)
 		}
-		defer f.Close()
-		if fi, serr := f.Stat(); serr != nil {
-			return fmt.Errorf("stat directory %s: %w", dir, serr)
-		} else if !fi.IsDir() {
-			return fmt.Errorf("%w: %s is not a directory", ErrUnsafeTarget, dir)
-		}
+		return fmt.Errorf("open directory %s: %w", dir, oerr)
+	}
+	defer f.Close()
+	fi, serr := f.Stat()
+	if serr != nil {
+		return fmt.Errorf("stat directory %s: %w", dir, serr)
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("%w: %s is not a directory", ErrUnsafeTarget, dir)
+	}
+	if err := verifyUnixOwner(dir, fi); err != nil {
+		return err
+	}
+	if fi.Mode().Perm()&0o077 != 0 {
 		if cerr := f.Chmod(0o700); cerr != nil {
 			return fmt.Errorf("chmod directory %s: %w", dir, cerr)
 		}
@@ -162,6 +192,10 @@ func openPrivateAppendFilePlatform(path string) (*os.File, error) {
 	if !fi.Mode().IsRegular() {
 		_ = f.Close()
 		return nil, fmt.Errorf("%w: %s is not a regular file", ErrUnsafeTarget, path)
+	}
+	if err := verifyUnixOwner(path, fi); err != nil {
+		_ = f.Close()
+		return nil, err
 	}
 	if fi.Mode().Perm()&0o077 != 0 {
 		if err := f.Chmod(0o600); err != nil {

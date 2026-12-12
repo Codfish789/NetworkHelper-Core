@@ -157,9 +157,21 @@ const (
 	TLSKindReset   TLSErrorKind = "reset"
 	TLSKindTimeout TLSErrorKind = "timeout"
 	TLSKindCert    TLSErrorKind = "cert"
+	TLSKindAlert   TLSErrorKind = "alert"
 	TLSKindRefused TLSErrorKind = "refused"
 	TLSKindOther   TLSErrorKind = "other"
 )
+
+func isStrictSNIAlertMessage(errMsg string) bool {
+	low := strings.ToLower(errMsg)
+	return strings.Contains(low, "unrecognized name") ||
+		strings.Contains(low, "internal error") ||
+		strings.Contains(low, "handshake failure")
+}
+
+func isSNIRejectionError(res TLSResult) bool {
+	return res.Kind == TLSKindCert || res.Kind == TLSKindAlert || isStrictSNIAlertMessage(res.Error)
+}
 
 // TLSResult reports the outcome of a single TLS handshake verification.
 type TLSResult struct {
@@ -214,10 +226,10 @@ func VerifyTLSWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, port 
 			break
 		}
 		if rem <= 0 {
-			// If a prior anti-SNI attempt completed a real TLS handshake and only failed certificate
-			// hostname matching (e.g., Akamai default a248.e.akamai.net cert), the edge is alive and
-			// requires real SNI; do not starve the "real" attempt down to 0ms on high-RTT links.
-			if mode == "real" && last.Kind == TLSKindCert {
+			// If a prior anti-SNI attempt completed a real TLS exchange and failed only due to
+			// fallback cert mismatch or a strict-SNI TLS alert (e.g., Akamai unrecognized_name /
+			// internal_error), the edge is alive and requires real SNI; do not starve "real".
+			if mode == "real" && isSNIRejectionError(last) {
 				rem = min(timeout, 1500*time.Millisecond)
 			} else {
 				if last.Error == "" {
@@ -240,7 +252,7 @@ func VerifyTLSWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, port 
 				modeTimeout = 200 * time.Millisecond
 			}
 		}
-		if mode == "real" && last.Kind == TLSKindCert {
+		if mode == "real" && isSNIRejectionError(last) {
 			minReal := min(timeout, 1500*time.Millisecond)
 			if modeTimeout < minReal {
 				modeTimeout = minReal
@@ -261,9 +273,9 @@ func VerifyTLSWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, port 
 		}
 		last = res
 		// Under "auto", if decoy SNI ("random") completed TLS cleanly without DPI reset/timeout
-		// and returned a default fallback certificate (TLSKindCert), try "real" before "empty"
-		// so SNI-selected virtual-host CDNs (e.g. Akamai *.steamstatic.com) succeed immediately.
-		if autoMode && idx == 0 && mode == "random" && res.Kind == TLSKindCert && len(order) == 3 {
+		// and returned a default fallback cert or strict-SNI TLS alert, try "real" before "empty"
+		// so SNI-selected virtual-host CDNs (e.g. Akamai *.steampowered.com / *.steamstatic.com) succeed immediately.
+		if autoMode && idx == 0 && mode == "random" && isSNIRejectionError(res) && len(order) == 3 {
 			order = []string{"random", "real", "empty"}
 		}
 	}
@@ -381,6 +393,8 @@ func ClassifyTLSError(err error) TLSErrorKind {
 	switch {
 	case strings.Contains(msg, "certificate") || strings.Contains(msg, "x509"):
 		return TLSKindCert
+	case isStrictSNIAlertMessage(msg):
+		return TLSKindAlert
 	case strings.Contains(msg, "refused"):
 		return TLSKindRefused
 	case strings.Contains(msg, "reset") ||
@@ -442,6 +456,7 @@ func MeasureThroughputWithSNI(
 		defer lim.Release()
 	}
 
+	autoMode := false
 	modes := []string{"real"}
 	if useSNIEvasion {
 		switch strings.ToLower(strings.TrimSpace(sniMode)) {
@@ -452,6 +467,7 @@ func MeasureThroughputWithSNI(
 		case "real":
 			modes = []string{"real"}
 		default:
+			autoMode = true
 			modes = []string{"random", "empty", "real"}
 		}
 	}
@@ -459,7 +475,8 @@ func MeasureThroughputWithSNI(
 	pinnedAddr := net.JoinHostPort(cleanIP, strconv.Itoa(port))
 	deadline := time.Now().Add(budget)
 
-	for idx, mode := range modes {
+	for idx := 0; idx < len(modes); idx++ {
+		mode := modes[idx]
 		rem := time.Until(deadline)
 		if rem <= 0 || ctx.Err() != nil {
 			break
@@ -525,6 +542,12 @@ func MeasureThroughputWithSNI(
 		if err != nil {
 			tr.CloseIdleConnections()
 			cancel()
+			if autoMode && idx == 0 && mode == "random" && len(modes) == 3 {
+				kind := ClassifyTLSError(err)
+				if kind == TLSKindCert || kind == TLSKindAlert || isStrictSNIAlertMessage(err.Error()) {
+					modes = []string{"random", "real", "empty"}
+				}
+			}
 			continue
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 400 {

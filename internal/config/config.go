@@ -634,6 +634,8 @@ func normalize(c *v1.Config) {
 	}
 	if strings.TrimSpace(p.CloudflareSource) == "" {
 		p.CloudflareSource = d.Probe.CloudflareSource
+	} else if strings.EqualFold(strings.TrimSpace(p.CloudflareSource), "builtin") {
+		p.CloudflareSource = "builtin"
 	}
 	p.CloudflareCustomIPs = netprobe.SanitizeCustomIPs(p.CloudflareCustomIPs)
 	p.CDNCustomIPs = netprobe.SanitizeCDNCustomIPs(p.CDNCustomIPs)
@@ -850,9 +852,9 @@ func validateNormalized(c v1.Config) error {
 		return fmt.Errorf("hosts.loopbackIP %q must be a valid loopback IP", c.Hosts.LoopbackIP)
 	}
 
-	// Validate outbound URLs against SSRF (HTTPS required by default)
-	if strings.TrimSpace(c.Probe.CloudflareSource) != "" {
-		if _, err := netguard.ValidateOutboundURL(c.Probe.CloudflareSource, false); err != nil {
+	// Validate outbound URLs against SSRF (HTTPS required by default; "builtin" uses embedded pool only).
+	if cfSrc := strings.TrimSpace(c.Probe.CloudflareSource); cfSrc != "" && !strings.EqualFold(cfSrc, "builtin") {
+		if _, err := netguard.ValidateOutboundURL(cfSrc, false); err != nil {
 			return fmt.Errorf("invalid probe.cloudflareSource %q: %w", c.Probe.CloudflareSource, err)
 		}
 	}
@@ -1034,9 +1036,10 @@ func OpenStore(path string) (*Store, error) {
 const maxConfigFileBytes = 4 << 20 // 4 MiB strict read cap
 
 // LoadFile reads and prepares a YAML config file. Missing files return Default().
-// Symlinks, non-regular files, oversized files, and corrupt YAML fail closed with an error.
+// Symlinks, non-regular files, untrusted owners, group/world-writable files, oversized files,
+// insecure secret-bearing configs, and corrupt YAML fail closed with an error.
 func LoadFile(path string) (v1.Config, error) {
-	raw, err := atomic.ReadBoundedRegularFile(path, maxConfigFileBytes)
+	raw, err := atomic.ReadBoundedSafeConfigFile(path, maxConfigFileBytes)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return Default(), nil
@@ -1049,6 +1052,11 @@ func LoadFile(path string) (v1.Config, error) {
 	cfg := Default()
 	if err := yaml.Unmarshal(raw, &cfg); err != nil {
 		return v1.Config{}, fmt.Errorf("parse config %s: %w", path, err)
+	}
+	if strings.TrimSpace(cfg.Control.Secret) != "" {
+		if perr := atomic.CheckPrivateFile(path); perr != nil {
+			return v1.Config{}, fmt.Errorf("config %s contains control.secret with insecure permissions: %w", path, perr)
+		}
 	}
 	return Prepare(cfg)
 }

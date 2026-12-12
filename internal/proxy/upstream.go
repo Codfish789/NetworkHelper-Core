@@ -4,10 +4,13 @@ import (
 	"container/list"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -54,14 +57,19 @@ func (s *Server) transportForHost(gen *proxyGeneration, host, scheme string) *ht
 		IdleConnTimeout:       90 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second,
 		ForceAttemptHTTP2:     scheme == "https",
+		HTTP2: &http.HTTP2Config{
+			SendPingTimeout:  15 * time.Second,
+			PingTimeout:      5 * time.Second,
+			WriteByteTimeout: 15 * time.Second,
+		},
 		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
 			port := s.upstreamHTTPPort
 			if scheme == "https" {
 				port = s.upstreamPort
 			}
-			conn, upIP, err := s.dialUpstreamTCP(ctx, host, port)
+			conn, upIP, err := s.dialUpstreamTCPWithGen(gen, ctx, host, port, nil)
 			if err == nil && upIP != "" {
-				gen.lastHostIP.Store(host, upIP)
+				gen.setLastHostIP(host, upIP)
 			}
 			return conn, err
 		},
@@ -75,9 +83,33 @@ func (s *Server) transportForHost(gen *proxyGeneration, host, scheme string) *ht
 	return tr
 }
 
+// evictTransport removes a host's cached transport (closing dead/idle H2/H1 sockets immediately)
+// and places failedIP into a short-TTL cooldown so subsequent requests prioritize healthy backups.
+func (s *Server) evictTransport(gen *proxyGeneration, host, scheme, failedIP string) {
+	if gen == nil {
+		return
+	}
+	key := scheme + "|" + host
+	gen.transportMu.Lock()
+	if elem, ok := gen.transports[key]; ok {
+		if gen.transportLRU != nil {
+			gen.transportLRU.Remove(elem)
+		}
+		if entry, ok := elem.Value.(*transportCacheEntry); ok && entry.tr != nil {
+			entry.tr.CloseIdleConnections()
+		}
+		delete(gen.transports, key)
+	}
+	gen.transportMu.Unlock()
+	if failedIP != "" {
+		gen.markIPUnhealthy(failedIP, unhealthyIPCooldown)
+	}
+}
+
 const (
-	primaryDialHeadStart  = 80 * time.Millisecond
-	fallbackDialStepDelay = 60 * time.Millisecond
+	primaryDialHeadStart        = 80 * time.Millisecond
+	fallbackDialStepDelay       = 60 * time.Millisecond
+	upstreamTLSHandshakeTimeout = 5 * time.Second
 )
 
 func (s *Server) dialUpstreamTCP(ctx context.Context, domain string, port int) (net.Conn, string, error) {
@@ -85,6 +117,10 @@ func (s *Server) dialUpstreamTCP(ctx context.Context, domain string, port int) (
 }
 
 func (s *Server) dialUpstreamTCPExcluding(ctx context.Context, domain string, port int, exclude map[string]bool) (net.Conn, string, error) {
+	return s.dialUpstreamTCPWithGen(s.activeGeneration(), ctx, domain, port, exclude)
+}
+
+func (s *Server) dialUpstreamTCPWithGen(gen *proxyGeneration, ctx context.Context, domain string, port int, exclude map[string]bool) (net.Conn, string, error) {
 	rawIPs, err := s.resolveUpstreamIPs(ctx, domain)
 	if err != nil {
 		return nil, "", fmt.Errorf("no upstream candidates for %s: %w", domain, err)
@@ -118,6 +154,22 @@ func (s *Server) dialUpstreamTCPExcluding(ctx context.Context, domain string, po
 		}
 		if len(filtered) > 0 {
 			ips = filtered
+		}
+	}
+	// Demote IPs currently in unhealthy cooldown to the back of the candidate list (never drop
+	// them completely so fallback still succeeds if all candidates are temporarily cooled down).
+	if gen != nil && len(ips) > 1 {
+		healthy := make([]string, 0, len(ips))
+		cooled := make([]string, 0, len(ips))
+		for _, ip := range ips {
+			if gen.isIPUnhealthy(ip) {
+				cooled = append(cooled, ip)
+			} else {
+				healthy = append(healthy, ip)
+			}
+		}
+		if len(healthy) > 0 && len(cooled) > 0 {
+			ips = append(healthy, cooled...)
 		}
 	}
 	if len(ips) > 8 {
@@ -242,26 +294,47 @@ func (s *Server) dialUpstreamTCPExcluding(ctx context.Context, domain string, po
 	return nil, "", fmt.Errorf("all %d upstream IPs failed for %s: %w", len(ips), domain, lastErr)
 }
 
+func isSNIOrCertRejection(err error) bool {
+	if err == nil {
+		return false
+	}
+	var uaErr x509.UnknownAuthorityError
+	var hnErr x509.HostnameError
+	var ciErr x509.CertificateInvalidError
+	if errors.As(err, &uaErr) || errors.As(err, &hnErr) || errors.As(err, &ciErr) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unrecognized name") ||
+		strings.Contains(msg, "internal error") ||
+		strings.Contains(msg, "handshake failure") ||
+		strings.Contains(msg, "certificate") ||
+		strings.Contains(msg, "x509")
+}
+
 func (s *Server) dialUpstreamTLSInfo(gen *proxyGeneration, ctx context.Context, domain string, port int, nextProtos []string) (net.Conn, string, string, error) {
 	start := time.Now()
 	modes := gen.sniStrategy.AttemptOrder(domain)
+	autoMode := strings.EqualFold(strings.TrimSpace(gen.sniMode), "auto") || strings.TrimSpace(gen.sniMode) == ""
 	// When a single fixed SNI mode is configured (e.g. "empty" or "random"), allow trying a second
 	// candidate IP if the first IP accepted synthetic local TCP but failed TLS handshake.
-	attemptModes := modes
-	if len(modes) == 1 {
+	singleMode := len(modes) == 1
+	attemptModes := append([]string(nil), modes...)
+	if singleMode {
 		attemptModes = []string{modes[0], modes[0]}
 	}
 	failedIPs := make(map[string]bool)
 	var lastErr error
 	var lastIP string
-	for idx, mode := range attemptModes {
+	for idx := 0; idx < len(attemptModes); idx++ {
+		mode := attemptModes[idx]
 		// Avoid duplicating a second attempt against the exact same IP in single-mode retry.
-		if len(modes) == 1 && idx > 0 {
+		if singleMode && idx > 0 {
 			if ips, rerr := s.resolveUpstreamIPs(ctx, domain); rerr != nil || len(ips) <= len(failedIPs) {
 				break
 			}
 		}
-		rawConn, upIP, err := s.dialUpstreamTCPExcluding(ctx, domain, port, failedIPs)
+		rawConn, upIP, err := s.dialUpstreamTCPWithGen(gen, ctx, domain, port, failedIPs)
 		if err != nil {
 			s.emitLog("warn", fmt.Sprintf("Upstream TCP dial failed for %s", domain), map[string]any{
 				"host":       domain,
@@ -275,12 +348,12 @@ func (s *Server) dialUpstreamTLSInfo(gen *proxyGeneration, ctx context.Context, 
 		lastIP = upIP
 		tlsCfg := gen.sniStrategy.BuildTLSConfig(domain, mode, nextProtos)
 		tlsConn := tls.Client(rawConn, tlsCfg)
-		hsCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		hsCtx, cancel := context.WithTimeout(ctx, upstreamTLSHandshakeTimeout)
 		err = tlsConn.HandshakeContext(hsCtx)
 		cancel()
 		if err == nil {
 			gen.sniStrategy.RecordSuccess(domain, mode)
-			gen.lastHostIP.Store(domain, upIP)
+			gen.setLastHostIP(domain, upIP)
 			s.emitLog("debug", fmt.Sprintf("Upstream TLS handshake succeeded for %s", domain), map[string]any{
 				"host":       domain,
 				"upstream":   upIP,
@@ -291,8 +364,33 @@ func (s *Server) dialUpstreamTLSInfo(gen *proxyGeneration, ctx context.Context, 
 			return tlsConn, upIP, mode, nil
 		}
 		_ = rawConn.Close()
-		failedIPs[upIP] = true
 		lastErr = err
+
+		sniReject := isSNIOrCertRejection(err)
+		if !singleMode && mode != "real" && sniReject {
+			// The upstream IP completed a real TLS exchange and merely rejected decoy/empty SNI
+			// (e.g., Akamai default cert or TLS unrecognized_name/internal_error alert). Do NOT
+			// burn this healthy IP in failedIPs; promote "real" ahead of the remaining decoy mode.
+			if autoMode && idx == 0 && len(attemptModes) == 3 && attemptModes[2] == "real" {
+				attemptModes[1], attemptModes[2] = attemptModes[2], attemptModes[1]
+			} else if autoMode && len(attemptModes) < 4 {
+				hasRealAhead := false
+				for _, remMode := range attemptModes[idx+1:] {
+					if remMode == "real" {
+						hasRealAhead = true
+						break
+					}
+				}
+				if !hasRealAhead {
+					attemptModes = append(attemptModes, "real")
+				}
+			}
+			continue
+		}
+		failedIPs[upIP] = true
+		if !sniReject {
+			gen.markIPUnhealthy(upIP, unhealthyIPCooldown)
+		}
 	}
 	gen.sniStrategy.RecordFailure(domain)
 	s.emitLog("warn", fmt.Sprintf("Upstream TLS handshake failed for %s", domain), map[string]any{

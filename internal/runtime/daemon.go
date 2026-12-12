@@ -108,6 +108,14 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 	if opts.Mode == "" {
 		opts.Mode = "user"
 	}
+	if opts.Mode == "service" {
+		for _, name := range []string{"config.yaml", "rules.yaml", "subscriptions.yaml"} {
+			p := filepath.Join(opts.DataDir, name)
+			if cerr := atomicfs.CheckPrivateFile(p); cerr != nil && !os.IsNotExist(cerr) {
+				return nil, fmt.Errorf("unsafe %s in service mode: %w", name, cerr)
+			}
+		}
+	}
 
 	cfgStore, err := config.OpenStore(filepath.Join(opts.DataDir, "config.yaml"))
 	if err != nil {
@@ -454,9 +462,27 @@ func (d *Daemon) CandidatesForDomain(ctx context.Context, domain string) ([]stri
 }
 
 func (d *Daemon) setOptimizedUpstreams(m map[string][]string) {
+	next := cloneUpstreamsMap(m)
 	d.snapMu.Lock()
-	d.optimizedUpstreams = cloneUpstreamsMap(m)
+	changed := !upstreamsMapsEqual(d.optimizedUpstreams, next)
+	d.optimizedUpstreams = next
 	d.snapMu.Unlock()
+	if changed && d.proxySrv != nil {
+		d.proxySrv.CloseIdleUpstreams()
+	}
+}
+
+func upstreamsMapsEqual(a, b map[string][]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		vb, ok := b[k]
+		if !ok || !equalStringSlices(va, vb) {
+			return false
+		}
+	}
+	return true
 }
 
 func cloneUpstreamsMap(in map[string][]string) map[string][]string {
@@ -470,8 +496,29 @@ func cloneUpstreamsMap(in map[string][]string) map[string][]string {
 	return out
 }
 
-func (d *Daemon) rebuildRuntimeSnapshot() {
-	cfg, _ := d.cfgStore.Snapshot()
+func dnsConfigChanged(a, b v1.Config) bool {
+	if a.FallbackToSystem != b.FallbackToSystem ||
+		a.Probe.ResolveConcurrency != b.Probe.ResolveConcurrency ||
+		a.Probe.ResolveTimeoutMs != b.Probe.ResolveTimeoutMs ||
+		a.Probe.ResolveEarlyExitMs != b.Probe.ResolveEarlyExitMs ||
+		len(a.Resolvers) != len(b.Resolvers) {
+		return true
+	}
+	for i := range a.Resolvers {
+		ra, rb := a.Resolvers[i], b.Resolvers[i]
+		if ra.Type != rb.Type || ra.Address != rb.Address || ra.ServerName != rb.ServerName || ra.Name != rb.Name {
+			return true
+		}
+		enA := ra.Enabled == nil || *ra.Enabled
+		enB := rb.Enabled == nil || *rb.Enabled
+		if enA != enB {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *Daemon) buildDNSResolvers(cfg v1.Config) (*resolver.Cascade, *resolver.Cascade) {
 	cas := resolver.NewCascade(resolver.Options{
 		Resolvers:        cfg.Resolvers,
 		FallbackToSystem: cfg.FallbackToSystem,
@@ -486,6 +533,12 @@ func (d *Daemon) rebuildRuntimeSnapshot() {
 		NodeTimeout:      2500 * time.Millisecond,
 		EarlyExit:        800 * time.Millisecond,
 	})
+	return cas, directCas
+}
+
+func (d *Daemon) rebuildRuntimeSnapshot() {
+	cfg, _ := d.cfgStore.Snapshot()
+	cas, directCas := d.buildDNSResolvers(cfg)
 	lim := netprobe.NewLimiter(cfg.Probe.Concurrency)
 
 	d.snapMu.Lock()
@@ -497,10 +550,49 @@ func (d *Daemon) rebuildRuntimeSnapshot() {
 	d.snapMu.Unlock()
 
 	if oldCascade != nil {
-		oldCascade.Close()
+		oldCascade.CloseIdle()
 	}
 	if oldDirect != nil {
-		oldDirect.Close()
+		oldDirect.CloseIdle()
+	}
+}
+
+// reconcileRuntimeSnapshot selectively rebuilds only the DNS cascades or probe limiter
+// affected by a live config update, releasing idle sockets on replaced cascades without
+// aborting in-flight proxy DNS lookups.
+func (d *Daemon) reconcileRuntimeSnapshot(before, updated v1.Config) {
+	needDNS := dnsConfigChanged(before, updated)
+	needLim := before.Probe.Concurrency != updated.Probe.Concurrency
+	if !needDNS && !needLim {
+		return
+	}
+	var cas, directCas *resolver.Cascade
+	if needDNS {
+		cas, directCas = d.buildDNSResolvers(updated)
+	}
+	var lim *netprobe.Limiter
+	if needLim {
+		lim = netprobe.NewLimiter(updated.Probe.Concurrency)
+	}
+
+	d.snapMu.Lock()
+	var oldCascade, oldDirect *resolver.Cascade
+	if needDNS {
+		oldCascade = d.dnsCascade
+		oldDirect = d.directIPCascade
+		d.dnsCascade = cas
+		d.directIPCascade = directCas
+	}
+	if needLim {
+		d.limiter = lim
+	}
+	d.snapMu.Unlock()
+
+	if oldCascade != nil {
+		oldCascade.CloseIdle()
+	}
+	if oldDirect != nil {
+		oldDirect.CloseIdle()
 	}
 }
 
@@ -603,6 +695,10 @@ func (d *Daemon) RuleStore() *catalog.Store               { return d.ruleStore }
 // Info returns Core metadata and host capabilities.
 func (d *Daemon) Info() v1.CoreInfo {
 	cfg, _ := d.cfgStore.Snapshot()
+	return d.infoWithHostsWritable(cfg, d.hostsMgr.CanWrite() == nil)
+}
+
+func (d *Daemon) infoWithHostsWritable(cfg v1.Config, hostsWritable bool) v1.CoreInfo {
 	caDir, _ := resolveEffectiveCA(d.mode, d.dataDir, cfg)
 	return v1.CoreInfo{
 		Version:            buildinfo.Version,
@@ -618,7 +714,7 @@ func (d *Daemon) Info() v1.CoreInfo {
 		StartedAt:          d.startedAt,
 		Mode:               d.mode,
 		Capabilities: v1.Capabilities{
-			HostsWritable:   d.hostsMgr.CanWrite() == nil,
+			HostsWritable:   hostsWritable,
 			ProxySupported:  true,
 			CATrustManage:   runtime.GOOS == "windows" || runtime.GOOS == "linux" || runtime.GOOS == "darwin",
 			RedirectSupport: runtime.GOOS == "linux",
@@ -661,9 +757,10 @@ func (d *Daemon) Snapshot(ctx context.Context) v1.Snapshot {
 	lastApplied := d.lastAppliedAt
 	d.snapMu.RUnlock()
 
+	hostsStatus := d.hostsMgr.Inspect(cfg.Hosts)
 	caDir, proxyCfg := resolveEffectiveCA(d.mode, d.dataDir, cfg)
 	return v1.Snapshot{
-		Info:              d.Info(),
+		Info:              d.infoWithHostsWritable(cfg, hostsStatus.Writable),
 		ActiveLocale:      string(i18n.Resolve(cfg.Language, "", "")),
 		Modes:             config.ModeStatus(cfg.Modes),
 		ConfigVersion:     cfgVer,
@@ -672,7 +769,7 @@ func (d *Daemon) Snapshot(ctx context.Context) v1.Snapshot {
 		Config:            cfg,
 		Rules:             rules,
 		Groups:            groups,
-		Hosts:             d.hostsMgr.Inspect(cfg.Hosts),
+		Hosts:             hostsStatus,
 		Proxy:             d.proxySrv.Status(),
 		CA:                proxy.InspectCA(ctx, caDir, proxyCfg),
 		Redirect:          d.checkRedirectStatus(ctx, cfg),
@@ -929,7 +1026,7 @@ func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v
 		return v1.ConfigResponse{}, v1.NewAPIError(v1.ErrCodeValidationFailed, err.Error(), false, nil)
 	}
 
-	d.rebuildRuntimeSnapshot()
+	d.reconcileRuntimeSnapshot(before, updated)
 	d.planner.InvalidateAll()
 	var changedCDNProviders []string
 	for _, pid := range netprobe.CDNProviderOrder() {
@@ -957,7 +1054,7 @@ func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v
 							"error":   rbErr.Error(),
 						})
 					}
-					d.rebuildRuntimeSnapshot()
+					d.reconcileRuntimeSnapshot(updated, before)
 					d.SyncProxyAllowlist()
 					d.auditLog.Record("config.patch", "api", "error", fmt.Sprintf("proxy auto-start failed: %v", perr), nil)
 					return v1.ConfigResponse{}, v1.NewAPIError(v1.ErrCodeProxyNotReady, fmt.Sprintf("failed to start SNI Proxy for SNI Guard: %v", perr), false, nil)
@@ -977,7 +1074,7 @@ func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v
 						"error":   rbErr.Error(),
 					})
 				}
-				d.rebuildRuntimeSnapshot()
+				d.reconcileRuntimeSnapshot(updated, before)
 				if !d.proxySrv.Status().Running {
 					if rerr := d.StartProxy(); rerr != nil {
 						d.logs.Error("proxy", fmt.Sprintf("Failed to restore previous SNI Proxy listener after rollback: %v", rerr), map[string]any{
@@ -1029,17 +1126,54 @@ func (d *Daemon) cachedResultsByRuleID() map[string]v1.RuleProbeResult {
 	return m
 }
 
-func (d *Daemon) mergeLastResults(fresh []v1.RuleProbeResult) {
+func (d *Daemon) mergeLastResults(fresh []v1.RuleProbeResult, withSpeed, background bool) {
+	allRules, _, _ := d.ruleStore.Snapshot()
+	validRuleIDs := make(map[string]bool, len(allRules))
+	for _, r := range allRules {
+		validRuleIDs[r.ID] = true
+	}
+
 	d.snapMu.Lock()
 	defer d.snapMu.Unlock()
 	byID := make(map[string]v1.RuleProbeResult, len(d.lastResults)+len(fresh))
 	order := make([]string, 0, len(d.lastResults)+len(fresh))
 	for _, r := range d.lastResults {
+		if !validRuleIDs[r.RuleID] {
+			continue
+		}
 		byID[r.RuleID] = r
 		order = append(order, r.RuleID)
 	}
 	for _, r := range fresh {
-		if _, exists := byID[r.RuleID]; !exists {
+		if !validRuleIDs[r.RuleID] {
+			continue
+		}
+		prev, exists := byID[r.RuleID]
+		prevHealthy := exists && (prev.Status == "ok" || prev.Status == "reused")
+		if background && prevHealthy && (r.Status == "no_candidate" || r.Status == "failed") {
+			// Preserve previously verified healthy probe results during transient background outages.
+			continue
+		}
+		if !withSpeed && prevHealthy && r.Status == "ok" && prev.SpeedKBps > 0 && r.SpeedKBps == 0 &&
+			r.SelectedIP == prev.SelectedIP && r.SelectedIPv6 == prev.SelectedIPv6 {
+			r.SpeedKBps = prev.SpeedKBps
+			if len(r.Selections) > 0 && len(prev.Selections) > 0 {
+				prevSelByDom := make(map[string]v1.DomainSelection, len(prev.Selections))
+				for _, ps := range prev.Selections {
+					prevSelByDom[strings.ToLower(ps.Domain)] = ps
+				}
+				sels := append([]v1.DomainSelection(nil), r.Selections...)
+				for i := range sels {
+					if ps, ok := prevSelByDom[strings.ToLower(sels[i].Domain)]; ok &&
+						ps.SpeedKBps > 0 && sels[i].SpeedKBps == 0 &&
+						sels[i].IPv4 == ps.IPv4 && sels[i].IPv6 == ps.IPv6 {
+						sels[i].SpeedKBps = ps.SpeedKBps
+					}
+				}
+				r.Selections = sels
+			}
+		}
+		if !exists {
 			order = append(order, r.RuleID)
 		}
 		byID[r.RuleID] = r

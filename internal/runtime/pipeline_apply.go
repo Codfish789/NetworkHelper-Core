@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/Codfish789/NetworkHelper-Core/internal/config"
 	"github.com/Codfish789/NetworkHelper-Core/internal/hosts"
+	"github.com/Codfish789/NetworkHelper-Core/internal/netprobe"
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
 )
 
@@ -662,19 +665,69 @@ func loopbackEntriesForRules(selected []v1.Rule, loopbackIP string) []v1.HostsEn
 	return entries
 }
 
+const maxOptimizedUpstreamsPerDomain = 4
+
 func optimizedUpstreamsFromResults(results []v1.RuleProbeResult) map[string][]string {
 	out := make(map[string][]string)
 	for _, r := range results {
 		for _, sel := range r.Selections {
-			var ips []string
-			if sel.IPv4 != "" {
-				ips = append(ips, sel.IPv4)
+			dom := strings.ToLower(strings.TrimSpace(sel.Domain))
+			if dom == "" {
+				continue
 			}
-			if sel.IPv6 != "" {
-				ips = append(ips, sel.IPv6)
+			seen := make(map[string]bool, maxOptimizedUpstreamsPerDomain)
+			ips := make([]string, 0, maxOptimizedUpstreamsPerDomain)
+			addIP := func(ip string) {
+				ip = strings.TrimSpace(ip)
+				if ip == "" || seen[ip] || len(ips) >= maxOptimizedUpstreamsPerDomain {
+					return
+				}
+				seen[ip] = true
+				ips = append(ips, ip)
 			}
+			addIP(sel.IPv4)
+			addIP(sel.IPv6)
+
+			// Retain up to 4 verified TLS-valid candidate IPs per domain (sorted by composite
+			// Score / effective latency) so both the proxy and health checks have healthy backups.
+			if len(ips) < maxOptimizedUpstreamsPerDomain && len(r.Candidates) > 0 {
+				var extras []v1.CandidateMetric
+				for _, c := range r.Candidates {
+					if !c.TCPReachable || seen[c.IP] {
+						continue
+					}
+					if c.DomainTLSValid != nil {
+						if !c.DomainTLSValid[sel.Domain] && !c.DomainTLSValid[dom] {
+							continue
+						}
+					} else if c.TLSChecked && !c.TLSValid {
+						continue
+					}
+					extras = append(extras, c)
+				}
+				sort.SliceStable(extras, func(i, j int) bool {
+					si, sj := extras[i].Score, extras[j].Score
+					validScoreI := si > 0 && !math.IsNaN(si) && !math.IsInf(si, 0)
+					validScoreJ := sj > 0 && !math.IsNaN(sj) && !math.IsInf(sj, 0)
+					if validScoreI && validScoreJ && si != sj {
+						return si < sj
+					}
+					li, lj := netprobe.EffectiveLatencyMs(extras[i]), netprobe.EffectiveLatencyMs(extras[j])
+					if li != lj {
+						return li < lj
+					}
+					return extras[i].IP < extras[j].IP
+				})
+				for _, c := range extras {
+					addIP(c.IP)
+					if len(ips) >= maxOptimizedUpstreamsPerDomain {
+						break
+					}
+				}
+			}
+
 			if len(ips) > 0 {
-				out[strings.ToLower(sel.Domain)] = ips
+				out[dom] = ips
 			}
 		}
 	}
@@ -725,8 +778,12 @@ func (d *Daemon) mergeOptimizedUpstreams(activeEntries []v1.HostsEntry, fresh ma
 			merged[strings.ToLower(strings.TrimSpace(dom))] = append([]string(nil), ips...)
 		}
 	}
+	changed := !upstreamsMapsEqual(d.optimizedUpstreams, merged)
 	d.optimizedUpstreams = merged
 	d.snapMu.Unlock()
+	if changed && d.proxySrv != nil {
+		d.proxySrv.CloseIdleUpstreams()
+	}
 }
 
 func mergeSubsetEntries(existing []v1.HostsEntry, selected []v1.Rule, fresh []v1.HostsEntry) []v1.HostsEntry {

@@ -120,7 +120,18 @@ func TestCanWriteChecksParentDirAndCleansProbeFile(t *testing.T) {
 	}
 	for _, e := range entries {
 		if strings.HasPrefix(e.Name(), ".nh-write-probe-") {
-			t.Fatalf("CORE-L7: CanWrite left temp probe file behind: %s", e.Name())
+			t.Fatalf("CanWrite left temp probe file behind: %s", e.Name())
 		}
+	}
+	if len(entries) != 1 || entries[0].Name() != "hosts" {
+		t.Fatalf("expected non-mutating CanWrite to leave directory untouched with only hosts, got %d entries", len(entries))
+	}
+	// Missing hosts file must fail closed.
+	if err := NewManager(filepath.Join(dir, "missing-hosts"), dir).CanWrite(); err == nil {
+		t.Fatal("expected CanWrite to fail on missing hosts file")
+	}
+	// Directory path must fail closed.
+	if err := NewManager(dir, dir).CanWrite(); err == nil {
+		t.Fatal("expected CanWrite to reject directory target")
 	}
 }

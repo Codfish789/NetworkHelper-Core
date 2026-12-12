@@ -196,7 +196,7 @@ func decodeName(pkt []byte, offset int) (string, int, error) {
 				return "", 0, fmt.Errorf("%w: truncated compression pointer", ErrMalformedPacket)
 			}
 			ptr := int(binary.BigEndian.Uint16(pkt[cur:cur+2]) & 0x3FFF)
-			if ptr >= len(pkt) {
+			if ptr < headerLen || ptr >= len(pkt) {
 				return "", 0, fmt.Errorf("%w: pointer out of bounds", ErrMalformedPacket)
 			}
 			if ptr >= cur {
@@ -247,7 +247,7 @@ func skipName(pkt []byte, offset int) (int, error) {
 				return 0, fmt.Errorf("%w: truncated compression pointer", ErrMalformedPacket)
 			}
 			ptr := int(binary.BigEndian.Uint16(pkt[offset:offset+2]) & 0x3FFF)
-			if ptr >= len(pkt) {
+			if ptr < headerLen || ptr >= len(pkt) {
 				return 0, fmt.Errorf("%w: pointer out of bounds", ErrMalformedPacket)
 			}
 			if ptr >= offset {
@@ -275,7 +275,7 @@ func verifyPointerTarget(pkt []byte, offset int, jumps, totalWireBytes, labelCou
 		if jumps > maxPtrJumps {
 			return ErrCompressionLoop
 		}
-		if offset >= len(pkt) {
+		if offset < headerLen || offset >= len(pkt) {
 			return fmt.Errorf("%w: pointer target out of bounds", ErrMalformedPacket)
 		}
 		length := pkt[offset]
@@ -290,7 +290,7 @@ func verifyPointerTarget(pkt []byte, offset int, jumps, totalWireBytes, labelCou
 				return fmt.Errorf("%w: truncated nested pointer", ErrMalformedPacket)
 			}
 			nextPtr := int(binary.BigEndian.Uint16(pkt[offset:offset+2]) & 0x3FFF)
-			if nextPtr >= len(pkt) {
+			if nextPtr < headerLen || nextPtr >= len(pkt) {
 				return fmt.Errorf("%w: pointer target out of bounds", ErrMalformedPacket)
 			}
 			if nextPtr >= offset {

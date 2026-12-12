@@ -374,7 +374,7 @@ func (u *IPUpdater) executeAttempt(ctx context.Context, reason string, spacing t
 	} else if ipCfg.ProbeOnUpdate {
 		allRules, _, _ := u.daemon.ruleStore.Snapshot()
 		if len(filterRules(allRules, nil)) > 0 {
-			results, perr := u.daemon.EvaluateRules(ctx, nil, true, false, nil)
+			results, perr := u.daemon.evaluateRulesBackground(ctx, nil, true, false, nil)
 			if perr != nil {
 				opErr = perr
 				detailParts = append(detailParts, "probe failed: "+perr.Error())

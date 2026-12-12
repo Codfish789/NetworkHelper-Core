@@ -222,10 +222,19 @@ func (s *Server) serveHTTP1OverConn(gen *proxyGeneration, conn net.Conn, br *buf
 			}
 		}
 
-		// WebSocket upgrade: require BOTH Connection: upgrade AND Upgrade: websocket,
-		// and verify upstream actually returns HTTP 101 before raw bridging.
-		if hasConnectionToken(req.Header, "upgrade") && strings.EqualFold(strings.TrimSpace(req.Header.Get("Upgrade")), "websocket") {
+		// WebSocket upgrade: require GET, HTTP/1.1+, zero body, BOTH Connection: upgrade AND Upgrade: websocket,
+		// and verify upstream actually returns HTTP 101 Switching Protocols with WebSocket upgrade headers.
+		wantsWSUpgrade := strings.EqualFold(strings.TrimSpace(req.Header.Get("Upgrade")), "websocket")
+		if hasConnectionToken(req.Header, "upgrade") && wantsWSUpgrade {
+			if req.Method != http.MethodGet || !req.ProtoAtLeast(1, 1) || req.ContentLength > 0 || len(req.TransferEncoding) > 0 {
+				_, _ = io.WriteString(conn, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+				return
+			}
 			s.proxyUpgrade(gen, conn, br, req, host, scheme)
+			return
+		}
+		if wantsWSUpgrade && (req.Method != http.MethodGet || !req.ProtoAtLeast(1, 1) || req.ContentLength > 0 || len(req.TransferEncoding) > 0) {
+			_, _ = io.WriteString(conn, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
 			return
 		}
 
@@ -252,10 +261,13 @@ func (s *Server) serveHTTP1OverConn(gen *proxyGeneration, conn net.Conn, br *buf
 		reqStart := time.Now()
 		resp, err := tr.RoundTrip(outReq)
 		if err != nil {
+			failedIP := gen.getLastHostIP(host)
+			s.evictTransport(gen, host, scheme, failedIP)
 			s.setLastError(fmt.Sprintf("upstream %s %s: %v", scheme, host, err))
 			s.emitLog("warn", fmt.Sprintf("Upstream %s request failed for %s", scheme, host), map[string]any{
 				"host":       host,
 				"scheme":     scheme,
+				"upstream":   failedIP,
 				"sniMode":    gen.sniMode,
 				"outcome":    "upstream_error",
 				"durationMs": time.Since(reqStart).Milliseconds(),
@@ -265,10 +277,7 @@ func (s *Server) serveHTTP1OverConn(gen *proxyGeneration, conn net.Conn, br *buf
 			return
 		}
 
-		upstreamIP := ""
-		if v, ok := gen.lastHostIP.Load(host); ok {
-			upstreamIP, _ = v.(string)
-		}
+		upstreamIP := gen.getLastHostIP(host)
 		s.emitLog("debug", fmt.Sprintf("Proxied %s %s -> %d", req.Method, host, resp.StatusCode), map[string]any{
 			"host":       host,
 			"method":     req.Method,
@@ -283,12 +292,22 @@ func (s *Server) serveHTTP1OverConn(gen *proxyGeneration, conn net.Conn, br *buf
 		// Check upstream Connection: close BEFORE stripping hop-by-hop headers.
 		respWantsClose := resp.Close || hasConnectionToken(resp.Header, "close")
 		stripHopByHopHeaders(resp.Header)
-		// Normalize HTTP/2 upstream status line strictly back to HTTP/1.1 for h1 client compatibility.
+		// Normalize HTTP/2 upstream status line back to HTTP/1.1 (or HTTP/1.0 for HTTP/1.0 clients).
 		resp.Proto = "HTTP/1.1"
 		resp.ProtoMajor = 1
 		resp.ProtoMinor = 1
 
 		closeAfter := req.Close || respWantsClose || hasConnectionToken(req.Header, "close")
+		if !req.ProtoAtLeast(1, 1) {
+			resp.Proto = "HTTP/1.0"
+			resp.ProtoMajor = 1
+			resp.ProtoMinor = 0
+			if len(resp.TransferEncoding) > 0 {
+				resp.TransferEncoding = nil
+				resp.ContentLength = -1
+			}
+			closeAfter = true
+		}
 		// EOF-delimited body (no Content-Length and no chunking) requires closing connection after write.
 		if resp.ContentLength < 0 && len(resp.TransferEncoding) == 0 {
 			closeAfter = true
@@ -336,7 +355,8 @@ func (s *Server) proxyUpgrade(gen *proxyGeneration, client net.Conn, br *bufio.R
 	trackedUp, closeUp := s.trackUpstream(gen, upConn)
 	defer closeUp()
 
-	// Normalize request target strictly to origin-form and strip proxy auth headers before forwarding upgrade.
+	// Normalize request target strictly to origin-form and strip hop-by-hop headers
+	// while preserving Connection: Upgrade, Upgrade: websocket, and Sec-WebSocket-* headers.
 	outReq := req.Clone(gen.ctx)
 	outReq.RequestURI = ""
 	if outReq.URL != nil {
@@ -349,9 +369,7 @@ func (s *Server) proxyUpgrade(gen *proxyGeneration, client net.Conn, br *bufio.R
 		}
 	}
 	outReq.Host = host
-	outReq.Header.Del("Proxy-Authorization")
-	outReq.Header.Del("Proxy-Authenticate")
-	outReq.Header.Del("Proxy-Connection")
+	stripUpgradeHopByHopHeaders(outReq.Header)
 
 	_ = trackedUp.SetWriteDeadline(time.Now().Add(httpHeaderReadBudget))
 	wErr := outReq.Write(trackedUp)
@@ -361,11 +379,10 @@ func (s *Server) proxyUpgrade(gen *proxyGeneration, client net.Conn, br *bufio.R
 		return
 	}
 
-	// Read and validate upstream's HTTP response status line before switching to raw byte bridging.
-	// If upstream does not respond 101 Switching Protocols, forward the response and close immediately.
+	// Read upstream response headers through a strict bounded reader before switching to raw bridging.
 	upBR := bufio.NewReaderSize(trackedUp, 16*1024)
 	_ = trackedUp.SetReadDeadline(time.Now().Add(httpHeaderReadBudget))
-	resp, rErr := http.ReadResponse(upBR, outReq)
+	resp, rErr := ReadBoundedHTTPResponse(upBR, outReq)
 	_ = trackedUp.SetReadDeadline(time.Time{})
 	if rErr != nil {
 		_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
@@ -373,12 +390,19 @@ func (s *Server) proxyUpgrade(gen *proxyGeneration, client net.Conn, br *bufio.R
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusSwitchingProtocols {
+	if resp.StatusCode != http.StatusSwitchingProtocols ||
+		!hasConnectionToken(resp.Header, "upgrade") ||
+		!strings.EqualFold(strings.TrimSpace(resp.Header.Get("Upgrade")), "websocket") {
+		if resp.StatusCode == http.StatusSwitchingProtocols {
+			_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+			return
+		}
+		stripHopByHopHeaders(resp.Header)
 		resp.Close = true
 		_ = resp.Write(client)
 		return
 	}
-	// Forward the 101 response headers cleanly, then raw-bridge the upgraded WebSocket stream.
+	// Forward the validated 101 response headers cleanly, then raw-bridge the upgraded WebSocket stream.
 	if err := resp.Write(client); err != nil {
 		return
 	}
@@ -418,6 +442,35 @@ func stripHopByHopHeaders(h http.Header) {
 	for _, hdr := range hopByHopHeaders {
 		h.Del(hdr)
 	}
+}
+
+func stripUpgradeHopByHopHeaders(h http.Header) {
+	if h == nil {
+		return
+	}
+	for _, connVal := range h.Values("Connection") {
+		for _, field := range strings.Split(connVal, ",") {
+			f := strings.TrimSpace(field)
+			if f == "" || strings.EqualFold(f, "upgrade") {
+				continue
+			}
+			h.Del(f)
+		}
+	}
+	for _, hdr := range []string{
+		"Proxy-Connection",
+		"Keep-Alive",
+		"Proxy-Authenticate",
+		"Proxy-Authorization",
+		"Te",
+		"Trailer",
+		"Transfer-Encoding",
+		"Expect",
+	} {
+		h.Del(hdr)
+	}
+	h.Set("Connection", "Upgrade")
+	h.Set("Upgrade", "websocket")
 }
 
 func cleanHost(hostport string) string {

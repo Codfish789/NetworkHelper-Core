@@ -592,17 +592,21 @@ func (c *LeafCertCache) signLeaf(host string) (*tls.Certificate, time.Time, erro
 	if !c.ca.Cert.NotAfter.IsZero() && exp.After(c.ca.Cert.NotAfter) {
 		exp = c.ca.Cert.NotAfter
 	}
+	subj := pkix.Name{
+		Organization: []string{"NetworkHelper Local Proxy"},
+	}
+	// RFC 5280 caps CommonName at 64 octets; DNSNames carries any valid hostname up to 253 bytes.
+	if len(host) <= 64 {
+		subj.CommonName = host
+	}
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
-		Subject: pkix.Name{
-			CommonName:   host,
-			Organization: []string{"NetworkHelper Local Proxy"},
-		},
-		NotBefore:   now.Add(-10 * time.Minute),
-		NotAfter:    exp,
-		KeyUsage:    x509.KeyUsageDigitalSignature,
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		DNSNames:    []string{host},
+		Subject:      subj,
+		NotBefore:    now.Add(-10 * time.Minute),
+		NotAfter:     exp,
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{host},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, c.ca.Cert, &priv.PublicKey, c.ca.Key)
 	if err != nil {

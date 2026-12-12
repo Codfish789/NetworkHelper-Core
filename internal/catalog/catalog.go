@@ -644,7 +644,7 @@ func (s *Store) transact(ctx context.Context, fn func([]OverlayRecord) ([]Overla
 }
 
 func loadOverlay(path string) ([]OverlayRecord, error) {
-	raw, err := atomic.ReadBoundedRegularFile(path, maxOverlayFileBytes)
+	raw, err := atomic.ReadBoundedSafeConfigFile(path, maxOverlayFileBytes)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
