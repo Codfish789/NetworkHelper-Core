@@ -338,6 +338,7 @@ func (u *IPUpdater) executeAttempt(ctx context.Context, reason string, spacing t
 
 	// 1. Refresh primary Cloudflare pool, configured custom IP feeds (extraFeedIPs), and
 	// registered subscription IP feeds (isolated per-subscription in subFeedIPs[subID]).
+	digestBefore := u.daemon.cfPool.ContentDigest()
 	poolSize, warnings, refreshErr := u.refreshPoolAndFeeds(ctx, cfg)
 	if refreshErr != nil && ipCfg.RetryBackoffSec > 0 && ctx.Err() == nil {
 		backoffSec := ipCfg.RetryBackoffSec
@@ -357,9 +358,13 @@ func (u *IPUpdater) executeAttempt(ctx context.Context, reason string, spacing t
 			poolSize, warnings, refreshErr = u.refreshPoolAndFeeds(ctx, cfg)
 		}
 	}
+	digestAfter := u.daemon.cfPool.ContentDigest()
+	poolChanged := digestBefore == "" || digestAfter != digestBefore
 
-	// 2. Clear DNS resolver cache so subsequent probes evaluate fresh records.
-	u.daemon.currentResolver().ClearCache()
+	// 2. Clear DNS resolver cache when the pool changed or a manual/apply run is requested.
+	if poolChanged || reason != "scheduled" || ipCfg.ApplyOnUpdate {
+		u.daemon.currentResolver().ClearCache()
+	}
 
 	// 3. Optionally probe or apply optimal IPs using the refreshed pool.
 	var opErr error
@@ -378,23 +383,27 @@ func (u *IPUpdater) executeAttempt(ctx context.Context, reason string, spacing t
 			detailParts = append(detailParts, fmt.Sprintf("applied=%d", outcome.EntryCount))
 		}
 	} else if ipCfg.ProbeOnUpdate {
-		allRules, _, _ := u.daemon.ruleStore.Snapshot()
-		if len(filterRules(allRules, nil)) > 0 {
-			results, perr := u.daemon.evaluateRulesBackground(ctx, nil, true, false, nil)
-			if perr != nil {
-				opErr = perr
-				detailParts = append(detailParts, "probe failed: "+perr.Error())
-			} else {
-				okCount := 0
-				for _, r := range results {
-					if r.Status == "ok" || r.Status == "reused" {
-						okCount++
-					}
-				}
-				detailParts = append(detailParts, fmt.Sprintf("probed=%d/%d ok", okCount, len(results)))
-			}
+		if reason == "scheduled" && !poolChanged && len(u.daemon.cachedResultsByRuleID()) > 0 {
+			detailParts = append(detailParts, "probe skipped (pool unchanged)")
 		} else {
-			detailParts = append(detailParts, "no enabled rules to probe")
+			allRules, _, _ := u.daemon.ruleStore.Snapshot()
+			if len(filterRules(allRules, nil)) > 0 {
+				results, perr := u.daemon.evaluateRulesBackground(ctx, nil, true, false, nil)
+				if perr != nil {
+					opErr = perr
+					detailParts = append(detailParts, "probe failed: "+perr.Error())
+				} else {
+					okCount := 0
+					for _, r := range results {
+						if r.Status == "ok" || r.Status == "reused" {
+							okCount++
+						}
+					}
+					detailParts = append(detailParts, fmt.Sprintf("probed=%d/%d ok", okCount, len(results)))
+				}
+			} else {
+				detailParts = append(detailParts, "no enabled rules to probe")
+			}
 		}
 	}
 

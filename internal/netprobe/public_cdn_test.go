@@ -216,8 +216,11 @@ func TestMultiProviderRefreshCacheFallbackAndLivePrefixes(t *testing.T) {
 	// New pool instance cold-starting from fresh disk cache must load from cache without hitting network.
 	pool2 := NewCloudflarePool(filepath.Join(dir, "cloudflare-ip.txt"))
 	cands := pool2.CandidatesForProvider(context.Background(), CDNProviderFastly, cfg, false)
-	if !slices.Contains(cands, "151.101.55.1") {
-		t.Fatalf("expected fresh disk cache IP 151.101.55.1 loaded on cold start, got %v", cands)
+	if !slices.Contains(cands, "151.101.55.2") {
+		t.Fatalf("expected fresh disk cache IP 151.101.55.2 loaded on cold start, got %v", cands)
+	}
+	if slices.Contains(cands, "151.101.55.1") {
+		t.Fatalf("expected CIDR sampler to skip .1 host address 151.101.55.1, got %v", cands)
 	}
 	st2 := pool2.Status(cfg)
 	for _, ps := range st2.Providers {

@@ -95,7 +95,7 @@ func (d *Daemon) StopProxy(ctx context.Context) error {
 		if needRestore {
 			restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
-			if _, rerr := d.restoreHostsLocked(restoreCtx, false, ""); rerr != nil {
+			if _, rerr := d.restoreHostsLocked(restoreCtx, false, "", "proxy", false); rerr != nil {
 				d.logs.Error("proxy", fmt.Sprintf("Failed to restore loopback hosts after stopping proxy: %v", rerr), map[string]any{
 					"error": rerr.Error(),
 				})

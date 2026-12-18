@@ -187,7 +187,8 @@ func TestSyntheticLocalTCPBatchExpansionAndDigestInvalidation(t *testing.T) {
 	}
 
 	// 2. probeConfigDigest includes Speed.ProbeURL, CloudflareSource, and CDNSources;
-	// d.ruleProbeSignature includes cfPool.Generation().
+	// d.ruleProbeSignature tracks cfPool.ContentDigest() (changes on pool content updates,
+	// stays stable when content is unchanged).
 	d, _ := newRuntimeTestDaemon(t)
 	cfgBase, _ := d.ConfigStore().Snapshot()
 	d0 := probeConfigDigest(cfgBase)
@@ -211,11 +212,17 @@ func TestSyntheticLocalTCPBatchExpansionAndDigestInvalidation(t *testing.T) {
 	}
 
 	rule := v1.Rule{ID: "sig-gen", Name: "Sig", Group: "Test", Enabled: true, Domains: []string{"sig.invalid"}}
-	sigBefore := d.ruleProbeSignature(rule, cfgBase)
+	cfgWithCF := config.Clone(cfgBase)
+	cfgWithCF.Probe.CloudflareOptimize = true
+	sigBefore := d.ruleProbeSignature(rule, cfgWithCF)
 	d.cfPool.InvalidateProviders(netprobe.CDNProviderFastly)
-	sigAfter := d.ruleProbeSignature(rule, cfgBase)
+	if sigUnchanged := d.ruleProbeSignature(rule, cfgWithCF); sigUnchanged != sigBefore {
+		t.Fatalf("expected ruleProbeSignature to remain stable when pool content is unchanged: before=%q after=%q", sigBefore, sigUnchanged)
+	}
+	d.cfPool.SetSubscriptionIPs("sub-sig-test", []string{"104.18.12.34"})
+	sigAfter := d.ruleProbeSignature(rule, cfgWithCF)
 	if sigBefore == sigAfter {
-		t.Fatalf("expected ruleProbeSignature to change after cfPool.Generation() bump: %q", sigBefore)
+		t.Fatalf("expected ruleProbeSignature to change after cfPool content update: %q", sigBefore)
 	}
 }
 

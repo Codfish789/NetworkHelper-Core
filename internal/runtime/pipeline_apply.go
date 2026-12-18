@@ -412,6 +412,7 @@ func (d *Daemon) commitEntries(
 		outcome.Warnings = append(outcome.Warnings, "DNS cache flush failed: "+outcome.Flush.Error)
 	}
 
+	d.setRestoreOnStartup(false)
 	if err := d.persistState(ctx, true, true, entries); err != nil {
 		outcome.StateUpdated = false
 		outcome.StateError = err.Error()
@@ -562,6 +563,7 @@ func (d *Daemon) WriteHostsRaw(ctx context.Context, req v1.HostsRawWriteRequest)
 			outcome.Flush = v1.FlushResult{Status: "skipped"}
 		}
 
+		d.setRestoreOnStartup(false)
 		if serr := d.persistState(ctx, true, true, inspected.Entries); serr != nil {
 			outcome.StateUpdated = false
 			outcome.StateError = serr.Error()
@@ -597,14 +599,20 @@ func (d *Daemon) restoreHostsInternal(ctx context.Context, fromBackup bool, back
 	var outcome v1.ApplyOutcome
 	err := d.coordinator.Do(ctx, "restore", func() error {
 		var rerr error
-		outcome, rerr = d.restoreHostsLocked(ctx, fromBackup, backupID)
+		outcome, rerr = d.restoreHostsLocked(ctx, fromBackup, backupID, "api", false)
 		return rerr
 	})
 	return outcome, err
 }
 
 // restoreHostsLocked performs hosts restoration while the caller already holds d.coordinator.
-func (d *Daemon) restoreHostsLocked(ctx context.Context, fromBackup bool, backupID string) (v1.ApplyOutcome, error) {
+// When preserveForRestart is true (graceful shutdown cleanup), optimizedUpstreams and lastAppliedAt
+// are kept and RestoreOnStartup is persisted so the next startup automatically restores loopback
+// entries once the local proxy is running.
+func (d *Daemon) restoreHostsLocked(ctx context.Context, fromBackup bool, backupID, actor string, preserveForRestart bool) (v1.ApplyOutcome, error) {
+	if actor == "" {
+		actor = "api"
+	}
 	start := time.Now()
 	cfg, _ := d.cfgStore.Snapshot()
 	outcome := v1.ApplyOutcome{
@@ -613,7 +621,7 @@ func (d *Daemon) restoreHostsLocked(ctx context.Context, fromBackup bool, backup
 	}
 
 	if err := d.hostsMgr.CanWrite(); err != nil {
-		d.auditLog.Record("hosts.restore", "api", "error", err.Error(), nil)
+		d.auditLog.Record("hosts.restore", actor, "error", err.Error(), nil)
 		return outcome, v1.NewAPIError(v1.ErrCodeHostsPermissionDenied, fmt.Sprintf("hosts file not writable: %v", err), false, nil)
 	}
 
@@ -635,11 +643,15 @@ func (d *Daemon) restoreHostsLocked(ctx context.Context, fromBackup bool, backup
 		err = d.hostsMgr.RemoveBlock(ctx, cfg.Hosts.Tag)
 	}
 	if err != nil {
-		d.auditLog.Record("hosts.restore", "api", "error", err.Error(), nil)
+		d.auditLog.Record("hosts.restore", actor, "error", err.Error(), nil)
 		return outcome, v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), false, nil)
 	}
 	outcome.HostsCommitted = true
-	d.setOptimizedUpstreams(nil)
+	if !preserveForRestart {
+		d.cancelStartupRestore()
+		d.setOptimizedUpstreams(nil)
+	}
+	d.setRestoreOnStartup(preserveForRestart)
 	d.planner.InvalidateAll()
 
 	outcome.Flush = hosts.FlushDNS(ctx, cfg.Hosts)
@@ -648,7 +660,7 @@ func (d *Daemon) restoreHostsLocked(ctx context.Context, fromBackup bool, backup
 		outcome.Warnings = append(outcome.Warnings, "DNS cache flush failed: "+outcome.Flush.Error)
 	}
 
-	if err := d.persistState(ctx, true, true, nil); err != nil {
+	if err := d.persistState(ctx, !preserveForRestart, true, nil); err != nil {
 		outcome.StateError = err.Error()
 		outcome.PartialSuccess = true
 		outcome.Warnings = append(outcome.Warnings, "state.json update failed: "+err.Error())
@@ -656,14 +668,16 @@ func (d *Daemon) restoreHostsLocked(ctx context.Context, fromBackup bool, backup
 		outcome.StateUpdated = true
 	}
 	outcome.Success = outcome.HostsCommitted && !outcome.PartialSuccess
-	d.auditLog.Record("hosts.restore", "api", "ok", fmt.Sprintf("fromBackup=%v backupId=%s flush=%s", fromBackup, backupID, outcome.Flush.Status), nil)
+	d.auditLog.Record("hosts.restore", actor, "ok", fmt.Sprintf("fromBackup=%v backupId=%s preserveForRestart=%v flush=%s", fromBackup, backupID, preserveForRestart, outcome.Flush.Status), nil)
 	d.logs.Info("pipeline", "Restored hosts", map[string]any{
-		"fromBackup":   fromBackup,
-		"backupId":     backupID,
-		"flushStatus":  outcome.Flush.Status,
-		"flushSuccess": outcome.Flush.Status == "ok",
-		"partial":      outcome.PartialSuccess,
-		"durationMs":   time.Since(start).Milliseconds(),
+		"actor":              actor,
+		"fromBackup":         fromBackup,
+		"backupId":           backupID,
+		"preserveForRestart": preserveForRestart,
+		"flushStatus":        outcome.Flush.Status,
+		"flushSuccess":       outcome.Flush.Status == "ok",
+		"partial":            outcome.PartialSuccess,
+		"durationMs":         time.Since(start).Milliseconds(),
 	})
 	d.bus.Publish("hosts.restored", "", outcome)
 	return outcome, nil
@@ -695,7 +709,7 @@ func loopbackEntriesFromResults(results []v1.RuleProbeResult, loopbackIP string)
 	var out []v1.HostsEntry
 	seen := map[string]bool{}
 	for _, r := range results {
-		if r.SNIBlocked || (r.Status != "" && r.Status != "ok") {
+		if r.SNIBlocked || (r.Status != "" && r.Status != "ok" && r.Status != "reused") {
 			continue
 		}
 		for _, sel := range r.Selections {

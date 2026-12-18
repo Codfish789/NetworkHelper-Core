@@ -62,6 +62,25 @@ func (d *Daemon) evaluateRulesInternal(
 	background bool,
 	rep JobReporter,
 ) ([]v1.RuleProbeResult, error) {
+	// Serialize concurrent full probes so overlapping callers (e.g. scheduler + manual apply)
+	// do not starve the global concurrency limiter; once the first completes, a non-fresh waiter
+	// immediately snapshots and reuses the freshly persisted results.
+	if len(ruleIDs) == 0 && d.fullProbeSem != nil {
+		select {
+		case d.fullProbeSem <- struct{}{}:
+		default:
+			if rep != nil {
+				rep.Progress("probe", 0, 0, "Waiting for active probe to finish")
+			}
+			select {
+			case d.fullProbeSem <- struct{}{}:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		defer func() { <-d.fullProbeSem }()
+	}
+
 	cfg, _ := d.cfgStore.Snapshot()
 	allRules, _, _ := d.ruleStore.Snapshot()
 	selected := filterRules(allRules, ruleIDs)
@@ -110,6 +129,9 @@ ruleLoop:
 				return
 			}
 			res := d.evaluateSingleRule(ctx, cfg, rule, prevByID, reuseWindow, fresh, speedEnabled)
+			if ctx.Err() != nil {
+				return
+			}
 			results[idx] = res
 			done := int(doneCount.Add(1))
 			d.logs.Debug("probe", fmt.Sprintf("Probed rule %s (%s)", rule.ID, res.Status), map[string]any{
@@ -217,9 +239,9 @@ func ruleProbeSignature(rule v1.Rule, cfg v1.Config) string {
 
 func (d *Daemon) ruleProbeSignature(rule v1.Rule, cfg v1.Config) string {
 	base := ruleProbeSignature(rule, cfg)
-	if d != nil && d.cfPool != nil {
-		if gen := d.cfPool.Generation(); gen > 0 {
-			return fmt.Sprintf("%s|pool=%d", base, gen)
+	if cfg.Probe.CloudflareOptimize && d != nil && d.cfPool != nil {
+		if digest := d.cfPool.ContentDigest(); digest != "" {
+			return fmt.Sprintf("%s|pool=%s", base, digest)
 		}
 	}
 	return base
@@ -287,226 +309,308 @@ func (d *Daemon) evaluateSingleRule(
 		addSeed(ip, "static", "")
 	}
 
-	cas := d.currentResolver()
-	detectedProviders := map[string]bool{}
-	if rule.ForceCloudflare {
-		detectedProviders[netprobe.CDNProviderCloudflare] = true
-	}
-	resolveDoms := catalog.EffectiveResolveDomains(rule)
-	type domOutcome struct {
-		ips            []string
-		stats          []v1.ResolverNodeResult
-		systemFallback bool
-		ok             bool
-	}
-	domResults := make([]domOutcome, len(resolveDoms))
-	var domWG sync.WaitGroup
-	for i, dom := range resolveDoms {
-		domWG.Add(1)
-		go func(idx int, domain string) {
-			defer domWG.Done()
-			if ctx.Err() != nil {
-				return
-			}
-			rRes, err := cas.Resolve(ctx, domain)
-			domResults[idx] = domOutcome{
-				ips:            rRes.IPs,
-				stats:          rRes.Stats,
-				systemFallback: rRes.SystemFallback,
-				ok:             err == nil,
-			}
-		}(i, dom)
-	}
-	domWG.Wait()
-	if ctx.Err() != nil {
-		res.Status = "failed"
-		res.Reason = "canceled"
-		return res
-	}
-	var resolverStats []v1.ResolverNodeResult
-	domainHasOwnDNS := map[string]bool{}
-	domainCDNs := map[string]map[string]bool{}
-	for i, out := range domResults {
-		resolverStats = append(resolverStats, out.stats...)
-		if out.ok {
-			if out.systemFallback {
-				res.SystemFallback = true
-			}
-			dom := resolveDoms[i]
-			normDom := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(dom)), ".")
-			for _, ip := range out.ips {
-				if _, ok := netguard.ParseRoutablePublicIP(ip); !ok {
-					continue
-				}
-				if normDom != "" {
-					domainHasOwnDNS[normDom] = true
-				}
-				if pid := d.cfPool.DetectCDNProvider(ip); pid != "" {
-					detectedProviders[pid] = true
-					if normDom != "" {
-						if domainCDNs[normDom] == nil {
-							domainCDNs[normDom] = map[string]bool{}
-						}
-						domainCDNs[normDom][pid] = true
-					}
-				}
-				addSeed(ip, "dns", dom)
-			}
-		}
-	}
-	res.ResolverStats = resolverStats
-
-	if cfg.Probe.CloudflareOptimize && len(detectedProviders) > 0 {
-		if detectedProviders[netprobe.CDNProviderCloudflare] {
-			res.CloudflareActive = true
-		}
-		type providerBatch struct {
-			pid string
-			ips []string
-		}
-		var batches []providerBatch
-		maxBatchLen := 0
-		for _, pid := range netprobe.CDNProviderOrder() {
-			if !detectedProviders[pid] {
-				continue
-			}
-			// Akamai is customer-slot routed rather than global Anycast and ships no public
-			// edge IP list; skip injecting synthetic builtin .1 guesses during automatic rule
-			// probing unless the user explicitly configured custom Akamai IPs or a source URL.
-			if pid == netprobe.CDNProviderAkamai &&
-				len(netprobe.CDNProviderCustomIPs(cfg.Probe, pid)) == 0 &&
-				netprobe.EffectiveProviderSource(pid, cfg.Probe) == "" {
-				continue
-			}
-			cdnIPs := d.cfPool.CandidatesForProvider(ctx, pid, cfg.Probe, false)
-			if len(cdnIPs) > 0 {
-				batches = append(batches, providerBatch{pid: pid, ips: cdnIPs})
-				if len(cdnIPs) > maxBatchLen {
-					maxBatchLen = len(cdnIPs)
-				}
-			}
-		}
-		// Round-robin interleave candidate seeds across all detected CDN providers so no single
-		// provider starves secondary CDNs before maxCandidatesPerRule truncation.
-		for idx := 0; idx < maxBatchLen; idx++ {
-			for _, b := range batches {
-				if idx < len(b.ips) {
-					addSeed(b.ips[idx], b.pid, "")
-				}
-			}
-		}
-	}
-
-	if len(seeds) == 0 {
-		res.Status = "no_candidate"
-		res.Reason = "no candidate IPs resolved"
-		res.DurationMs = time.Since(start).Milliseconds()
-		return res
-	}
-
-	ipDomains := make(map[string][]string, len(seeds))
-	for _, s := range seeds {
-		if len(s.domains) > 0 {
-			ipDomains[s.ip] = s.domains
-		}
-	}
-	affinity := &domainAffinity{
-		restrictByDomain: len(rule.ResolveDomains) == 0 && len(rule.Domains) > 1,
-		forceCloudflare:  rule.ForceCloudflare,
-		ipDomains:        ipDomains,
-		domainHasOwnDNS:  domainHasOwnDNS,
-		domainCDNs:       domainCDNs,
-	}
-
-	maxCands := cfg.Probe.MaxCandidatesPerRule
-	if maxCands <= 0 {
-		maxCands = 24
-	}
-	initialSeeds, reserveSeeds := partitionSeedsByDomainCoverage(seeds, rule.Domains, maxCands)
-
 	port := catalog.EffectivePort(rule)
 	timeout := time.Duration(cfg.Probe.TimeoutMs) * time.Millisecond
 	icmpTimeout := time.Duration(cfg.Probe.ICMPTimeoutMs) * time.Millisecond
 	lim := d.currentLimiter()
-
-	// 2. Concurrent multi-round TCP + optional ICMP measurement.
-	metrics := d.measureSeedBatch(ctx, lim, initialSeeds, port, cfg.Probe, timeout, icmpTimeout)
-
-	// Sort reachable candidates by TCP latency before TLS phase.
-	sort.SliceStable(metrics, func(i, j int) bool {
-		if metrics[i].TCPReachable != metrics[j].TCPReachable {
-			return metrics[i].TCPReachable
-		}
-		return metrics[i].TCPLatencyMs < metrics[j].TCPLatencyMs
-	})
-
-	// 3. Per-domain TLS verification phase.
-	// When SNI Guard is also enabled (Combined mode), verify certificates using anti-SNI evasion
-	// so SNI-blocked targets still discover their fastest legitimate edge IPs for accelerated proxying.
-	// When the TCP batch exhibits synthetic local TUN SYN-ACKs, expand TLS verification across all
-	// TCP-reachable candidates in metrics (bounded by global Limiter) so blackholed IPs cannot starve live edges.
 	useSNIEvasion := cfg.Modes.SNIGuard
-	if cfg.Probe.TLSCheck {
-		tlsBudget := effectiveTLSProbeLimit(metrics, cfg.Probe.MaxTLSProbes)
-		d.verifyTLSBatchForDomains(ctx, lim, metrics, rule.Domains, affinity, port, tlsBudget, timeout, useSNIEvasion, cfg.Proxy.SNIMode)
 
-		// 4. SNI-blocking diagnosis & rescue expansion (when running Hosts Optimize without SNI Guard).
-		if !useSNIEvasion && netprobe.DetectSNIBlocking(metrics) {
-			if cfg.Probe.SNIRescue && len(reserveSeeds) > 0 {
-				rescueCap := cfg.Probe.MaxRescueTLSProbes
-				if rescueCap > len(reserveSeeds) {
-					rescueCap = len(reserveSeeds)
-				}
-				extra := d.measureSeedBatch(ctx, lim, reserveSeeds[:rescueCap], port, cfg.Probe, timeout, icmpTimeout)
-				d.verifyTLSBatchForDomains(ctx, lim, extra, rule.Domains, affinity, port, rescueCap, timeout, false, cfg.Proxy.SNIMode)
-				metrics = append(metrics, extra...)
-				for _, m := range extra {
-					if m.TLSValid {
-						res.SNIRescued = true
-						break
-					}
-				}
+	var (
+		metrics    []v1.CandidateMetric
+		affinity   *domainAffinity
+		staticDone bool
+		preStatic  []v1.CandidateMetric
+	)
+	// Fast path: when explicit staticIPs are pinned (without resolveDomains or forceCloudflare),
+	// probe them first and skip DNS/CDN expansion if they satisfy every domain in the rule.
+	if len(seeds) > 0 && len(rule.ResolveDomains) == 0 && !rule.ForceCloudflare && len(rule.Domains) > 0 {
+		staticMetrics := d.measureSeedBatch(ctx, lim, seeds, port, cfg.Probe, timeout, icmpTimeout)
+		if ctx.Err() != nil {
+			res.Status = "failed"
+			res.Reason = "canceled"
+			return res
+		}
+		sort.SliceStable(staticMetrics, func(i, j int) bool {
+			if staticMetrics[i].TCPReachable != staticMetrics[j].TCPReachable {
+				return staticMetrics[i].TCPReachable
 			}
-
-			if !res.SNIRescued && netprobe.DetectSNIBlocking(metrics) {
-				// Confirm with a no-SNI TLS probe against the fastest TCP-reachable candidate.
-				noSNIOK := false
-				for _, m := range metrics {
-					if m.TCPReachable {
-						pRes := netprobe.ProbeTLSWithoutSNI(ctx, lim, m.IP, port, timeout)
-						if pRes.OK {
-							noSNIOK = true
-						}
-						break
-					}
-				}
-				res.SNIBlocked = true
-				res.Status = "sni_blocked"
-				if noSNIOK {
-					res.Reason = "Confirmed SNI DPI blocking (TCP & no-SNI TLS succeed, real-SNI TLS reset/timeout). Enable SNI Guard mode."
-				} else {
-					res.Reason = "Suspected SNI/TLS blocking across candidates. Hosts rewrite skipped to avoid broken entries."
-				}
-				for i := range metrics {
-					netprobe.SanitizeCandidateMetric(&metrics[i])
-				}
-				res.Candidates = metrics
-				res.DurationMs = time.Since(start).Milliseconds()
+			return staticMetrics[i].TCPLatencyMs < staticMetrics[j].TCPLatencyMs
+		})
+		if cfg.Probe.TLSCheck {
+			d.verifyTLSBatchForDomains(ctx, lim, staticMetrics, rule.Domains, nil, port, len(staticMetrics), timeout, useSNIEvasion, cfg.Proxy.SNIMode)
+			if ctx.Err() != nil {
+				res.Status = "failed"
+				res.Reason = "canceled"
 				return res
 			}
+			sort.SliceStable(staticMetrics, func(i, j int) bool {
+				if staticMetrics[i].TCPReachable != staticMetrics[j].TCPReachable {
+					return staticMetrics[i].TCPReachable
+				}
+				if staticMetrics[i].TLSValid != staticMetrics[j].TLSValid {
+					return staticMetrics[i].TLSValid
+				}
+				return netprobe.EffectiveLatencyMs(staticMetrics[i]) < netprobe.EffectiveLatencyMs(staticMetrics[j])
+			})
+		}
+		allCovered := true
+		for _, dom := range rule.Domains {
+			sel := netprobe.SelectBestForDomain(dom, staticMetrics, cfg.Probe.PreferFamily, cfg.Probe.TLSCheck)
+			if sel.IPv4 == "" && sel.IPv6 == "" {
+				allCovered = false
+				break
+			}
+		}
+		if allCovered {
+			metrics = staticMetrics
+			staticDone = true
+		} else {
+			preStatic = staticMetrics
+		}
+	}
+
+	if !staticDone {
+		cas := d.currentResolver()
+		detectedProviders := map[string]bool{}
+		if rule.ForceCloudflare {
+			detectedProviders[netprobe.CDNProviderCloudflare] = true
+		}
+		resolveDoms := catalog.EffectiveResolveDomains(rule)
+		type domOutcome struct {
+			ips            []string
+			stats          []v1.ResolverNodeResult
+			systemFallback bool
+			ok             bool
+		}
+		domResults := make([]domOutcome, len(resolveDoms))
+		var domWG sync.WaitGroup
+		for i, dom := range resolveDoms {
+			domWG.Add(1)
+			go func(idx int, domain string) {
+				defer domWG.Done()
+				if ctx.Err() != nil {
+					return
+				}
+				rRes, err := cas.Resolve(ctx, domain)
+				domResults[idx] = domOutcome{
+					ips:            rRes.IPs,
+					stats:          rRes.Stats,
+					systemFallback: rRes.SystemFallback,
+					ok:             err == nil,
+				}
+			}(i, dom)
+		}
+		domWG.Wait()
+		if ctx.Err() != nil {
+			res.Status = "failed"
+			res.Reason = "canceled"
+			return res
+		}
+		var resolverStats []v1.ResolverNodeResult
+		domainHasOwnDNS := map[string]bool{}
+		domainCDNs := map[string]map[string]bool{}
+		for i, out := range domResults {
+			resolverStats = append(resolverStats, out.stats...)
+			if out.ok {
+				if out.systemFallback {
+					res.SystemFallback = true
+				}
+				dom := resolveDoms[i]
+				normDom := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(dom)), ".")
+				for _, ip := range out.ips {
+					if _, ok := netguard.ParseRoutablePublicIP(ip); !ok {
+						continue
+					}
+					if normDom != "" {
+						domainHasOwnDNS[normDom] = true
+					}
+					if pid := d.cfPool.DetectCDNProvider(ip); pid != "" {
+						detectedProviders[pid] = true
+						if normDom != "" {
+							if domainCDNs[normDom] == nil {
+								domainCDNs[normDom] = map[string]bool{}
+							}
+							domainCDNs[normDom][pid] = true
+						}
+					}
+					addSeed(ip, "dns", dom)
+				}
+			}
+		}
+		res.ResolverStats = resolverStats
+
+		if cfg.Probe.CloudflareOptimize && len(detectedProviders) > 0 {
+			if detectedProviders[netprobe.CDNProviderCloudflare] {
+				res.CloudflareActive = true
+			}
+			type providerBatch struct {
+				pid string
+				ips []string
+			}
+			var batches []providerBatch
+			maxBatchLen := 0
+			for _, pid := range netprobe.CDNProviderOrder() {
+				if !detectedProviders[pid] {
+					continue
+				}
+				// Akamai is customer-slot routed rather than global Anycast and ships no public
+				// edge IP list; skip injecting synthetic builtin .1 guesses during automatic rule
+				// probing unless the user explicitly configured custom Akamai IPs or a source URL.
+				if pid == netprobe.CDNProviderAkamai &&
+					len(netprobe.CDNProviderCustomIPs(cfg.Probe, pid)) == 0 &&
+					netprobe.EffectiveProviderSource(pid, cfg.Probe) == "" {
+					continue
+				}
+				cdnIPs := d.cfPool.CandidatesForProvider(ctx, pid, cfg.Probe, false)
+				if len(cdnIPs) > 0 {
+					batches = append(batches, providerBatch{pid: pid, ips: cdnIPs})
+					if len(cdnIPs) > maxBatchLen {
+						maxBatchLen = len(cdnIPs)
+					}
+				}
+			}
+			// Round-robin interleave candidate seeds across all detected CDN providers so no single
+			// provider starves secondary CDNs before maxCandidatesPerRule truncation.
+			for idx := 0; idx < maxBatchLen; idx++ {
+				for _, b := range batches {
+					if idx < len(b.ips) {
+						addSeed(b.ips[idx], b.pid, "")
+					}
+				}
+			}
 		}
 
-		// Re-rank reachable candidates by effective latency (incorporating remote TLS RTT when
-		// local TUN / synthetic TCP SYN-ACKs are detected) before optional throughput probing.
+		ipDomains := make(map[string][]string, len(seeds))
+		for _, s := range seeds {
+			if len(s.domains) > 0 {
+				ipDomains[s.ip] = s.domains
+			}
+		}
+		affinity = &domainAffinity{
+			restrictByDomain: len(rule.ResolveDomains) == 0 && len(rule.Domains) > 1,
+			forceCloudflare:  rule.ForceCloudflare,
+			ipDomains:        ipDomains,
+			domainHasOwnDNS:  domainHasOwnDNS,
+			domainCDNs:       domainCDNs,
+		}
+
+		if len(preStatic) > 0 {
+			// Static seeds were already measured and TLS-verified above; probe only newly discovered DNS/CDN seeds.
+			filtered := make([]candSeed, 0, len(seeds))
+			for _, s := range seeds {
+				if s.source != "static" {
+					filtered = append(filtered, s)
+				}
+			}
+			seeds = filtered
+		}
+
+		if len(seeds) == 0 && len(preStatic) == 0 {
+			res.Status = "no_candidate"
+			res.Reason = "no candidate IPs resolved"
+			res.DurationMs = time.Since(start).Milliseconds()
+			return res
+		}
+
+		maxCands := cfg.Probe.MaxCandidatesPerRule
+		if maxCands <= 0 {
+			maxCands = 24
+		}
+		initialSeeds, reserveSeeds := partitionSeedsByDomainCoverage(seeds, rule.Domains, maxCands)
+
+		// 2. Concurrent multi-round TCP + optional ICMP measurement.
+		if len(initialSeeds) > 0 {
+			metrics = d.measureSeedBatch(ctx, lim, initialSeeds, port, cfg.Probe, timeout, icmpTimeout)
+		}
+
+		// Sort reachable candidates by TCP latency before TLS phase.
 		sort.SliceStable(metrics, func(i, j int) bool {
 			if metrics[i].TCPReachable != metrics[j].TCPReachable {
 				return metrics[i].TCPReachable
 			}
-			if metrics[i].TLSValid != metrics[j].TLSValid {
-				return metrics[i].TLSValid
-			}
-			return netprobe.EffectiveLatencyMs(metrics[i]) < netprobe.EffectiveLatencyMs(metrics[j])
+			return metrics[i].TCPLatencyMs < metrics[j].TCPLatencyMs
 		})
+
+		// 3. Per-domain TLS verification phase.
+		// When SNI Guard is also enabled (Combined mode), verify certificates using anti-SNI evasion
+		// so SNI-blocked targets still discover their fastest legitimate edge IPs for accelerated proxying.
+		// When the TCP batch exhibits synthetic local TUN SYN-ACKs, expand TLS verification across all
+		// TCP-reachable candidates in metrics (bounded by global Limiter) so blackholed IPs cannot starve live edges.
+		if cfg.Probe.TLSCheck {
+			if len(metrics) > 0 {
+				tlsBudget := effectiveTLSProbeLimit(metrics, cfg.Probe.MaxTLSProbes)
+				d.verifyTLSBatchForDomains(ctx, lim, metrics, rule.Domains, affinity, port, tlsBudget, timeout, useSNIEvasion, cfg.Proxy.SNIMode)
+			}
+			if len(preStatic) > 0 {
+				metrics = append(metrics, preStatic...)
+			}
+
+			// 4. SNI-blocking diagnosis & rescue expansion (when running Hosts Optimize without SNI Guard).
+			if !useSNIEvasion && netprobe.DetectSNIBlocking(metrics) {
+				if cfg.Probe.SNIRescue && len(reserveSeeds) > 0 {
+					rescueCap := cfg.Probe.MaxRescueTLSProbes
+					if rescueCap > len(reserveSeeds) {
+						rescueCap = len(reserveSeeds)
+					}
+					extra := d.measureSeedBatch(ctx, lim, reserveSeeds[:rescueCap], port, cfg.Probe, timeout, icmpTimeout)
+					d.verifyTLSBatchForDomains(ctx, lim, extra, rule.Domains, affinity, port, rescueCap, timeout, false, cfg.Proxy.SNIMode)
+					metrics = append(metrics, extra...)
+					for _, m := range extra {
+						if m.TLSValid {
+							res.SNIRescued = true
+							break
+						}
+					}
+				}
+
+				if !res.SNIRescued && netprobe.DetectSNIBlocking(metrics) {
+					// Confirm with a no-SNI TLS probe against the fastest TCP-reachable candidate.
+					noSNIOK := false
+					for _, m := range metrics {
+						if m.TCPReachable {
+							pRes := netprobe.ProbeTLSWithoutSNI(ctx, lim, m.IP, port, timeout)
+							if pRes.OK {
+								noSNIOK = true
+							}
+							break
+						}
+					}
+					res.SNIBlocked = true
+					res.Status = "sni_blocked"
+					if noSNIOK {
+						res.Reason = "Confirmed SNI DPI blocking (TCP & no-SNI TLS succeed, real-SNI TLS reset/timeout). Enable SNI Guard mode."
+					} else {
+						res.Reason = "Suspected SNI/TLS blocking across candidates. Hosts rewrite skipped to avoid broken entries."
+					}
+					for i := range metrics {
+						netprobe.SanitizeCandidateMetric(&metrics[i])
+					}
+					res.Candidates = metrics
+					res.DurationMs = time.Since(start).Milliseconds()
+					return res
+				}
+			}
+
+			// Re-rank reachable candidates by effective latency (incorporating remote TLS RTT when
+			// local TUN / synthetic TCP SYN-ACKs are detected) before optional throughput probing.
+			sort.SliceStable(metrics, func(i, j int) bool {
+				if metrics[i].TCPReachable != metrics[j].TCPReachable {
+					return metrics[i].TCPReachable
+				}
+				if metrics[i].TLSValid != metrics[j].TLSValid {
+					return metrics[i].TLSValid
+				}
+				return netprobe.EffectiveLatencyMs(metrics[i]) < netprobe.EffectiveLatencyMs(metrics[j])
+			})
+		} else if len(preStatic) > 0 {
+			metrics = append(metrics, preStatic...)
+			sort.SliceStable(metrics, func(i, j int) bool {
+				if metrics[i].TCPReachable != metrics[j].TCPReachable {
+					return metrics[i].TCPReachable
+				}
+				return metrics[i].TCPLatencyMs < metrics[j].TCPLatencyMs
+			})
+		}
 	}
 
 	// 5. Optional concurrent HTTP download throughput measurement on top TLS-valid candidates,
@@ -597,6 +701,9 @@ func (d *Daemon) measureSeedBatch(
 	pCfg v1.ProbeConfig,
 	timeout, icmpTimeout time.Duration,
 ) []v1.CandidateMetric {
+	if d != nil && d.measureSeedBatchFn != nil {
+		return d.measureSeedBatchFn(ctx, seeds, port)
+	}
 	out := make([]v1.CandidateMetric, len(seeds))
 	icmpSem := d.icmpSem
 	if icmpSem == nil {
@@ -885,26 +992,43 @@ func (d *Daemon) verifyTLSBatchForDomains(
 			m.DomainTLSValid = make(map[string]bool, len(domains))
 			domResults := make([]netprobe.TLSResult, len(domains))
 			probed := make([]bool, len(domains))
-			var domWG sync.WaitGroup
-			for j, dom := range domains {
-				if !affinity.eligible(*m, dom) {
-					continue
+			if useSNIEvasion {
+				eligibleIdxs := make([]int, 0, len(domains))
+				eligibleDoms := make([]string, 0, len(domains))
+				for j, dom := range domains {
+					if !affinity.eligible(*m, dom) {
+						continue
+					}
+					probed[j] = true
+					eligibleIdxs = append(eligibleIdxs, j)
+					eligibleDoms = append(eligibleDoms, dom)
 				}
-				probed[j] = true
-				domWG.Add(1)
-				go func(dIdx int, domain string) {
-					defer domWG.Done()
-					if ctx.Err() != nil {
-						return
+				if len(eligibleDoms) > 0 && ctx.Err() == nil {
+					batchRes := netprobe.VerifyTLSBatchWithSNIEvasion(ctx, lim, m.IP, port, eligibleDoms, sniMode, timeout, nil)
+					for k, dIdx := range eligibleIdxs {
+						if k < len(batchRes) {
+							domResults[dIdx] = batchRes[k]
+						}
 					}
-					if useSNIEvasion {
-						domResults[dIdx] = netprobe.VerifyTLSWithSNIEvasion(ctx, lim, m.IP, port, domain, sniMode, timeout, nil)
-					} else {
+				}
+			} else {
+				var domWG sync.WaitGroup
+				for j, dom := range domains {
+					if !affinity.eligible(*m, dom) {
+						continue
+					}
+					probed[j] = true
+					domWG.Add(1)
+					go func(dIdx int, domain string) {
+						defer domWG.Done()
+						if ctx.Err() != nil {
+							return
+						}
 						domResults[dIdx] = netprobe.VerifyTLS(ctx, lim, m.IP, port, domain, timeout, nil)
-					}
-				}(j, dom)
+					}(j, dom)
+				}
+				domWG.Wait()
 			}
-			domWG.Wait()
 			anyValid := false
 			bestTLSLatency := 0.0
 			for j, dom := range domains {

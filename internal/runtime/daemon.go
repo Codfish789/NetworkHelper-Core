@@ -35,6 +35,7 @@ import (
 var (
 	daemonCloseCoordTimeout   = 5 * time.Second
 	daemonCloseRestoreTimeout = 5 * time.Second
+	startupRestoreTimeout     = 10 * time.Minute
 )
 
 // DaemonOptions configures a NetworkHelper-Core Daemon runtime.
@@ -76,6 +77,10 @@ type Daemon struct {
 	configPatchMu           sync.Mutex
 	proxyOpMu               sync.Mutex
 	stateSaveMu             sync.Mutex
+	startupMu               sync.Mutex
+	startupCancel           context.CancelFunc
+	startupDone             chan struct{}
+	fullProbeSem            chan struct{}
 	icmpSem                 chan struct{}
 	snapMu                  sync.RWMutex
 	secretConfigured        bool
@@ -87,6 +92,7 @@ type Daemon struct {
 	activeEntries           []v1.HostsEntry
 	optimizedUpstreams      map[string][]string
 	lastAppliedAt           time.Time
+	restoreOnStartup        bool
 
 	// Injectable hooks for deterministic unit tests (nil/zero in production).
 	redirectStatusFn             func(context.Context, v1.Config) v1.RedirectStatus
@@ -95,6 +101,7 @@ type Daemon struct {
 	healthTLSRootCAs             *x509.CertPool
 	healthUpstreamPort           int
 	healthAllowLoopbackUpstreams bool
+	measureSeedBatchFn           func(context.Context, []candSeed, int) []v1.CandidateMetric
 }
 
 // NewDaemon initializes and wires all Core subsystems for dataDir.
@@ -177,6 +184,7 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 		logs:               logs,
 		auditLog:           audit.NewLogger(filepath.Join(opts.DataDir, "audit.jsonl")),
 		coordinator:        NewMutationCoordinator(),
+		fullProbeSem:       make(chan struct{}, 1),
 		icmpSem:            make(chan struct{}, maxConcurrentICMPProbes),
 		jobs:               NewJobManager(bus),
 		planner:            NewPlanRegistry(DefaultPlanTTL),
@@ -184,6 +192,7 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 		activeEntries:      append([]v1.HostsEntry(nil), stateDoc.ActiveEntries...),
 		optimizedUpstreams: cloneUpstreamsMap(stateDoc.OptimizedUpstreams),
 		lastAppliedAt:      stateDoc.LastAppliedAt,
+		restoreOnStartup:   stateDoc.RestoreOnStartup,
 	}
 	d.jobs.SetLogs(logs)
 
@@ -246,6 +255,15 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 	if cfg.SpeedTestSchedule.Enabled {
 		d.speedSched.Start()
 	}
+	schedulerWillRefresh := cfg.Scheduler.AutoStart && cfg.Scheduler.RefreshOnStartup
+	if stateDoc.RestoreOnStartup && cfg.Modes.SNIGuard && d.proxySrv.Status().Running && !schedulerWillRefresh {
+		d.startStartupRestore()
+	} else if stateDoc.RestoreOnStartup && (!cfg.Modes.SNIGuard || config.EffectiveMode(cfg.Modes) == "disabled") {
+		d.setRestoreOnStartup(false)
+		if perr := d.persistState(context.Background(), false, false, nil); perr != nil {
+			logs.Warn("state", fmt.Sprintf("Failed to clear stale restoreOnStartup flag: %v", perr), map[string]any{"error": perr.Error()})
+		}
+	}
 
 	rulesSnap, _, _ := ruleStore.Snapshot()
 	logs.Info("daemon", fmt.Sprintf("NetworkHelper-Core %s initialized", buildinfo.Version), map[string]any{
@@ -271,6 +289,7 @@ func (d *Daemon) Close(ctx context.Context) error {
 	d.ipUpdater.Stop()
 	d.subMgr.Stop()
 	d.scheduler.Stop()
+	d.stopStartupRestore(daemonCloseCoordTimeout)
 	d.jobs.WaitAll(5 * time.Second)
 	baseCtx := context.WithoutCancel(ctx)
 	coordCtx, coordCancel := context.WithTimeout(baseCtx, daemonCloseCoordTimeout)
@@ -283,7 +302,7 @@ func (d *Daemon) Close(ctx context.Context) error {
 		}
 		restoreCtx, restoreCancel := context.WithTimeout(baseCtx, daemonCloseRestoreTimeout)
 		defer restoreCancel()
-		if _, rerr := d.restoreHostsLocked(restoreCtx, false, ""); rerr != nil {
+		if _, rerr := d.restoreHostsLocked(restoreCtx, false, "", "shutdown", true); rerr != nil {
 			d.logs.Error("daemon", fmt.Sprintf("Failed to restore loopback hosts during shutdown (%s): %v", phase, rerr), map[string]any{
 				"phase": phase,
 				"error": rerr.Error(),
@@ -384,10 +403,92 @@ func (d *Daemon) TriggerShutdown() {
 	}
 }
 
+func (d *Daemon) setRestoreOnStartup(v bool) {
+	d.snapMu.Lock()
+	d.restoreOnStartup = v
+	d.snapMu.Unlock()
+}
+
+func (d *Daemon) startStartupRestore() {
+	sctx, cancel := context.WithTimeout(context.Background(), startupRestoreTimeout)
+	done := make(chan struct{})
+	d.startupMu.Lock()
+	if d.startupCancel != nil {
+		d.startupCancel()
+	}
+	d.startupCancel = cancel
+	d.startupDone = done
+	d.startupMu.Unlock()
+
+	go func() {
+		defer close(done)
+		defer cancel()
+		out, err := d.DirectApply(sctx, v1.ProbeJobRequest{Fresh: false, Source: "startup-restore"}, nil)
+		if err != nil {
+			if sctx.Err() != nil {
+				d.logs.Debug("daemon", "Startup loopback hosts restore canceled", map[string]any{"error": err.Error()})
+				return
+			}
+			d.logs.Warn("daemon", fmt.Sprintf("Startup loopback hosts restore failed: %v", err), map[string]any{"error": err.Error()})
+			var apiErr *v1.APIError
+			if errors.As(err, &apiErr) && apiErr.Code == v1.ErrCodeValidationFailed {
+				d.setRestoreOnStartup(false)
+				pCtx, pCancel := context.WithTimeout(sctx, 5*time.Second)
+				_ = d.persistState(pCtx, false, false, nil)
+				pCancel()
+			}
+			return
+		}
+		d.logs.Info("daemon", fmt.Sprintf("Restored %d loopback hosts entries on startup", out.EntryCount), map[string]any{
+			"entries":            out.EntryCount,
+			"skippedNoCandidate": out.SkippedNoCandidate,
+		})
+	}()
+}
+
+func (d *Daemon) cancelStartupRestore() {
+	d.startupMu.Lock()
+	cancel := d.startupCancel
+	d.startupMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (d *Daemon) stopStartupRestore(timeout time.Duration) {
+	d.startupMu.Lock()
+	cancel := d.startupCancel
+	done := d.startupDone
+	d.startupMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-timer.C:
+		}
+	}
+}
+
 // CandidatesForDomain implements proxy.UpstreamResolver.
-//   - Combined mode (HostsOptimize + SNIGuard): prioritizes probed fastest IPs first, then static/DNS fallback.
-//   - SNI Guard only (!HostsOptimize): skips optimization overrides and uses standard DNS/static IPs only.
+//   - Combined mode (HostsOptimize + SNIGuard): returns probed optimized IPs plus configured
+//     static IPs immediately without blocking on live DNS when at least one is available.
+//   - SNI Guard only (!HostsOptimize): skips optimization overrides and uses configured static
+//     IPs immediately when present, otherwise resolves DNS concurrently.
 func (d *Daemon) CandidatesForDomain(ctx context.Context, domain string) ([]string, error) {
+	return d.collectCandidatesForDomain(ctx, domain, false)
+}
+
+// FreshCandidatesForDomain implements proxy.FreshUpstreamResolver by resolving live DNS
+// candidates concurrently (used by the proxy only when cached/static candidates fail).
+func (d *Daemon) FreshCandidatesForDomain(ctx context.Context, domain string) ([]string, error) {
+	return d.collectCandidatesForDomain(ctx, domain, true)
+}
+
+func (d *Daemon) collectCandidatesForDomain(ctx context.Context, domain string, forceDNS bool) ([]string, error) {
 	domain = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
 	cfg, _ := d.cfgStore.Snapshot()
 	seen := map[string]bool{}
@@ -403,7 +504,7 @@ func (d *Daemon) CandidatesForDomain(ctx context.Context, domain string) ([]stri
 		}
 	}
 
-	if cfg.Modes.HostsOptimize && cfg.Modes.SNIGuard {
+	if !forceDNS && cfg.Modes.HostsOptimize && cfg.Modes.SNIGuard {
 		d.snapMu.RLock()
 		optIPs := append([]string(nil), d.optimizedUpstreams[domain]...)
 		d.snapMu.RUnlock()
@@ -435,23 +536,51 @@ func (d *Daemon) CandidatesForDomain(ctx context.Context, domain string) ([]stri
 			}
 		}
 		if matched {
-			for _, sip := range r.StaticIPs {
-				add(sip)
+			if !forceDNS {
+				for _, sip := range r.StaticIPs {
+					add(sip)
+				}
 			}
 			for _, rd := range r.ResolveDomains {
 				addResolveDom(rd)
 			}
 		}
 	}
+	if !forceDNS && len(ips) > 0 {
+		return ips, nil
+	}
 	if len(resolveDoms) == 0 {
 		addResolveDom(domain)
 	}
 
 	cas := d.currentResolver()
-	for _, rd := range resolveDoms {
-		if res, err := cas.Resolve(ctx, rd); err == nil {
-			for _, ip := range res.IPs {
-				add(ip)
+	if cas != nil {
+		if len(resolveDoms) == 1 {
+			if res, err := cas.Resolve(ctx, resolveDoms[0]); err == nil {
+				for _, ip := range res.IPs {
+					add(ip)
+				}
+			}
+		} else {
+			resolved := make([][]string, len(resolveDoms))
+			var wg sync.WaitGroup
+			for i, rd := range resolveDoms {
+				wg.Add(1)
+				go func(idx int, target string) {
+					defer wg.Done()
+					if ctx.Err() != nil {
+						return
+					}
+					if res, err := cas.Resolve(ctx, target); err == nil {
+						resolved[idx] = res.IPs
+					}
+				}(i, rd)
+			}
+			wg.Wait()
+			for _, list := range resolved {
+				for _, ip := range list {
+					add(ip)
+				}
 			}
 		}
 	}
@@ -1231,6 +1360,7 @@ func (d *Daemon) persistState(ctx context.Context, updateApplied bool, updateAct
 	}
 	doc := state.Document{
 		LastAppliedAt:      d.lastAppliedAt,
+		RestoreOnStartup:   d.restoreOnStartup,
 		ActiveEntries:      append([]v1.HostsEntry(nil), d.activeEntries...),
 		OptimizedUpstreams: cloneUpstreamsMap(d.optimizedUpstreams),
 		LastResults:        resultsCopy,

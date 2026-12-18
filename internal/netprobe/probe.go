@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -280,6 +281,301 @@ func VerifyTLSWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, port 
 		}
 	}
 	return last
+}
+
+// VerifyTLSBatchWithSNIEvasion verifies a batch of domains against the same ip:port using
+// anti-SNI evasion, starting with a single shared TLS handshake and strictly validating the
+// returned certificate chain (SANs, intermediates, expiry, EKU, and name constraints) against
+// every domain. Any domain not covered by the shared certificate falls back to per-domain
+// verification when SNI-specific certificate selection applies.
+func VerifyTLSBatchWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, port int, domains []string, sniMode string, timeout time.Duration, rootCAs *x509.CertPool) []TLSResult {
+	if len(domains) == 0 {
+		return nil
+	}
+	if len(domains) == 1 {
+		return []TLSResult{VerifyTLSWithSNIEvasion(ctx, lim, ip, port, domains[0], sniMode, timeout, rootCAs)}
+	}
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
+	autoMode := false
+	order := []string{"random", "empty", "real"}
+	normMode := strings.ToLower(strings.TrimSpace(sniMode))
+	switch normMode {
+	case "empty", "none":
+		order = []string{"empty"}
+	case "random", "fake":
+		order = []string{"random"}
+	case "real":
+		order = []string{"real"}
+	default:
+		autoMode = true
+	}
+
+	results := make([]TLSResult, len(domains))
+	deadline := time.Now().Add(timeout)
+	var last TLSResult
+	anyOK := false
+	probedRealIdx := -1
+	sawServerResponse := false
+
+	for idx := 0; idx < len(order); idx++ {
+		mode := order[idx]
+		rem := time.Until(deadline)
+		if ctx.Err() != nil {
+			if last.Error == "" {
+				last = TLSResult{OK: false, Kind: TLSKindTimeout, Error: ctx.Err().Error()}
+			}
+			break
+		}
+		if rem <= 0 {
+			if mode == "real" && isSNIRejectionError(last) {
+				rem = min(timeout, 1500*time.Millisecond)
+			} else {
+				if last.Error == "" {
+					last = TLSResult{OK: false, Kind: TLSKindTimeout, Error: context.DeadlineExceeded.Error()}
+				}
+				break
+			}
+		}
+		modesLeft := len(order) - idx
+		modeTimeout := rem
+		if modesLeft > 1 {
+			if idx == 0 && len(order) == 3 {
+				modeTimeout = rem / 2
+			} else {
+				modeTimeout = rem / time.Duration(modesLeft)
+			}
+			if modeTimeout < 200*time.Millisecond && rem >= 200*time.Millisecond {
+				modeTimeout = 200 * time.Millisecond
+			}
+		}
+		if mode == "real" && isSNIRejectionError(last) {
+			minReal := min(timeout, 1500*time.Millisecond)
+			if modeTimeout < minReal {
+				modeTimeout = minReal
+			}
+		}
+
+		wireSNI := ""
+		switch mode {
+		case "random":
+			wireSNI = "edge-probe.invalid"
+		case "real":
+			targetIdx := 0
+			for i := range domains {
+				if !results[i].OK {
+					targetIdx = i
+					break
+				}
+			}
+			wireSNI = domains[targetIdx]
+			probedRealIdx = targetIdx
+		}
+
+		batchRes, ok, certPresented, firstErr := dialTLSMultiVerify(ctx, lim, ip, port, wireSNI, domains, modeTimeout, rootCAs)
+		if certPresented || firstErr.Kind == TLSKindCert || firstErr.Kind == TLSKindAlert || firstErr.Kind == TLSKindReset {
+			sawServerResponse = true
+		}
+		if ok {
+			anyOK = true
+			allCovered := true
+			for i := range domains {
+				if batchRes[i].OK && !results[i].OK {
+					results[i] = batchRes[i]
+				} else if !results[i].OK && results[i].Error == "" {
+					results[i] = batchRes[i]
+				}
+				if !results[i].OK {
+					allCovered = false
+				}
+			}
+			if allCovered {
+				return results
+			}
+			if firstErr.Error != "" {
+				last = firstErr
+			}
+			continue
+		}
+		last = firstErr
+		for i := range domains {
+			if !results[i].OK {
+				results[i] = batchRes[i]
+			}
+		}
+		if autoMode && idx == 0 && mode == "random" && isSNIRejectionError(firstErr) && len(order) == 3 {
+			order = []string{"random", "real", "empty"}
+		}
+	}
+
+	canUseRealSNI := autoMode || normMode == "real"
+	if canUseRealSNI && ctx.Err() == nil && (anyOK || (last.Kind != TLSKindRefused && sawServerResponse)) {
+		var missing []int
+		for i := range domains {
+			if results[i].OK || i == probedRealIdx {
+				continue
+			}
+			missing = append(missing, i)
+		}
+		if len(missing) > 0 {
+			rem := time.Until(deadline)
+			if minReal := min(timeout, 1500*time.Millisecond); rem < minReal {
+				rem = minReal
+			}
+			var wg sync.WaitGroup
+			for _, idx := range missing {
+				wg.Add(1)
+				go func(i int) {
+					defer wg.Done()
+					if ctx.Err() != nil {
+						return
+					}
+					results[i] = VerifyTLS(ctx, lim, ip, port, domains[i], rem, rootCAs)
+				}(idx)
+			}
+			wg.Wait()
+		}
+	}
+	for i := range domains {
+		if !results[i].OK && results[i].Error == "" {
+			results[i] = last
+		}
+	}
+	return results
+}
+
+func dialTLSMultiVerify(
+	ctx context.Context,
+	lim *Limiter,
+	ip string,
+	port int,
+	wireSNI string,
+	domains []string,
+	timeout time.Duration,
+	rootCAs *x509.CertPool,
+) (results []TLSResult, anyOK bool, certPresented bool, firstErr TLSResult) {
+	results = make([]TLSResult, len(domains))
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
+	if lim != nil {
+		if err := lim.Acquire(ctx); err != nil {
+			res := TLSResult{OK: false, Kind: TLSKindOther, Error: err.Error()}
+			for i := range results {
+				results[i] = res
+			}
+			return results, false, false, res
+		}
+		defer lim.Release()
+	}
+	addr := net.JoinHostPort(ip, strconv.Itoa(port))
+	dCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	var netDialer net.Dialer
+	rawConn, err := netDialer.DialContext(dCtx, "tcp", addr)
+	if err != nil {
+		res := TLSResult{OK: false, Kind: ClassifyTLSError(err), Error: err.Error()}
+		for i := range results {
+			results[i] = res
+		}
+		return results, false, false, res
+	}
+	defer rawConn.Close()
+	if dl, ok := dCtx.Deadline(); ok {
+		_ = rawConn.SetDeadline(dl)
+	}
+
+	perDomErr := make([]error, len(domains))
+	anyValid := false
+	tlsCfg := &tls.Config{
+		ServerName:         wireSNI,
+		InsecureSkipVerify: true,
+		MinVersion:         tls.VersionTLS12,
+		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+			if len(rawCerts) == 0 {
+				return fmt.Errorf("upstream presented no certificates")
+			}
+			certs := make([]*x509.Certificate, 0, len(rawCerts))
+			for _, raw := range rawCerts {
+				c, perr := x509.ParseCertificate(raw)
+				if perr != nil {
+					return fmt.Errorf("parse upstream cert: %w", perr)
+				}
+				certs = append(certs, c)
+			}
+			certPresented = true
+			inter := x509.NewCertPool()
+			for _, c := range certs[1:] {
+				inter.AddCert(c)
+			}
+			var firstVerifyErr error
+			for i, rawDom := range domains {
+				dom := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(rawDom)), ".")
+				if dom == "" {
+					perDomErr[i] = fmt.Errorf("upstream certificate verification skipped for empty domain")
+					if firstVerifyErr == nil {
+						firstVerifyErr = perDomErr[i]
+					}
+					continue
+				}
+				opts := x509.VerifyOptions{
+					DNSName:       dom,
+					Roots:         rootCAs,
+					Intermediates: inter,
+					KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+				}
+				if _, verr := certs[0].Verify(opts); verr != nil {
+					perDomErr[i] = fmt.Errorf("upstream certificate verification for %s failed: %w", dom, verr)
+					if firstVerifyErr == nil {
+						firstVerifyErr = perDomErr[i]
+					}
+				} else {
+					anyValid = true
+				}
+			}
+			if !anyValid {
+				if firstVerifyErr != nil {
+					return firstVerifyErr
+				}
+				return fmt.Errorf("upstream certificate matched none of the requested domains")
+			}
+			return nil
+		},
+	}
+	tlsConn := tls.Client(rawConn, tlsCfg)
+	tlsStart := time.Now()
+	if err := tlsConn.HandshakeContext(dCtx); err != nil {
+		if certPresented {
+			for i, verr := range perDomErr {
+				if verr != nil {
+					results[i] = TLSResult{OK: false, Kind: ClassifyTLSError(verr), Error: verr.Error()}
+				} else {
+					results[i] = TLSResult{OK: false, Kind: ClassifyTLSError(err), Error: err.Error()}
+				}
+			}
+			return results, false, true, results[0]
+		}
+		res := TLSResult{OK: false, Kind: ClassifyTLSError(err), Error: err.Error()}
+		for i := range results {
+			results[i] = res
+		}
+		return results, false, false, res
+	}
+	latencyMs := float64(time.Since(tlsStart).Microseconds()) / 1000.0
+	for i, verr := range perDomErr {
+		if verr == nil {
+			results[i] = TLSResult{OK: true, LatencyMs: latencyMs}
+			anyOK = true
+		} else {
+			results[i] = TLSResult{OK: false, Kind: ClassifyTLSError(verr), Error: verr.Error()}
+			if firstErr.Error == "" {
+				firstErr = results[i]
+			}
+		}
+	}
+	return results, anyOK, certPresented, firstErr
 }
 
 func dialTLSCustomVerify(ctx context.Context, lim *Limiter, ip string, port int, wireSNI, realDomain string, timeout time.Duration, rootCAs *x509.CertPool) TLSResult {

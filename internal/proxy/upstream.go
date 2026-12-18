@@ -120,42 +120,31 @@ func (s *Server) dialUpstreamTCPExcluding(ctx context.Context, domain string, po
 	return s.dialUpstreamTCPWithGen(s.activeGeneration(), ctx, domain, port, exclude)
 }
 
-func (s *Server) dialUpstreamTCPWithGen(gen *proxyGeneration, ctx context.Context, domain string, port int, exclude map[string]bool) (net.Conn, string, error) {
-	rawIPs, err := s.resolveUpstreamIPs(ctx, domain)
-	if err != nil {
-		return nil, "", fmt.Errorf("no upstream candidates for %s: %w", domain, err)
-	}
-	if len(rawIPs) == 0 {
-		return nil, "", fmt.Errorf("no upstream candidates for %s", domain)
-	}
-	// Defense-in-depth SSRF boundary: enforce publicly routable upstream IPs regardless of
-	// custom UpstreamResolver implementation (loopback permitted only for in-package unit tests).
+func (s *Server) filterRoutableCandidates(rawIPs []string) []string {
+	seen := make(map[string]bool, len(rawIPs))
 	ips := make([]string, 0, len(rawIPs))
 	for _, rawIP := range rawIPs {
 		if pub, ok := netguard.ParseRoutablePublicIP(rawIP); ok {
-			ips = append(ips, pub)
+			if !seen[pub] {
+				seen[pub] = true
+				ips = append(ips, pub)
+			}
 			continue
 		}
 		if s.allowLoopbackUpstream {
 			if ip := net.ParseIP(rawIP); ip != nil && ip.IsLoopback() {
-				ips = append(ips, ip.String())
+				norm := ip.String()
+				if !seen[norm] {
+					seen[norm] = true
+					ips = append(ips, norm)
+				}
 			}
 		}
 	}
-	if len(ips) == 0 {
-		return nil, "", fmt.Errorf("no routable public upstream candidates for %s", domain)
-	}
-	if len(exclude) > 0 {
-		filtered := make([]string, 0, len(ips))
-		for _, ip := range ips {
-			if !exclude[ip] {
-				filtered = append(filtered, ip)
-			}
-		}
-		if len(filtered) > 0 {
-			ips = filtered
-		}
-	}
+	return ips
+}
+
+func orderAndCapCandidates(gen *proxyGeneration, ips []string) []string {
 	// Demote IPs currently in unhealthy cooldown to the back of the candidate list (never drop
 	// them completely so fallback still succeeds if all candidates are temporarily cooled down).
 	if gen != nil && len(ips) > 1 {
@@ -175,6 +164,85 @@ func (s *Server) dialUpstreamTCPWithGen(gen *proxyGeneration, ctx context.Contex
 	if len(ips) > 8 {
 		ips = ips[:8]
 	}
+	return ips
+}
+
+func (s *Server) freshCandidatesExcluding(ctx context.Context, domain string, exclude map[string]bool) []string {
+	fr, ok := s.upstreamResolver.(FreshUpstreamResolver)
+	if !ok || ctx.Err() != nil {
+		return nil
+	}
+	raw, err := fr.FreshCandidatesForDomain(ctx, domain)
+	if err != nil || len(raw) == 0 {
+		return nil
+	}
+	routable := s.filterRoutableCandidates(raw)
+	if len(routable) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(routable))
+	for _, ip := range routable {
+		if !exclude[ip] {
+			out = append(out, ip)
+		}
+	}
+	return out
+}
+
+func (s *Server) dialUpstreamTCPWithGen(gen *proxyGeneration, ctx context.Context, domain string, port int, exclude map[string]bool) (net.Conn, string, error) {
+	rawIPs, err := s.resolveUpstreamIPs(ctx, domain)
+	if err != nil {
+		return nil, "", fmt.Errorf("no upstream candidates for %s: %w", domain, err)
+	}
+	if len(rawIPs) == 0 {
+		return nil, "", fmt.Errorf("no upstream candidates for %s", domain)
+	}
+	// Defense-in-depth SSRF boundary: enforce publicly routable upstream IPs regardless of
+	// custom UpstreamResolver implementation (loopback permitted only for in-package unit tests).
+	ips := s.filterRoutableCandidates(rawIPs)
+	if len(ips) == 0 {
+		return nil, "", fmt.Errorf("no routable public upstream candidates for %s", domain)
+	}
+	usedFresh := false
+	if len(exclude) > 0 {
+		filtered := make([]string, 0, len(ips))
+		for _, ip := range ips {
+			if !exclude[ip] {
+				filtered = append(filtered, ip)
+			}
+		}
+		if len(filtered) > 0 {
+			ips = filtered
+		} else if freshIPs := s.freshCandidatesExcluding(ctx, domain, exclude); len(freshIPs) > 0 {
+			ips = freshIPs
+			usedFresh = true
+		}
+	}
+	ips = orderAndCapCandidates(gen, ips)
+
+	conn, ip, dialErr := s.raceDialUpstreamIPs(ctx, domain, port, ips)
+	if dialErr == nil || usedFresh || ctx.Err() != nil {
+		return conn, ip, dialErr
+	}
+	tried := make(map[string]bool, len(exclude)+len(ips))
+	for k, v := range exclude {
+		if v {
+			tried[k] = true
+		}
+	}
+	for _, triedIP := range ips {
+		tried[triedIP] = true
+	}
+	if freshIPs := s.freshCandidatesExcluding(ctx, domain, tried); len(freshIPs) > 0 {
+		freshIPs = orderAndCapCandidates(gen, freshIPs)
+		if fConn, fIP, fErr := s.raceDialUpstreamIPs(ctx, domain, port, freshIPs); fErr == nil {
+			return fConn, fIP, nil
+		}
+	}
+	return nil, "", dialErr
+}
+
+func (s *Server) raceDialUpstreamIPs(ctx context.Context, domain string, port int, ips []string) (net.Conn, string, error) {
 
 	// Happy-eyeballs staggered race across candidate IPs: give primary IP[0] (prioritized from
 	// optimizedUpstreams in Combined mode) an 80ms head start before staggering subsequent IPs
@@ -328,10 +396,13 @@ func (s *Server) dialUpstreamTLSInfo(gen *proxyGeneration, ctx context.Context, 
 	var lastIP string
 	for idx := 0; idx < len(attemptModes); idx++ {
 		mode := attemptModes[idx]
-		// Avoid duplicating a second attempt against the exact same IP in single-mode retry.
+		// Avoid duplicating a second attempt against the exact same IP in single-mode retry
+		// unless a FreshUpstreamResolver can supply newly resolved DNS candidates.
 		if singleMode && idx > 0 {
-			if ips, rerr := s.resolveUpstreamIPs(ctx, domain); rerr != nil || len(ips) <= len(failedIPs) {
-				break
+			if _, hasFresh := s.upstreamResolver.(FreshUpstreamResolver); !hasFresh {
+				if ips, rerr := s.resolveUpstreamIPs(ctx, domain); rerr != nil || len(ips) <= len(failedIPs) {
+					break
+				}
 			}
 		}
 		rawConn, upIP, err := s.dialUpstreamTCPWithGen(gen, ctx, domain, port, failedIPs)

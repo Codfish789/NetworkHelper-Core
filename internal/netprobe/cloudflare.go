@@ -3,6 +3,8 @@ package netprobe
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net"
@@ -136,9 +138,67 @@ func (p *CloudflarePool) Generation() uint64 {
 	return p.generation.Load()
 }
 
-// NewCloudflarePool constructs a Cloudflare edge optimizer pool backed by cachePath.
+// ContentDigest returns a stable 16-hex-character SHA-256 digest of the pool's active
+// base IPs, dynamic feed IPs, subscription IPs, provider edge IPs, and live prefixes.
+// Unlike Generation(), it stays identical across restarts when the loaded pool contents match.
+func (p *CloudflarePool) ContentDigest() string {
+	if p == nil {
+		return ""
+	}
+	p.mu.Lock()
+	if p.providerStates == nil {
+		p.providerStates = initProviderStates(p.cachePath)
+	}
+	base := append([]string(nil), p.baseIPs...)
+	extra, sub := p.snapshotDynamicIPsLocked()
+	provIPs := make(map[string][]string, len(cdnProviderOrder))
+	rts := make([]*cdnProviderRuntime, len(cdnProviderOrder))
+	for i, pid := range cdnProviderOrder {
+		if rt := p.providerStates[pid]; rt != nil {
+			provIPs[pid] = append([]string(nil), rt.baseIPs...)
+			rts[i] = rt
+		}
+	}
+	p.mu.Unlock()
+
+	p.prefixMu.RLock()
+	provPrefs := make(map[string][]string, len(cdnProviderOrder))
+	for i, pid := range cdnProviderOrder {
+		if rt := rts[i]; rt != nil && len(rt.livePrefixes) > 0 {
+			list := make([]string, len(rt.livePrefixes))
+			for j, pref := range rt.livePrefixes {
+				list[j] = pref.String()
+			}
+			provPrefs[pid] = list
+		}
+	}
+	p.prefixMu.RUnlock()
+
+	h := sha256.New()
+	writeSlice := func(label string, items []string) {
+		_, _ = h.Write([]byte(label))
+		_, _ = h.Write([]byte{'='})
+		for _, s := range items {
+			_, _ = h.Write([]byte(s))
+			_, _ = h.Write([]byte{','})
+		}
+		_, _ = h.Write([]byte{'\n'})
+	}
+	writeSlice("base", base)
+	writeSlice("extra", extra)
+	writeSlice("sub", sub)
+	for _, pid := range cdnProviderOrder {
+		writeSlice("ip:"+pid, provIPs[pid])
+		writeSlice("pref:"+pid, provPrefs[pid])
+	}
+	return hex.EncodeToString(h.Sum(nil))[:16]
+}
+
+// NewCloudflarePool constructs a Cloudflare edge optimizer pool backed by cachePath,
+// hydrating any valid on-disk provider cache snapshots so ContentDigest() and live prefix
+// detection are consistent immediately after restart.
 func NewCloudflarePool(cachePath string) *CloudflarePool {
-	return &CloudflarePool{
+	p := &CloudflarePool{
 		cachePath:      cachePath,
 		origin:         "builtin",
 		baseIPs:        append([]string(nil), builtinCloudflarePool...),
@@ -146,6 +206,46 @@ func NewCloudflarePool(cachePath string) *CloudflarePool {
 		subFeeds:       make(map[string][]string),
 		subFeedIPs:     make(map[string][]string),
 		providerStates: initProviderStates(cachePath),
+	}
+	p.hydrateDiskCache()
+	return p
+}
+
+func (p *CloudflarePool) hydrateDiskCache() {
+	if p == nil || strings.TrimSpace(p.cachePath) == "" {
+		return
+	}
+	for _, pid := range cdnProviderOrder {
+		rt := p.providerStates[pid]
+		if rt == nil || rt.cachePath == "" {
+			continue
+		}
+		info, err := os.Lstat(rt.cachePath)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			continue
+		}
+		raw, rerr := atomicfs.ReadBoundedRegularFile(rt.cachePath, maxCDNListBytes)
+		if rerr != nil {
+			continue
+		}
+		parsedIPs, parsedPrefixes := parseProviderPublicList(pid, string(raw))
+		if len(parsedIPs) == 0 {
+			continue
+		}
+		if len(parsedPrefixes) > maxLivePrefixesPerProvider {
+			parsedPrefixes = parsedPrefixes[:maxLivePrefixesPerProvider]
+		}
+		modTime := info.ModTime().UTC()
+		rt.baseIPs = parsedIPs
+		rt.livePrefixes = parsedPrefixes
+		rt.origin = "cache"
+		rt.updatedAt = modTime
+		// Leave memExpires zero so the first lookup still checks cacheTTL and refreshes if expired.
+		if pid == CDNProviderCloudflare {
+			p.baseIPs = append([]string(nil), parsedIPs...)
+			p.origin = "cache"
+			p.updatedAt = modTime
+		}
 	}
 }
 
@@ -562,7 +662,7 @@ func (p *CloudflarePool) resolveBasePool(ctx context.Context, cfg v1.ProbeConfig
 				now := time.Now().UTC()
 				saveErr := ""
 				if p.cachePath != "" {
-					if werr := atomicfs.WriteFile(p.cachePath, []byte(raw), 0o644); werr != nil {
+					if werr := atomicfs.WritePrivateFile(p.cachePath, []byte(raw)); werr != nil {
 						saveErr = fmt.Sprintf("cache save failed: %v", werr)
 					}
 				}
@@ -720,13 +820,18 @@ func sampleCIDRList(text string, maxCount int) []string {
 			base := prefix.Addr().As4()
 			bits := prefix.Bits()
 			var ips []string
-			offsets := []byte{1, 17, 65, 129}
+			// Start at .2 rather than .1 so sampled IPv4 addresses avoid common network/gateway
+			// addresses (.0 and .1) while keeping explicit /31 and /32 prefixes untouched.
+			offsets := []byte{2, 17, 65, 129}
 			for _, off := range offsets {
 				cand := base
 				if bits <= 24 {
 					cand[3] = off
 				} else {
 					cand[3] = base[3] | (off & ((1 << (32 - bits)) - 1))
+				}
+				if bits <= 30 && (cand[3] == 0 || cand[3] == 1) {
+					continue
 				}
 				a := netip.AddrFrom4(cand)
 				if prefix.Contains(a) && netguard.IsRoutablePublicIP(a) {

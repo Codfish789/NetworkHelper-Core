@@ -68,7 +68,7 @@ func TestProbeReuseCacheThreeRunsAndCDNConfigInvalidation(t *testing.T) {
 	cfg.Probe.CloudflareOptimize = true
 	cfg.FallbackToSystem = false
 
-	sig1 := ruleProbeSignature(rule, cfg)
+	sig1 := d.ruleProbeSignature(rule, cfg)
 
 	// Run 1 produced Status="ok".
 	run1 := v1.RuleProbeResult{

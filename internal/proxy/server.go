@@ -20,6 +20,12 @@ type UpstreamResolver interface {
 	CandidatesForDomain(ctx context.Context, domain string) ([]string, error)
 }
 
+// FreshUpstreamResolver is an optional extension of UpstreamResolver queried only when
+// all cached or static candidates returned by CandidatesForDomain are excluded or fail to connect.
+type FreshUpstreamResolver interface {
+	FreshCandidatesForDomain(ctx context.Context, domain string) ([]string, error)
+}
+
 const (
 	maxTransportCache     = 128
 	maxLastHostIPEntries  = maxTransportCache * 4

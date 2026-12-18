@@ -789,7 +789,7 @@ func (p *CloudflarePool) resolveProviderPool(
 			now := time.Now().UTC()
 			saveErr := ""
 			if cachePath != "" {
-				if werr := atomicfs.WriteFile(cachePath, []byte(raw), 0o644); werr != nil {
+				if werr := atomicfs.WritePrivateFile(cachePath, []byte(raw)); werr != nil {
 					saveErr = fmt.Sprintf("cache save failed: %v", werr)
 				}
 			}

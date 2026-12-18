@@ -45,6 +45,7 @@ type Document struct {
 	SchemaVersion      int                  `json:"schemaVersion"`
 	UpdatedAt          time.Time            `json:"updatedAt"`
 	LastAppliedAt      time.Time            `json:"lastAppliedAt,omitzero"`
+	RestoreOnStartup   bool                 `json:"restoreOnStartup,omitempty"`
 	ActiveEntries      []v1.HostsEntry      `json:"activeEntries,omitempty"`
 	OptimizedUpstreams map[string][]string  `json:"optimizedUpstreams,omitempty"`
 	LastResults        []v1.RuleProbeResult `json:"lastResults,omitempty"`
