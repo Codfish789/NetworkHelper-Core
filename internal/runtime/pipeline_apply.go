@@ -51,7 +51,9 @@ func (d *Daemon) computeApplyPlan(ctx context.Context, req v1.ProbeJobRequest, r
 		// BOTH acceleration AND anti-SNI blocking:
 		// 1. Verify local proxy is ready for loopback routing.
 		// 2. Run full optimization pipeline (with SNI evasion) to pick fastest upstream edge IPs.
-		// 3. Route enabled domains to loopbackIP so proxy uses the optimized IPs with anti-SNI protection.
+		// 3. Route ONLY verified domains (with valid reachable/TLS candidates) to loopbackIP so
+		//    unreachable/no_candidate rules stay enabled for future retries without being hijacked
+		//    to 127.0.0.1 (where they would return 502 or loop health recovery).
 		if err := d.ensureProxyReadyForLoopback(); err != nil {
 			return computedPlan{}, err
 		}
@@ -60,7 +62,12 @@ func (d *Daemon) computeApplyPlan(ctx context.Context, req v1.ProbeJobRequest, r
 		if err != nil {
 			return computedPlan{}, err
 		}
-		freshEntries = loopbackEntriesForRules(selectedRules, cfg.Hosts.LoopbackIP)
+		freshEntries = loopbackEntriesFromResults(results, cfg.Hosts.LoopbackIP)
+		if len(selectedRules) > 0 && len(freshEntries) == 0 {
+			if preserved := countPreservedEntriesOnZeroCandidates(hostsStatus.Entries, selectedRules, len(req.RuleIDs) > 0); preserved > 0 {
+				return computedPlan{}, zeroCandidatesPreserveError(preserved)
+			}
+		}
 
 	default: // "hosts_optimize"
 		// Hosts Optimize ONLY — writes fastest verified IPs directly to hosts.
@@ -159,7 +166,8 @@ func (d *Daemon) commitPreviewPlanLocked(ctx context.Context, planID, actor stri
 		d.auditLog.Record("hosts.apply", actor, "error", hosts.ErrDigestMismatch.Error(), nil)
 		return v1.ApplyOutcome{}, v1.NewAPIError(v1.ErrCodePlanConflict, "hosts file changed externally since preview; generate a fresh preview", true, nil)
 	}
-	if config.EffectiveMode(cfg.Modes) == "hosts_optimize" && len(plan.Results) > 0 && len(entriesFromResults(plan.Results)) == 0 {
+	effMode := config.EffectiveMode(cfg.Modes)
+	if modeRequiresVerifiedCandidates(effMode) && len(plan.Results) > 0 && len(verifiedEntriesFromResults(effMode, plan.Results, cfg.Hosts.LoopbackIP)) == 0 {
 		probedRules := rulesForProbeResults(allRules, plan.Results)
 		preserved := countExistingEntriesForRules(liveHosts.Entries, probedRules)
 		if preserved == 0 && len(plan.Entries) == 0 {
@@ -232,9 +240,9 @@ func (d *Daemon) DirectApply(ctx context.Context, req v1.ProbeJobRequest, rep Jo
 		}
 
 		liveHosts := d.hostsMgr.Inspect(cfg.Hosts)
-		// Under hosts_optimize, never wipe existing managed hosts entries when all probed rules
-		// yielded zero valid candidates (e.g. during a transient DNS/network outage).
-		if curMode == "hosts_optimize" && len(cp.selectedRules) > 0 && len(cp.freshEntries) == 0 {
+		// Under hosts_optimize and combined, never wipe existing managed hosts entries when all
+		// probed rules yielded zero valid candidates (e.g. during a transient DNS/network outage).
+		if modeRequiresVerifiedCandidates(curMode) && len(cp.selectedRules) > 0 && len(cp.freshEntries) == 0 {
 			if preserved := countPreservedEntriesOnZeroCandidates(liveHosts.Entries, cp.selectedRules, len(req.RuleIDs) > 0); preserved > 0 {
 				return zeroCandidatesPreserveError(preserved)
 			}
@@ -311,8 +319,8 @@ func (d *Daemon) commitEvaluatedResults(
 		}
 
 		var entries []v1.HostsEntry
-		if curMode == "hosts_optimize" {
-			entries = entriesFromResults(results)
+		if modeRequiresVerifiedCandidates(curMode) {
+			entries = verifiedEntriesFromResults(curMode, results, cfg.Hosts.LoopbackIP)
 			liveHosts := d.hostsMgr.Inspect(cfg.Hosts)
 			if len(results) > 0 && len(entries) == 0 && len(liveHosts.Entries) > 0 {
 				return zeroCandidatesPreserveError(len(liveHosts.Entries))
@@ -350,12 +358,15 @@ func (d *Daemon) commitEntries(
 	start := time.Now()
 	beforeHosts := d.hostsMgr.Inspect(cfg.Hosts)
 	_, diffSummary := hosts.ComputeDiff(beforeHosts.Entries, entries)
+	skippedRules := skippedCandidateRulesFromResults(config.EffectiveMode(cfg.Modes), results)
 	outcome := v1.ApplyOutcome{
-		Action:     "apply",
-		PlanID:     planID,
-		EntryCount: len(entries),
-		Results:    results,
-		AppliedAt:  time.Now().UTC(),
+		Action:             "apply",
+		PlanID:             planID,
+		EntryCount:         len(entries),
+		SkippedNoCandidate: len(skippedRules),
+		SkippedRules:       skippedRules,
+		Results:            results,
+		AppliedAt:          time.Now().UTC(),
 	}
 
 	var caWarning string
@@ -412,7 +423,7 @@ func (d *Daemon) commitEntries(
 
 	outcome.Success = outcome.HostsCommitted && !outcome.PartialSuccess
 	d.auditLog.Record("hosts.apply", actor, "ok", fmt.Sprintf("entries=%d flush=%s", len(entries), outcome.Flush.Status), map[string]any{"planId": planID, "entries": len(entries)})
-	d.logs.Info("pipeline", fmt.Sprintf("Applied %d hosts entries", len(entries)), map[string]any{
+	logFields := map[string]any{
 		"actor":        actor,
 		"planId":       planID,
 		"entries":      len(entries),
@@ -423,7 +434,16 @@ func (d *Daemon) commitEntries(
 		"flushSuccess": outcome.Flush.Status == "ok",
 		"partial":      outcome.PartialSuccess,
 		"durationMs":   time.Since(start).Milliseconds(),
-	})
+	}
+	if len(skippedRules) > 0 {
+		logFields["skippedNoCandidate"] = len(skippedRules)
+		shown := skippedRules
+		if len(shown) > 10 {
+			shown = shown[:10]
+		}
+		logFields["skippedRules"] = strings.Join(shown, ",")
+	}
+	d.logs.Info("pipeline", fmt.Sprintf("Applied %d hosts entries", len(entries)), logFields)
 	d.bus.Publish("hosts.applied", "", outcome)
 	return outcome, nil
 }
@@ -658,6 +678,63 @@ func (d *Daemon) ensureProxyReadyForLoopback() error {
 		return v1.NewAPIError(v1.ErrCodeProxyRestartRequired, "proxy config changed; restart proxy before writing loopback hosts", false, nil)
 	}
 	return nil
+}
+
+func modeRequiresVerifiedCandidates(mode string) bool {
+	return mode == "hosts_optimize" || mode == "combined"
+}
+
+func verifiedEntriesFromResults(mode string, results []v1.RuleProbeResult, loopbackIP string) []v1.HostsEntry {
+	if mode == "combined" {
+		return loopbackEntriesFromResults(results, loopbackIP)
+	}
+	return entriesFromResults(results)
+}
+
+func loopbackEntriesFromResults(results []v1.RuleProbeResult, loopbackIP string) []v1.HostsEntry {
+	var out []v1.HostsEntry
+	seen := map[string]bool{}
+	for _, r := range results {
+		if r.SNIBlocked || (r.Status != "" && r.Status != "ok") {
+			continue
+		}
+		for _, sel := range r.Selections {
+			if sel.IPv4 == "" && sel.IPv6 == "" {
+				continue
+			}
+			norm := strings.ToLower(strings.TrimSpace(sel.Domain))
+			if norm == "" || seen[norm] {
+				continue
+			}
+			seen[norm] = true
+			out = append(out, v1.HostsEntry{
+				Domain: sel.Domain,
+				IP:     loopbackIP,
+				RuleID: r.RuleID,
+			})
+		}
+	}
+	return out
+}
+
+func skippedCandidateRulesFromResults(mode string, results []v1.RuleProbeResult) []string {
+	if !modeRequiresVerifiedCandidates(mode) || len(results) == 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, r := range results {
+		if r.Status != "no_candidate" && r.Status != "sni_blocked" {
+			continue
+		}
+		if r.RuleID == "" || seen[r.RuleID] {
+			continue
+		}
+		seen[r.RuleID] = true
+		out = append(out, r.RuleID)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func loopbackEntriesForRules(selected []v1.Rule, loopbackIP string) []v1.HostsEntry {

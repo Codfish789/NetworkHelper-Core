@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -12,10 +13,17 @@ import (
 )
 
 const (
-	maxSchedulerEvents   = 50
-	minSchedulerInterval = config.MinSchedulerIntervalSec
-	maxSchedulerInterval = config.MaxSchedulerIntervalSec
+	maxSchedulerEvents      = 50
+	minSchedulerInterval    = config.MinSchedulerIntervalSec
+	maxSchedulerInterval    = config.MaxSchedulerIntervalSec
+	initialRecoveryCooldown = 5 * time.Minute
+	maxRecoveryCooldown     = 2 * time.Hour
 )
+
+type recoveryBackoffState struct {
+	failures  int
+	nextAfter time.Time
+}
 
 // Scheduler runs independent periodic full-refresh and health-check recovery cycles.
 type Scheduler struct {
@@ -34,11 +42,16 @@ type Scheduler struct {
 	lastHealthAt     time.Time
 	lastError        string
 	events           []v1.SchedulerEvent
+	recoveryBackoff  map[string]recoveryBackoffState
 
 	// Injectable hooks for deterministic unit tests (nil in production).
 	tickIntervalFn            func(sec int) time.Duration
 	refreshFn                 func(ctx context.Context, reason string) (v1.ApplyOutcome, error)
+	refreshRulesFn            func(ctx context.Context, reason string, ruleIDs []string) (v1.ApplyOutcome, error)
 	healthFn                  func(ctx context.Context) (v1.HealthReport, error)
+	nowFn                     func() time.Time
+	recoveryBaseCooldown      time.Duration
+	recoveryMaxCooldown       time.Duration
 	beforeNextRefreshUpdateFn func()
 	onLoopLifecycleFn         func() func()
 }
@@ -83,6 +96,7 @@ func (s *Scheduler) Start(req v1.SchedulerStartRequest) (v1.SchedulerStatus, err
 		s.refreshSec = refreshSec
 		s.healthSec = healthSec
 		s.refreshOnStartup = onStartup
+		s.recoveryBackoff = nil
 		if refreshSec > 0 {
 			s.nextRefreshAt = time.Now().UTC().Add(time.Duration(refreshSec) * time.Second)
 		} else {
@@ -198,7 +212,7 @@ func (s *Scheduler) runLoop(ctx context.Context, refreshSec, healthSec int, onSt
 		}
 	}
 	if onStartup {
-		s.executeRefresh(ctx, "startup refresh")
+		s.executeRefresh(ctx, "startup refresh", nil)
 	}
 
 	refreshDur := s.effectiveTickDuration(refreshSec)
@@ -230,7 +244,7 @@ func (s *Scheduler) runLoop(ctx context.Context, refreshSec, healthSec int, onSt
 			if ctx.Err() != nil {
 				return
 			}
-			s.executeRefresh(ctx, "scheduled refresh")
+			s.executeRefresh(ctx, "scheduled refresh", nil)
 			if refreshTicker != nil && refreshDur > 0 && ctx.Err() == nil && s.bg.isRunning() {
 				s.mu.Lock()
 				if s.beforeNextRefreshUpdateFn != nil {
@@ -250,28 +264,105 @@ func (s *Scheduler) runLoop(ctx context.Context, refreshSec, healthSec int, onSt
 	}
 }
 
-func (s *Scheduler) executeRefresh(ctx context.Context, reason string) {
+func (s *Scheduler) nowUTC() time.Time {
+	if s.nowFn != nil {
+		return s.nowFn().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (s *Scheduler) computeRecoveryCooldownLocked(failures int) time.Duration {
+	base := s.recoveryBaseCooldown
+	if base <= 0 {
+		base = initialRecoveryCooldown
+	}
+	maxD := s.recoveryMaxCooldown
+	if maxD <= 0 {
+		maxD = maxRecoveryCooldown
+	}
+	if maxD < base {
+		maxD = base
+	}
+	d := base
+	for i := 1; i < failures; i++ {
+		if d >= maxD/2 {
+			return maxD
+		}
+		d *= 2
+	}
+	return d
+}
+
+func (s *Scheduler) domainRuleMap() map[string]string {
+	m := map[string]string{}
+	if s.daemon == nil {
+		return m
+	}
+	if s.daemon.ruleStore != nil {
+		rules, _, _ := s.daemon.ruleStore.Snapshot()
+		for _, r := range rules {
+			if !r.Enabled || r.ID == "" {
+				continue
+			}
+			for _, dom := range r.Domains {
+				if norm := strings.ToLower(strings.TrimSpace(dom)); norm != "" {
+					if _, exists := m[norm]; !exists {
+						m[norm] = r.ID
+					}
+				}
+			}
+		}
+	}
+	if s.daemon.hostsMgr != nil && s.daemon.cfgStore != nil {
+		cfg, _ := s.daemon.cfgStore.Snapshot()
+		hs := s.daemon.hostsMgr.Inspect(cfg.Hosts)
+		for _, ent := range hs.Entries {
+			if ent.RuleID == "" {
+				continue
+			}
+			if norm := strings.ToLower(strings.TrimSpace(ent.Domain)); norm != "" {
+				m[norm] = ent.RuleID
+			}
+		}
+	}
+	return m
+}
+
+func (s *Scheduler) executeRefresh(ctx context.Context, reason string, ruleIDs []string) {
 	start := time.Now()
 	var (
 		outcome v1.ApplyOutcome
 		err     error
 	)
-	if s.refreshFn != nil {
+	if s.refreshRulesFn != nil {
+		outcome, err = s.refreshRulesFn(ctx, reason, append([]string(nil), ruleIDs...))
+	} else if s.refreshFn != nil {
 		outcome, err = s.refreshFn(ctx, reason)
 	} else {
-		outcome, err = s.daemon.DirectApply(ctx, v1.ProbeJobRequest{Fresh: true, Source: "scheduler"}, nil)
+		outcome, err = s.daemon.DirectApply(ctx, v1.ProbeJobRequest{
+			RuleIDs: append([]string(nil), ruleIDs...),
+			Fresh:   true,
+			Source:  "scheduler",
+		}, nil)
+	}
+	label := reason
+	if len(ruleIDs) > 0 {
+		label = fmt.Sprintf("%s (%d rules)", reason, len(ruleIDs))
 	}
 	running := s.bg.isRunning()
 	s.mu.Lock()
-	now := time.Now().UTC()
+	now := s.nowUTC()
 	s.lastRefreshAt = now
 	s.runCount++
 	if err != nil {
 		s.lastError = err.Error()
-		s.recordLocked("error", fmt.Sprintf("%s failed: %v", reason, err))
+		s.recordLocked("error", fmt.Sprintf("%s failed: %v", label, err))
 	} else {
 		s.lastError = ""
-		s.recordLocked("refresh", fmt.Sprintf("%s applied %d entries (flush=%s)", reason, outcome.EntryCount, outcome.Flush.Status))
+		if len(ruleIDs) == 0 && outcome.Success && reason != "health recovery" {
+			s.recoveryBackoff = nil
+		}
+		s.recordLocked("refresh", fmt.Sprintf("%s applied %d entries (flush=%s)", label, outcome.EntryCount, outcome.Flush.Status))
 	}
 	st := s.statusLocked(running)
 	s.mu.Unlock()
@@ -282,11 +373,17 @@ func (s *Scheduler) executeRefresh(ctx context.Context, reason string) {
 		"flush":      outcome.Flush.Status,
 		"durationMs": time.Since(start).Milliseconds(),
 	}
+	if len(ruleIDs) > 0 {
+		fields["ruleIds"] = strings.Join(ruleIDs, ",")
+	}
+	if outcome.SkippedNoCandidate > 0 {
+		fields["skippedNoCandidate"] = outcome.SkippedNoCandidate
+	}
 	if err != nil {
 		fields["error"] = err.Error()
-		s.daemon.logs.Warn("scheduler", fmt.Sprintf("%s failed", reason), fields)
+		s.daemon.logs.Warn("scheduler", fmt.Sprintf("%s failed", label), fields)
 	} else {
-		s.daemon.logs.Info("scheduler", fmt.Sprintf("%s completed", reason), fields)
+		s.daemon.logs.Info("scheduler", fmt.Sprintf("%s completed", label), fields)
 	}
 }
 
@@ -300,11 +397,11 @@ func (s *Scheduler) executeHealth(ctx context.Context, refreshDur time.Duration,
 	} else {
 		rep, err = s.daemon.RunHealthCheck(ctx, nil)
 	}
-	running := s.bg.isRunning()
-	s.mu.Lock()
-	s.lastHealthAt = time.Now().UTC()
-	s.healthCount++
 	if err != nil {
+		running := s.bg.isRunning()
+		s.mu.Lock()
+		s.lastHealthAt = s.nowUTC()
+		s.healthCount++
 		s.lastError = err.Error()
 		s.recordLocked("error", fmt.Sprintf("health check failed: %v", err))
 		st := s.statusLocked(running)
@@ -313,42 +410,168 @@ func (s *Scheduler) executeHealth(ctx context.Context, refreshDur time.Duration,
 		return
 	}
 	if rep.Total == 0 || rep.Unhealthy == 0 {
+		running := s.bg.isRunning()
+		s.mu.Lock()
+		s.lastHealthAt = s.nowUTC()
+		s.healthCount++
+		s.recoveryBackoff = nil
 		s.recordLocked("healthy", fmt.Sprintf("health check ok (%d/%d healthy)", rep.Healthy, rep.Total))
 		st := s.statusLocked(running)
 		s.mu.Unlock()
 		s.daemon.bus.Publish("scheduler.event", "", st)
 		return
 	}
+
+	// Resolve owning rule IDs outside s.mu only when any report item omits RuleID.
+	needLookup := false
+	for _, it := range rep.Items {
+		if strings.TrimSpace(it.RuleID) == "" {
+			needLookup = true
+			break
+		}
+	}
+	var domToRule map[string]string
+	if needLookup {
+		domToRule = s.domainRuleMap()
+	}
+
+	healthyKeys := map[string]bool{}
+	unhealthyKeys := map[string]bool{}
 	var failSummaries []string
 	for _, it := range rep.Items {
-		if !it.Healthy {
+		rid := strings.TrimSpace(it.RuleID)
+		normDom := strings.ToLower(strings.TrimSpace(it.Domain))
+		if rid == "" && normDom != "" {
+			rid = domToRule[normDom]
+		}
+		key := rid
+		if key == "" {
+			key = "dom:" + normDom
+		}
+		if it.Healthy {
+			healthyKeys[key] = true
+			continue
+		}
+		unhealthyKeys[key] = true
+		if len(failSummaries) < 5 {
 			errMsg := strings.TrimSpace(it.Error)
 			if errMsg == "" {
 				errMsg = "unhealthy"
 			}
 			failSummaries = append(failSummaries, fmt.Sprintf("%s(%s): %s", it.Domain, it.IP, errMsg))
-			if len(failSummaries) >= 5 {
-				break
-			}
 		}
 	}
-	s.recordLocked("unhealthy", fmt.Sprintf("detected %d/%d unhealthy entries; triggering recovery", rep.Unhealthy, rep.Total))
+	// If rep.Unhealthy > 0 with an empty Items slice (synthetic report), treat as unmapped full recovery.
+	if len(unhealthyKeys) == 0 {
+		unhealthyKeys["dom:*"] = true
+	}
+
+	sortedUnhealthy := make([]string, 0, len(unhealthyKeys))
+	for k := range unhealthyKeys {
+		sortedUnhealthy = append(sortedUnhealthy, k)
+	}
+	sort.Strings(sortedUnhealthy)
+
+	running := s.bg.isRunning()
+	s.mu.Lock()
+	now := s.nowUTC()
+	s.lastHealthAt = now
+	s.healthCount++
+	for k := range healthyKeys {
+		if !unhealthyKeys[k] {
+			delete(s.recoveryBackoff, k)
+		}
+	}
+
+	var (
+		dueKeys        []string
+		dueRuleIDs     []string
+		dueHasUnmapped bool
+		cooledDown     int
+	)
+	for _, k := range sortedUnhealthy {
+		if st, ok := s.recoveryBackoff[k]; ok && now.Before(st.nextAfter) {
+			cooledDown++
+			continue
+		}
+		dueKeys = append(dueKeys, k)
+		if strings.HasPrefix(k, "dom:") {
+			dueHasUnmapped = true
+		} else {
+			dueRuleIDs = append(dueRuleIDs, k)
+		}
+	}
+
+	if len(dueKeys) == 0 {
+		cooldownMsg := fmt.Sprintf("health check detected %d/%d unhealthy entries (all %d in recovery cooldown; skipping)", rep.Unhealthy, rep.Total, cooledDown)
+		if len(s.events) == 0 || s.events[len(s.events)-1].Message != cooldownMsg {
+			s.recordLocked("unhealthy", cooldownMsg)
+		}
+		st := s.statusLocked(running)
+		s.mu.Unlock()
+		s.daemon.bus.Publish("scheduler.event", "", st)
+		s.daemon.logs.Debug("scheduler", cooldownMsg, map[string]any{
+			"unhealthy":  rep.Unhealthy,
+			"total":      rep.Total,
+			"cooledDown": cooledDown,
+		})
+		return
+	}
+
+	if s.recoveryBackoff == nil {
+		s.recoveryBackoff = make(map[string]recoveryBackoffState, len(dueKeys))
+	}
+	for _, k := range dueKeys {
+		prev := s.recoveryBackoff[k]
+		nextFailures := prev.failures + 1
+		cooldown := s.computeRecoveryCooldownLocked(nextFailures)
+		s.recoveryBackoff[k] = recoveryBackoffState{
+			failures:  nextFailures,
+			nextAfter: now.Add(cooldown),
+		}
+	}
+
+	var targetRuleIDs []string
+	if !dueHasUnmapped {
+		targetRuleIDs = dueRuleIDs
+	}
+
+	var triggerMsg string
+	if len(targetRuleIDs) > 0 {
+		triggerMsg = fmt.Sprintf("detected %d/%d unhealthy entries; triggering targeted recovery for %d rule(s)", rep.Unhealthy, rep.Total, len(targetRuleIDs))
+	} else {
+		triggerMsg = fmt.Sprintf("detected %d/%d unhealthy entries; triggering recovery", rep.Unhealthy, rep.Total)
+	}
+	if cooledDown > 0 {
+		triggerMsg += fmt.Sprintf(" (%d in cooldown)", cooledDown)
+	}
+	s.recordLocked("unhealthy", triggerMsg)
 	s.mu.Unlock()
-	s.daemon.logs.Warn("scheduler", fmt.Sprintf("Health check detected %d/%d unhealthy entries; triggering recovery", rep.Unhealthy, rep.Total), map[string]any{
+
+	warnFields := map[string]any{
 		"unhealthy": rep.Unhealthy,
 		"total":     rep.Total,
 		"failures":  strings.Join(failSummaries, "; "),
-	})
+	}
+	if len(targetRuleIDs) > 0 {
+		warnFields["targetRules"] = strings.Join(targetRuleIDs, ",")
+	}
+	if cooledDown > 0 {
+		warnFields["cooledDown"] = cooledDown
+	}
+	s.daemon.logs.Warn("scheduler", fmt.Sprintf("Health check %s", triggerMsg), warnFields)
 
-	s.executeRefresh(ctx, "health recovery")
-	if refreshTicker != nil && refreshDur > 0 && ctx.Err() == nil && s.bg.isRunning() {
+	s.executeRefresh(ctx, "health recovery", targetRuleIDs)
+	// Only reset the full periodic refresh schedule when a full recovery ran; targeted subset
+	// recoveries must not indefinitely postpone daily full re-probing of remaining/no_candidate rules.
+	if len(targetRuleIDs) == 0 && refreshTicker != nil && refreshDur > 0 && ctx.Err() == nil && s.bg.isRunning() {
 		refreshTicker.Reset(refreshDur)
 		s.mu.Lock()
 		if s.beforeNextRefreshUpdateFn != nil {
 			s.beforeNextRefreshUpdateFn()
 		}
 		if ctx.Err() == nil && s.bg.isRunning() {
-			s.nextRefreshAt = time.Now().UTC().Add(refreshDur)
+			s.nextRefreshAt = s.nowUTC().Add(refreshDur)
 		}
 		s.mu.Unlock()
 	}

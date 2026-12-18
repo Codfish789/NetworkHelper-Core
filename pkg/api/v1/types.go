@@ -630,23 +630,26 @@ type FlushResult struct {
 
 // ApplyOutcome captures full/partial completion semantics for hosts mutations.
 type ApplyOutcome struct {
-	Action         string            `json:"action"` // apply | restore | manual
-	Success        bool              `json:"success"`
-	PartialSuccess bool              `json:"partialSuccess"`
-	HostsCommitted bool              `json:"hostsCommitted"`
-	EntryCount     int               `json:"entryCount"`
-	Flush          FlushResult       `json:"flush"`
-	StateUpdated   bool              `json:"stateUpdated"`
-	StateError     string            `json:"stateError,omitempty"`
-	PlanID         string            `json:"planId,omitempty"`
-	Results        []RuleProbeResult `json:"results,omitempty"`
-	Warnings       []string          `json:"warnings,omitempty"`
-	AppliedAt      time.Time         `json:"appliedAt"`
+	Action             string            `json:"action"` // apply | restore | manual
+	Success            bool              `json:"success"`
+	PartialSuccess     bool              `json:"partialSuccess"`
+	HostsCommitted     bool              `json:"hostsCommitted"`
+	EntryCount         int               `json:"entryCount"`
+	SkippedNoCandidate int               `json:"skippedNoCandidate,omitempty"`
+	SkippedRules       []string          `json:"skippedRules,omitempty"`
+	Flush              FlushResult       `json:"flush"`
+	StateUpdated       bool              `json:"stateUpdated"`
+	StateError         string            `json:"stateError,omitempty"`
+	PlanID             string            `json:"planId,omitempty"`
+	Results            []RuleProbeResult `json:"results,omitempty"`
+	Warnings           []string          `json:"warnings,omitempty"`
+	AppliedAt          time.Time         `json:"appliedAt"`
 }
 
 // HealthCheckItem reports per-(domain, ip, port) reachability & TLS status.
 type HealthCheckItem struct {
 	Domain       string  `json:"domain"`
+	RuleID       string  `json:"ruleId,omitempty"`
 	IP           string  `json:"ip"`
 	Port         int     `json:"port"`
 	LoopbackOnly bool    `json:"loopbackOnly"`

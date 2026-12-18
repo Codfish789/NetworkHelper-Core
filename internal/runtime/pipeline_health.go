@@ -233,6 +233,7 @@ func (d *Daemon) RunHealthCheck(ctx context.Context, rep JobReporter) (v1.Health
 
 			item := v1.HealthCheckItem{
 				Domain:       ent.Domain,
+				RuleID:       ent.RuleID,
 				IP:           ent.IP,
 				Port:         port,
 				LoopbackOnly: isLoopback,
