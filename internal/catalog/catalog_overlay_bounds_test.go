@@ -1,7 +1,10 @@
 package catalog
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -124,4 +127,94 @@ func TestBoundedRegularFileRejectsNonRegularAndOversized(t *testing.T) {
 	if got, err := atomic.ReadBoundedRegularFile(bigFile, 1024); err != nil || len(got) != 1024 {
 		t.Fatalf("expected exact-cap ReadBoundedRegularFile to succeed, got len=%d err=%v", len(got), err)
 	}
+}
+
+func TestOverlayWriteSizeAndRuleCountCapsPreserveExistingFile(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Oversized YAML write (> maxOverlayFileBytes) fails before touching disk.
+	t.Run("byte size cap", func(t *testing.T) {
+		rulesPath := filepath.Join(t.TempDir(), "rules.yaml")
+		store, err := OpenStore(rulesPath)
+		if err != nil {
+			t.Fatalf("OpenStore: %v", err)
+		}
+		if _, _, _, err := store.Upsert(ctx, v1.Rule{
+			ID:      "keep-rule",
+			Domains: []string{"keep.example.test"},
+		}); err != nil {
+			t.Fatalf("seed Upsert: %v", err)
+		}
+		before, err := os.ReadFile(rulesPath)
+		if err != nil {
+			t.Fatalf("read rules.yaml: %v", err)
+		}
+
+		hugeRule := v1.Rule{
+			ID:      "huge-rule",
+			Domains: []string{"huge.example.test"},
+			Note:    strings.Repeat("n", int(maxOverlayFileBytes)+1024),
+		}
+		if _, _, _, err := store.Upsert(ctx, hugeRule); !errors.Is(err, atomic.ErrFileTooLarge) {
+			t.Fatalf("expected ErrFileTooLarge on oversized Upsert, got %v", err)
+		}
+		after, err := os.ReadFile(rulesPath)
+		if err != nil {
+			t.Fatalf("read rules.yaml after failed write: %v", err)
+		}
+		if !bytes.Equal(before, after) {
+			t.Fatal("oversized Upsert modified existing rules.yaml")
+		}
+		if _, err := OpenStore(rulesPath); err != nil {
+			t.Fatalf("reopen rules.yaml failed: %v", err)
+		}
+	})
+
+	// 2. MaxTotalOverlayRules cap enforced across Upsert, ImportRulesWithOptions, and ReplaceSubscriptionRules.
+	t.Run("rule count cap", func(t *testing.T) {
+		rulesPath := filepath.Join(t.TempDir(), "rules.yaml")
+		var sb strings.Builder
+		for i := 0; i < MaxTotalOverlayRules; i++ {
+			fmt.Fprintf(&sb, "- id: r-%d\n  domains:\n    - d%d.example.test\n", i, i)
+		}
+		if err := atomic.WritePrivateFile(rulesPath, []byte(sb.String())); err != nil {
+			t.Fatalf("seed rules.yaml: %v", err)
+		}
+		before, err := os.ReadFile(rulesPath)
+		if err != nil {
+			t.Fatalf("read seeded rules.yaml: %v", err)
+		}
+		store, err := OpenStore(rulesPath)
+		if err != nil {
+			t.Fatalf("OpenStore at cap: %v", err)
+		}
+
+		extra := v1.Rule{ID: "r-overflow", Domains: []string{"overflow.example.test"}}
+		if _, _, _, err := store.Upsert(ctx, extra); err == nil {
+			t.Fatal("expected Upsert past MaxTotalOverlayRules to fail")
+		}
+		if _, _, _, err := store.ImportRulesWithOptions(ctx, []v1.Rule{extra}, ImportOptions{}); err == nil {
+			t.Fatal("expected ImportRulesWithOptions past MaxTotalOverlayRules to fail")
+		}
+		if _, _, _, err := store.ReplaceSubscriptionRules(ctx, "sub-1", []v1.Rule{extra}); err == nil {
+			t.Fatal("expected ReplaceSubscriptionRules past MaxTotalOverlayRules to fail")
+		}
+
+		after, err := os.ReadFile(rulesPath)
+		if err != nil {
+			t.Fatalf("read rules.yaml after rejected mutations: %v", err)
+		}
+		if !bytes.Equal(before, after) {
+			t.Fatal("rejected cap-exceeding mutations modified existing rules.yaml")
+		}
+
+		// Updating an existing rule ID at exact cap must still succeed.
+		if _, _, _, err := store.Upsert(ctx, v1.Rule{
+			ID:      "r-0",
+			Name:    "Updated",
+			Domains: []string{"d0.example.test"},
+		}); err != nil {
+			t.Fatalf("expected updating existing rule at exact cap to succeed, got %v", err)
+		}
+	})
 }

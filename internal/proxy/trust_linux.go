@@ -219,7 +219,7 @@ func resolveNSSDir(cfg v1.ProxyConfig) string {
 }
 
 func validateNSSDirAndOwner(nssDir string, expectedUID *uint32, euid int) (dirUID, dirGID uint32, err error) {
-	if !isSafeExistingDir(nssDir) {
+	if !isSafeExistingDir(nssDir) || filepath.Clean(nssDir) == "/" {
 		return 0, 0, fmt.Errorf("unsafe NSS directory %s", nssDir)
 	}
 	info, err := os.Lstat(nssDir)
@@ -233,12 +233,19 @@ func validateNSSDirAndOwner(nssDir string, expectedUID *uint32, euid int) (dirUI
 	if !ok {
 		return 0, 0, fmt.Errorf("inspect NSS directory owner %s: unsupported stat metadata", nssDir)
 	}
-	dirUID, dirGID = st.Uid, st.Gid
+	dirUID = st.Uid
 	if expectedUID != nil && dirUID != *expectedUID {
 		return 0, 0, fmt.Errorf("NSS directory %s owned by uid %d (expected uid %d)", nssDir, dirUID, *expectedUID)
 	}
 	if euid != 0 && dirUID != uint32(euid) {
 		return 0, 0, fmt.Errorf("NSS directory %s owned by uid %d (expected current euid %d)", nssDir, dirUID, euid)
+	}
+	strictRoot := euid == 0 && dirUID == 0
+	if perr := checkNSSEntryPerm(nssDir, info.Mode(), strictRoot); perr != nil {
+		return 0, 0, perr
+	}
+	if aerr := validateNSSAncestors(nssDir, dirUID); aerr != nil {
+		return 0, 0, aerr
 	}
 	for _, name := range nssDBFileNames {
 		p := filepath.Join(nssDir, name)
@@ -252,11 +259,93 @@ func validateNSSDirAndOwner(nssDir string, expectedUID *uint32, euid int) (dirUI
 		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
 			return 0, 0, fmt.Errorf("unsafe NSS database file %s: symlink or non-regular file", p)
 		}
-		if fst, ok := fi.Sys().(*syscall.Stat_t); ok && fst.Uid != dirUID && fst.Uid != 0 {
+		fst, ok := fi.Sys().(*syscall.Stat_t)
+		if !ok {
+			return 0, 0, fmt.Errorf("inspect NSS database file owner %s: unsupported stat metadata", p)
+		}
+		if fst.Uid != dirUID && fst.Uid != 0 {
 			return 0, 0, fmt.Errorf("unsafe owner uid %d on NSS database file %s (expected %d)", fst.Uid, p, dirUID)
 		}
+		if fst.Nlink > 1 {
+			return 0, 0, fmt.Errorf("unsafe NSS database file %s: multiple hard links", p)
+		}
+		if perr := checkNSSEntryPerm(p, fi.Mode(), strictRoot); perr != nil {
+			return 0, 0, perr
+		}
 	}
-	return dirUID, dirGID, nil
+	if euid == 0 && dirUID != 0 {
+		// Drop into the owner's primary group from the account database; never inherit the
+		// group of the NSS directory, which the directory owner can chgrp to any of its groups.
+		gid, gerr := resolveNSSDropGID(dirUID, lookupNSSUserByID)
+		if gerr != nil {
+			return 0, 0, gerr
+		}
+		return dirUID, gid, nil
+	}
+	return dirUID, uint32(os.Getegid()), nil
+}
+
+// lookupNSSUserByID is the account database lookup used to resolve the privilege-drop group.
+var lookupNSSUserByID = user.LookupId
+
+// validateNSSAncestors walks every ancestor of nssDir up to "/" and rejects symlinked,
+// foreign-owned, or non-sticky group/world-writable directories that would allow another
+// local user to swap the NSS database out from under the privileged process.
+func validateNSSAncestors(nssDir string, dirUID uint32) error {
+	for _, anc := range nssAncestors(filepath.Clean(nssDir)) {
+		fi, err := os.Lstat(anc)
+		if err != nil {
+			return fmt.Errorf("stat NSS ancestor %s: %w", anc, err)
+		}
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		if !ok {
+			return fmt.Errorf("inspect NSS ancestor %s: unsupported stat metadata", anc)
+		}
+		if cerr := checkNSSAncestorEntry(anc, fi.Mode(), st.Uid, dirUID); cerr != nil {
+			return cerr
+		}
+	}
+	return nil
+}
+
+// stageNSSImportCert writes the public CA certificate PEM to a fresh root-owned 0644 file inside
+// the fixed sticky staging directory so a privilege-dropped certutil can read but never modify it.
+func stageNSSImportCert(stageDir string, certPEM []byte) (string, error) {
+	fi, err := os.Lstat(stageDir)
+	if err != nil {
+		return "", fmt.Errorf("stat NSS staging directory %s: %w", stageDir, err)
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return "", fmt.Errorf("inspect NSS staging directory %s: unsupported stat metadata", stageDir)
+	}
+	if cerr := checkNSSAncestorEntry(stageDir, fi.Mode(), st.Uid, uint32(os.Geteuid())); cerr != nil {
+		return "", cerr
+	}
+	tmp, err := os.CreateTemp(stageDir, nssStagePattern)
+	if err != nil {
+		return "", fmt.Errorf("create temp CA cert for NSS import: %w", err)
+	}
+	tmpPath := tmp.Name()
+	fail := func(e error) (string, error) {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return "", e
+	}
+	if _, werr := tmp.Write(certPEM); werr != nil {
+		return fail(fmt.Errorf("write temp CA cert for NSS import: %w", werr))
+	}
+	if cerr := tmp.Chmod(nssStageFileMode); cerr != nil {
+		return fail(fmt.Errorf("chmod temp CA cert for NSS import: %w", cerr))
+	}
+	if serr := tmp.Sync(); serr != nil {
+		return fail(fmt.Errorf("sync temp CA cert for NSS import: %w", serr))
+	}
+	if cerr := tmp.Close(); cerr != nil {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("close temp CA cert for NSS import: %w", cerr)
+	}
+	return tmpPath, nil
 }
 
 func resolveOwnerHome(dirUID uint32, hint string) string {
@@ -339,35 +428,19 @@ func platformInstallNSSTrust(ctx context.Context, pair *CAPair, cfg v1.ProxyConf
 	if target.dir == "" {
 		return nil
 	}
-	dirUID, dirGID, verr := validateNSSDirAndOwner(target.dir, target.expectedUID, euid)
+	dirUID, _, verr := validateNSSDirAndOwner(target.dir, target.expectedUID, euid)
 	if verr != nil {
 		return verr
 	}
 	certInputPath := pair.CertPath
 	if euid == 0 && dirUID != 0 {
-		// caDir may be 0700 root-only; stage only the public CA certificate PEM in a temporary
-		// file owned by the dropped UID/GID so unprivileged certutil can read it safely.
-		tmp, terr := os.CreateTemp("", "nh-ca-*.pem")
-		if terr != nil {
-			return fmt.Errorf("create temp CA cert for NSS import: %w", terr)
+		// caDir may be 0700 root-only; stage only the public CA certificate PEM in a root-owned
+		// world-readable temporary file so the unprivileged certutil can read but never alter it.
+		tmpPath, serr := stageNSSImportCert(nssStageDir, pair.CertPEM)
+		if serr != nil {
+			return serr
 		}
-		tmpPath := tmp.Name()
 		defer func() { _ = os.Remove(tmpPath) }()
-		if _, werr := tmp.Write(pair.CertPEM); werr != nil {
-			_ = tmp.Close()
-			return fmt.Errorf("write temp CA cert for NSS import: %w", werr)
-		}
-		if cerr := tmp.Chmod(0o600); cerr != nil {
-			_ = tmp.Close()
-			return fmt.Errorf("chmod temp CA cert for NSS import: %w", cerr)
-		}
-		if oerr := tmp.Chown(int(dirUID), int(dirGID)); oerr != nil {
-			_ = tmp.Close()
-			return fmt.Errorf("chown temp CA cert for NSS import: %w", oerr)
-		}
-		if cerr := tmp.Close(); cerr != nil {
-			return fmt.Errorf("close temp CA cert for NSS import: %w", cerr)
-		}
 		certInputPath = tmpPath
 	}
 	out, rerr := runCertutilForNSSDir(ctx, certutilBin, target, "-d", "sql:"+target.dir, "-A", "-t", "C,,", "-n", nssNickname, "-i", certInputPath)

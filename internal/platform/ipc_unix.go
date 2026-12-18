@@ -7,8 +7,11 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
+
+	"github.com/Codfish789/NetworkHelper-Core/internal/storage/atomic"
 )
 
 type unixPeerListener struct {
@@ -27,6 +30,85 @@ func isSharedSystemDir(dir string) bool {
 	}
 }
 
+func isRootCompatSymlink(cleanPath string) bool {
+	switch cleanPath {
+	case "/tmp", "/var", "/var/run", "/etc":
+		return true
+	default:
+		return false
+	}
+}
+
+func validateIPCAncestors(dir string, uid int, requireExist bool) error {
+	cleaned := filepath.Clean(dir)
+	if !filepath.IsAbs(cleaned) || cleaned == "/" {
+		return fmt.Errorf("unsafe ipc directory %s", dir)
+	}
+	checkDir := func(p string) (bool, error) {
+		info, err := os.Lstat(p)
+		if err != nil {
+			if os.IsNotExist(err) && !requireExist {
+				return false, nil
+			}
+			return false, fmt.Errorf("stat ipc ancestor %s: %w", p, err)
+		}
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			return false, fmt.Errorf("inspect ipc ancestor %s: unsupported stat metadata", p)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			if st.Uid == 0 && isRootCompatSymlink(p) {
+				target, rerr := filepath.EvalSymlinks(p)
+				if rerr != nil {
+					return false, fmt.Errorf("resolve ipc ancestor symlink %s: %w", p, rerr)
+				}
+				tinfo, serr := os.Stat(target)
+				if serr != nil || !tinfo.IsDir() {
+					return false, fmt.Errorf("ipc ancestor symlink %s does not point to a directory", p)
+				}
+				tst, tok := tinfo.Sys().(*syscall.Stat_t)
+				if !tok || tst.Uid != 0 {
+					return false, fmt.Errorf("ipc ancestor symlink %s target is not owned by root", p)
+				}
+				if tinfo.Mode().Perm()&0o022 != 0 && tinfo.Mode()&os.ModeSticky == 0 {
+					return false, fmt.Errorf("ipc ancestor symlink %s target is group/world-writable without sticky bit (%#o)", p, tinfo.Mode().Perm())
+				}
+				return true, nil
+			}
+			return false, fmt.Errorf("refusing symlinked ipc ancestor %s", p)
+		}
+		if !info.IsDir() {
+			return false, fmt.Errorf("ipc ancestor %s is not a directory", p)
+		}
+		if st.Uid != 0 && int(st.Uid) != uid {
+			return false, fmt.Errorf("ipc ancestor %s owned by uid %d (expected %d or root)", p, st.Uid, uid)
+		}
+		if info.Mode().Perm()&0o022 != 0 && info.Mode()&os.ModeSticky == 0 {
+			return false, fmt.Errorf("ipc ancestor %s is group/world-writable without sticky bit (%#o)", p, info.Mode().Perm())
+		}
+		return true, nil
+	}
+	if _, err := checkDir("/"); err != nil {
+		return err
+	}
+	parent := filepath.Dir(cleaned)
+	cur := "/"
+	for _, part := range strings.Split(strings.TrimPrefix(parent, "/"), "/") {
+		if part == "" {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		exists, err := checkDir(cur)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return nil
+		}
+	}
+	return nil
+}
+
 // ListenIPC creates a Unix Domain Socket in an owner-restricted dedicated directory with 0600 permissions
 // and peer UID authentication on every accepted connection.
 func ListenIPC(socketPath string) (net.Listener, error) {
@@ -42,26 +124,20 @@ func ListenIPC(socketPath string) (net.Listener, error) {
 		return nil, fmt.Errorf("refusing to place IPC socket directly in shared system directory %s; use a dedicated subdirectory", dir)
 	}
 
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("create ipc dir %s: %w", dir, err)
-	}
-	dinfo, err := os.Lstat(dir)
-	if err != nil {
-		return nil, fmt.Errorf("stat ipc dir %s: %w", dir, err)
-	}
-	if dinfo.Mode()&os.ModeSymlink != 0 || !dinfo.IsDir() {
-		return nil, fmt.Errorf("refusing symlink or non-directory ipc dir %s", dir)
-	}
 	uid := os.Geteuid()
-	if st, ok := dinfo.Sys().(*syscall.Stat_t); ok {
-		if int(st.Uid) != uid && st.Uid != 0 {
-			return nil, fmt.Errorf("ipc dir %s owned by uid %d (expected %d or root)", dir, st.Uid, uid)
-		}
-		if dinfo.Mode().Perm()&0o077 != 0 {
-			if err := os.Chmod(dir, 0o700); err != nil {
-				return nil, fmt.Errorf("tighten ipc dir %s permissions: %w", dir, err)
-			}
-		}
+	if err := validateIPCAncestors(dir, uid, false); err != nil {
+		return nil, err
+	}
+	if err := atomic.EnsurePrivateDir(dir); err != nil {
+		return nil, fmt.Errorf("harden ipc dir %s: %w", dir, err)
+	}
+	if err := validateIPCAncestors(dir, uid, true); err != nil {
+		return nil, err
+	}
+	if realDir, rerr := filepath.EvalSymlinks(dir); rerr != nil {
+		return nil, fmt.Errorf("resolve ipc dir %s: %w", dir, rerr)
+	} else if isSharedSystemDir(realDir) {
+		return nil, fmt.Errorf("refusing to place IPC socket directly in shared system directory %s; use a dedicated subdirectory", realDir)
 	}
 
 	if info, err := os.Lstat(absPath); err == nil {

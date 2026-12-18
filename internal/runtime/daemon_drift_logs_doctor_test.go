@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/Codfish789/NetworkHelper-Core/internal/config"
+	"github.com/Codfish789/NetworkHelper-Core/internal/storage/atomic"
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
 )
 
@@ -173,7 +174,7 @@ func TestReadOnlyDoctorUsesComputeAttemptSpacing(t *testing.T) {
   intervalSec: 60
   attemptsPerInterval: 120
 `
-	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+	if err := atomic.WritePrivateFile(filepath.Join(dir, "config.yaml"), []byte(cfgYAML)); err != nil {
 		t.Fatalf("write config.yaml: %v", err)
 	}
 

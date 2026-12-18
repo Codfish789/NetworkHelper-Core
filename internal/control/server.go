@@ -178,12 +178,27 @@ func (s *Server) logAPIRequest(r *http.Request, status int, dur time.Duration, t
 	s.daemon.Logs().Debug("control", fmt.Sprintf("%s %s -> %d", method, path, status), fields)
 }
 
+type transportContextKey struct{}
+
+func withRequestTransport(r *http.Request, transport string) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), transportContextKey{}, transport))
+}
+
+func requestTransport(r *http.Request) string {
+	if r != nil {
+		if t, ok := r.Context().Value(transportContextKey{}).(string); ok && t != "" {
+			return t
+		}
+	}
+	return "http"
+}
+
 // Handler returns the secured HTTP handler ready for net/http.Server over TCP or IPC listeners.
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		sw := &statusCapturingWriter{ResponseWriter: w, status: http.StatusOK}
-		s.serveWithSecurity(sw, r)
+		s.serveWithSecurity(sw, withRequestTransport(r, "http"))
 		s.logAPIRequest(r, sw.status, time.Since(start), "http")
 	})
 }
@@ -231,7 +246,7 @@ func (s *Server) HandlerIPC() http.Handler {
 		if s.secret != "" && !s.authenticateRequest(sw, r, false) {
 			return
 		}
-		s.mux.ServeHTTP(sw, r)
+		s.mux.ServeHTTP(sw, withRequestTransport(r, "ipc"))
 	})
 }
 

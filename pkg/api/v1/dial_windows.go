@@ -324,8 +324,8 @@ type winPipeClientConn struct {
 	writeIOEv     windows.Handle
 	readIOInUse   atomic.Bool
 	writeIOInUse  atomic.Bool
-	readDeadline  atomic.Int64
-	writeDeadline atomic.Int64
+	readDeadline  atomic.Pointer[time.Time]
+	writeDeadline atomic.Pointer[time.Time]
 	closedFlag    atomic.Bool
 
 	mu       sync.Mutex
@@ -453,7 +453,7 @@ func (c *winPipeClientConn) beginIO(isWrite bool) (windows.Handle, windows.Handl
 	return c.handle, c.closeEvent, dlB, true
 }
 
-func (c *winPipeClientConn) waitIO(h, closeEv windows.Handle, dlB *clientDeadlineBroadcaster, ov *windows.Overlapped, ioEvent windows.Handle, deadline *atomic.Int64, isWrite bool) (int, error) {
+func (c *winPipeClientConn) waitIO(h, closeEv windows.Handle, dlB *clientDeadlineBroadcaster, ov *windows.Overlapped, ioEvent windows.Handle, deadline *atomic.Pointer[time.Time], isWrite bool) (int, error) {
 	for {
 		dlEv, ok := dlB.acquire()
 		if !ok {
@@ -465,8 +465,8 @@ func (c *winPipeClientConn) waitIO(h, closeEv windows.Handle, dlB *clientDeadlin
 		}
 
 		timeoutMs := uint32(windows.INFINITE)
-		if dl := deadline.Load(); dl > 0 {
-			rem := time.Until(time.Unix(0, dl))
+		if dl := deadline.Load(); dl != nil {
+			rem := time.Until(*dl)
 			if rem <= 0 {
 				dlB.release(dlEv)
 				n, cerr := cancelAndWaitOverlappedClient(h, ov)
@@ -512,7 +512,7 @@ func (c *winPipeClientConn) waitIO(h, closeEv windows.Handle, dlB *clientDeadlin
 			continue
 		case uint32(windows.WAIT_TIMEOUT):
 			// Re-check deadline in case it was extended, cleared, or clamped above MaxUint32 ms.
-			if dl := deadline.Load(); dl == 0 || time.Until(time.Unix(0, dl)) > 0 {
+			if dl := deadline.Load(); dl == nil || time.Until(*dl) > 0 {
 				continue
 			}
 			n, cerr := cancelAndWaitOverlappedClient(h, ov)
@@ -547,7 +547,7 @@ func (c *winPipeClientConn) Read(b []byte) (int, error) {
 	if c.closedFlag.Load() {
 		return 0, net.ErrClosed
 	}
-	if dl := c.readDeadline.Load(); dl > 0 && time.Until(time.Unix(0, dl)) <= 0 {
+	if dl := c.readDeadline.Load(); dl != nil && time.Until(*dl) <= 0 {
 		return 0, pipeTimeoutErr{}
 	}
 
@@ -614,7 +614,7 @@ func (c *winPipeClientConn) Write(b []byte) (int, error) {
 		if c.closedFlag.Load() {
 			return total, net.ErrClosed
 		}
-		if dl := c.writeDeadline.Load(); dl > 0 && time.Until(time.Unix(0, dl)) <= 0 {
+		if dl := c.writeDeadline.Load(); dl != nil && time.Until(*dl) <= 0 {
 			return total, pipeTimeoutErr{}
 		}
 		chunk := b[total:]
@@ -692,25 +692,23 @@ func (c *winPipeClientConn) SetDeadline(t time.Time) error {
 	return c.SetWriteDeadline(t)
 }
 
-func encodeDeadlineNano(t time.Time) int64 {
+func storeClientPipeDeadline(dst *atomic.Pointer[time.Time], t time.Time) {
 	if t.IsZero() {
-		return 0
+		dst.Store(nil)
+		return
 	}
-	ns := t.UnixNano()
-	if ns <= 0 {
-		return 1
-	}
-	return ns
+	cp := t
+	dst.Store(&cp)
 }
 
 func (c *winPipeClientConn) SetReadDeadline(t time.Time) error {
-	c.readDeadline.Store(encodeDeadlineNano(t))
+	storeClientPipeDeadline(&c.readDeadline, t)
 	c.readDeadlineB.notify()
 	return nil
 }
 
 func (c *winPipeClientConn) SetWriteDeadline(t time.Time) error {
-	c.writeDeadline.Store(encodeDeadlineNano(t))
+	storeClientPipeDeadline(&c.writeDeadline, t)
 	c.writeDeadlB.notify()
 	return nil
 }

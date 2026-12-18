@@ -1047,7 +1047,7 @@ func OpenStore(path string) (*Store, error) {
 	}, nil
 }
 
-const maxConfigFileBytes = 4 << 20 // 4 MiB strict read cap
+const maxConfigFileBytes = 4 << 20 // 4 MiB strict read/write cap
 
 // LoadFile reads and prepares a YAML config file. Missing files return Default().
 // Symlinks, non-regular files, untrusted owners, group/world-writable files, oversized files,
@@ -1155,5 +1155,9 @@ func writeYAML(path string, cfg v1.Config) error {
 		return fmt.Errorf("marshal config yaml: %w", err)
 	}
 	header := "# NetworkHelper-Core configuration\n# Managed transactionally by networkhelper-core.\n\n"
-	return atomic.WritePrivateFile(path, append([]byte(header), body...))
+	out := append([]byte(header), body...)
+	if int64(len(out)) > maxConfigFileBytes {
+		return fmt.Errorf("config file size %d exceeds maximum of %d bytes: %w", len(out), maxConfigFileBytes, atomic.ErrFileTooLarge)
+	}
+	return atomic.WritePrivateFile(path, out)
 }

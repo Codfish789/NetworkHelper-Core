@@ -3,6 +3,7 @@ package control
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -273,5 +274,92 @@ func TestSSESlowSubscriberResyncAndMonotonicGapCursor(t *testing.T) {
 	}
 	if resyncID <= 0 || liveID <= resyncID {
 		t.Fatalf("CORE-M3: expected strictly monotonic SSE IDs after gap resync_required (resyncID=%d, liveID=%d)", resyncID, liveID)
+	}
+}
+
+type failingSSEResponseWriter struct {
+	hdr        http.Header
+	status     int
+	writeErr   error
+	flushErr   error
+	failOnCall int
+	writes     int
+}
+
+func (f *failingSSEResponseWriter) Header() http.Header {
+	if f.hdr == nil {
+		f.hdr = make(http.Header)
+	}
+	return f.hdr
+}
+
+func (f *failingSSEResponseWriter) WriteHeader(code int) { f.status = code }
+
+func (f *failingSSEResponseWriter) Write(p []byte) (int, error) {
+	f.writes++
+	if f.writeErr != nil && (f.failOnCall == 0 || f.writes >= f.failOnCall) {
+		return 0, f.writeErr
+	}
+	return len(p), nil
+}
+
+func (f *failingSSEResponseWriter) FlushError() error { return f.flushErr }
+
+func TestHandleSSELogsNonCanceledWriteAndFlushErrors(t *testing.T) {
+	d := newControlTestDaemon(t)
+	d.Logs().Clear()
+
+	ctrl := NewServer(Options{
+		Daemon: d,
+		Secret: "test-sse-write-err-secret",
+		RateLimits: RateLimitConfig{
+			DisableRateLimiting: true,
+		},
+	})
+
+	// 1. Non-canceled write error on HTTP handler is logged with error/cursor/transport.
+	wHTTP := &failingSSEResponseWriter{writeErr: errors.New("broken pipe simulated")}
+	reqHTTP := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:35566/api/v1/events?cursor=7", nil)
+	reqHTTP.Header.Set("Authorization", "Bearer test-sse-write-err-secret")
+	ctrl.Handler().ServeHTTP(wHTTP, reqHTTP)
+
+	warns := d.Logs().QueryFilter(runtime.LogFilter{Level: "warn", Component: "control", Search: "SSE stream write closed"})
+	if len(warns) != 1 {
+		t.Fatalf("expected 1 SSE write-closed warn log, got %d: %+v", len(warns), warns)
+	}
+	if warns[0].Fields["transport"] != "http" || warns[0].Fields["cursor"] != int64(7) || warns[0].Fields["error"] != "broken pipe simulated" {
+		t.Fatalf("unexpected SSE warn log fields: %+v", warns[0].Fields)
+	}
+
+	// 2. Non-canceled flush error on IPC handler is logged with transport="ipc".
+	wIPC := &failingSSEResponseWriter{flushErr: errors.New("flush timeout simulated")}
+	reqIPC := httptest.NewRequest(http.MethodGet, "http://ipc.local/api/v1/events?cursor=12", nil)
+	reqIPC.Header.Set("Authorization", "Bearer test-sse-write-err-secret")
+	ctrl.HandlerIPC().ServeHTTP(wIPC, reqIPC)
+
+	warns = d.Logs().QueryFilter(runtime.LogFilter{Level: "warn", Component: "control", Search: "SSE stream write closed"})
+	if len(warns) != 2 {
+		t.Fatalf("expected 2 SSE write-closed warn logs, got %d: %+v", len(warns), warns)
+	}
+	if warns[1].Fields["transport"] != "ipc" || warns[1].Fields["cursor"] != int64(12) || warns[1].Fields["error"] != "flush timeout simulated" {
+		t.Fatalf("unexpected IPC SSE warn log fields: %+v", warns[1].Fields)
+	}
+
+	// 3. context.Canceled error and canceled request context are NOT logged.
+	wCanceled := &failingSSEResponseWriter{writeErr: context.Canceled}
+	reqCanceled := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:35566/api/v1/events", nil)
+	reqCanceled.Header.Set("Authorization", "Bearer test-sse-write-err-secret")
+	ctrl.Handler().ServeHTTP(wCanceled, reqCanceled)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	wCtxDone := &failingSSEResponseWriter{writeErr: errors.New("closed after cancel")}
+	reqCtxDone := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:35566/api/v1/events", nil).WithContext(ctx)
+	reqCtxDone.Header.Set("Authorization", "Bearer test-sse-write-err-secret")
+	ctrl.Handler().ServeHTTP(wCtxDone, reqCtxDone)
+
+	warnsAfter := d.Logs().QueryFilter(runtime.LogFilter{Level: "warn", Component: "control", Search: "SSE stream write closed"})
+	if len(warnsAfter) != 2 {
+		t.Fatalf("expected canceled SSE write errors not to be logged, got %d: %+v", len(warnsAfter), warnsAfter)
 	}
 }

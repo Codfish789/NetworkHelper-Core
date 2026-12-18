@@ -7,7 +7,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"runtime"
 	"strings"
+	"syscall"
 	"unsafe"
 
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
@@ -38,13 +40,15 @@ func openWinCertStore(storeName string, flags uint32) (windows.Handle, error) {
 	if err != nil {
 		return 0, err
 	}
-	return windows.CertOpenStore(
+	store, err := windows.CertOpenStore(
 		certStoreProvSystemW,
 		0,
 		0,
 		flags,
 		uintptr(unsafe.Pointer(namePtr)),
 	)
+	runtime.KeepAlive(namePtr)
+	return store, err
 }
 
 func certContextSHA256(cc *windows.CertContext) string {
@@ -111,8 +115,12 @@ func platformInstallSystemTrust(_ context.Context, pair *CAPair) error {
 	}
 	defer func() { _ = windows.CertCloseStore(store, 0) }()
 
+	if err := procCertAddEncodedCertToStore.Find(); err != nil {
+		return fmt.Errorf("resolve CertAddEncodedCertificateToStore: %w", err)
+	}
 	raw := pair.Cert.Raw
-	r1, _, callErr := procCertAddEncodedCertToStore.Call(
+	r1, _, callErr := syscall.SyscallN(
+		procCertAddEncodedCertToStore.Addr(),
 		uintptr(store),
 		uintptr(certEncodingX509AndPKCS7),
 		uintptr(unsafe.Pointer(&raw[0])),
@@ -120,8 +128,12 @@ func platformInstallSystemTrust(_ context.Context, pair *CAPair) error {
 		uintptr(certStoreAddReplaceExisting),
 		0,
 	)
+	runtime.KeepAlive(raw)
 	if r1 == 0 {
-		return fmt.Errorf("CertAddEncodedCertificateToStore failed: %w", callErr)
+		if callErr != 0 {
+			return fmt.Errorf("CertAddEncodedCertificateToStore failed: %w", callErr)
+		}
+		return fmt.Errorf("CertAddEncodedCertificateToStore failed")
 	}
 	return nil
 }
@@ -142,6 +154,12 @@ func removeCertFromStore(storeName string, locationFlag uint32, targetFP string)
 	}
 	defer func() { _ = windows.CertCloseStore(store, 0) }()
 
+	for _, proc := range []*windows.LazyProc{procCertDuplicateCertContext, procCertDeleteCertFromStore, procCertFreeCertContext} {
+		if err := proc.Find(); err != nil {
+			return 0, fmt.Errorf("resolve %s: %w", proc.Name, err)
+		}
+	}
+
 	// Collect matching duplicated contexts before deleting so store mutation never skips entries.
 	var toDelete []uintptr
 	var prev *windows.CertContext
@@ -152,7 +170,7 @@ func removeCertFromStore(storeName string, locationFlag uint32, targetFP string)
 				break
 			}
 			for _, dup := range toDelete {
-				_, _, _ = procCertFreeCertContext.Call(dup)
+				_, _, _ = syscall.SyscallN(procCertFreeCertContext.Addr(), dup)
 			}
 			return 0, enumErr
 		}
@@ -160,11 +178,12 @@ func removeCertFromStore(storeName string, locationFlag uint32, targetFP string)
 			break
 		}
 		if certContextSHA256(cur) == targetFP {
-			dup, _, _ := procCertDuplicateCertContext.Call(uintptr(unsafe.Pointer(cur)))
+			dup, _, _ := syscall.SyscallN(procCertDuplicateCertContext.Addr(), uintptr(unsafe.Pointer(cur)))
+			runtime.KeepAlive(cur)
 			if dup == 0 {
 				_ = windows.CertFreeCertificateContext(cur)
 				for _, d := range toDelete {
-					_, _, _ = procCertFreeCertContext.Call(d)
+					_, _, _ = syscall.SyscallN(procCertFreeCertContext.Addr(), d)
 				}
 				return 0, fmt.Errorf("CertDuplicateCertificateContext failed")
 			}
@@ -174,12 +193,15 @@ func removeCertFromStore(storeName string, locationFlag uint32, targetFP string)
 	}
 	for i, dup := range toDelete {
 		// CertDeleteCertificateFromStore always frees the passed context, even on failure.
-		r1, _, delErr := procCertDeleteCertFromStore.Call(dup)
+		r1, _, delErr := syscall.SyscallN(procCertDeleteCertFromStore.Addr(), dup)
 		if r1 == 0 {
 			for _, rem := range toDelete[i+1:] {
-				_, _, _ = procCertFreeCertContext.Call(rem)
+				_, _, _ = syscall.SyscallN(procCertFreeCertContext.Addr(), rem)
 			}
-			return removed, fmt.Errorf("CertDeleteCertificateFromStore failed: %w", delErr)
+			if delErr != 0 {
+				return removed, fmt.Errorf("CertDeleteCertificateFromStore failed: %w", delErr)
+			}
+			return removed, fmt.Errorf("CertDeleteCertificateFromStore failed")
 		}
 		removed++
 	}

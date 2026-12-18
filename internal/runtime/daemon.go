@@ -1008,6 +1008,8 @@ func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v
 			if strings.EqualFold(strings.TrimSpace(c.Proxy.SNIMode), "real") {
 				c.Proxy.SNIMode = "auto"
 			}
+		} else if before.Modes.SNIGuard && req.ProxyEnabled == nil {
+			c.Proxy.Enabled = false
 		}
 		return nil
 	})
@@ -1086,6 +1088,15 @@ func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v
 				d.SyncProxyAllowlist()
 				d.auditLog.Record("config.patch", "api", "error", fmt.Sprintf("proxy auto-restart failed: %v", perr), nil)
 				return v1.ConfigResponse{}, v1.NewAPIError(v1.ErrCodeProxyNotReady, fmt.Sprintf("failed to restart SNI Proxy for SNI Guard: %v", perr), false, nil)
+			}
+		}
+	} else if !updated.Proxy.Enabled && d.proxySrv.Status().Running {
+		if serr := d.StopProxy(ctx); serr != nil {
+			d.logs.Warn("proxy", fmt.Sprintf("Failed to stop local proxy after disabling SNI Guard/proxy: %v", serr), map[string]any{
+				"error": serr.Error(),
+			})
+			if d.proxySrv.Status().Running {
+				d.proxySrv.MarkRestartRequired()
 			}
 		}
 	} else if proxyConfigChanged(before.Proxy, updated.Proxy) || before.Modes.SNIGuard != updated.Modes.SNIGuard {
@@ -1246,7 +1257,7 @@ func isVersionConflict(err error) bool {
 
 func proxyConfigChanged(a, b v1.ProxyConfig) bool {
 	// AllowAll and AllowedDomains are hot-reloaded live via SyncProxyAllowlist and do not require restart.
-	return a.Listen != b.Listen || a.HTTPListen != b.HTTPListen || a.CADir != b.CADir ||
+	return a.Enabled != b.Enabled || a.Listen != b.Listen || a.HTTPListen != b.HTTPListen || a.CADir != b.CADir ||
 		a.SNIMode != b.SNIMode || a.InsecureUpstream != b.InsecureUpstream ||
 		a.IdleTimeoutSec != b.IdleTimeoutSec || a.MaxConnections != b.MaxConnections
 }

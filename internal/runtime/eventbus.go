@@ -232,7 +232,7 @@ func (b *EventBus) Subscribe(afterSeq int64) (*EventSubscription, error) {
 
 	if afterSeq > 0 {
 		if len(b.ring) == 0 {
-			if afterSeq < b.seq {
+			if afterSeq != b.seq {
 				gap = true
 			}
 		} else {

@@ -34,6 +34,28 @@ func TestEventBusBacklogAndGapDetection(t *testing.T) {
 	if !sub2.Gap || sub2.Cursor != bus.Cursor() {
 		t.Fatalf("expected resync gap=true with atomic cursor when cursor fell behind ring buffer: gap=%v cursor=%d", sub2.Gap, sub2.Cursor)
 	}
+
+	// Fresh empty EventBus (e.g. after daemon restart, seq == 0): stale afterSeq > 0 must signal Gap=true.
+	fresh := NewEventBus()
+	subStale, err := fresh.Subscribe(42)
+	if err != nil {
+		t.Fatalf("Subscribe stale on empty bus failed: %v", err)
+	}
+	defer subStale.Close()
+	if !subStale.Gap || subStale.Cursor != 0 || len(subStale.Backlog) != 0 {
+		t.Fatalf("expected gap=true cursor=0 on fresh empty bus with afterSeq=42, got gap=%v cursor=%d backlog=%d",
+			subStale.Gap, subStale.Cursor, len(subStale.Backlog))
+	}
+
+	subZero, err := fresh.Subscribe(0)
+	if err != nil {
+		t.Fatalf("Subscribe zero on empty bus failed: %v", err)
+	}
+	defer subZero.Close()
+	if subZero.Gap || subZero.Cursor != 0 {
+		t.Fatalf("expected gap=false cursor=0 on fresh empty bus with afterSeq=0, got gap=%v cursor=%d",
+			subZero.Gap, subZero.Cursor)
+	}
 }
 
 func TestJobManagerIdempotencyAndCancel(t *testing.T) {

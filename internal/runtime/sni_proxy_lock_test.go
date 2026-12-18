@@ -55,17 +55,90 @@ func TestSNIGuardAutoStartsAndLocksProxy(t *testing.T) {
 		t.Fatalf("expected SNI Proxy to remain running after rejected StopProxy")
 	}
 
-	// Disabling SNI Guard unlocks StopProxy.
+	// Disabling SNI Guard clears proxy.Enabled and automatically stops the running proxy.
 	sniOff := false
-	if _, err := d.UpdateConfig(ctx, v1.ConfigPatchRequest{
+	respOff, err := d.UpdateConfig(ctx, v1.ConfigPatchRequest{
 		SNIGuard: &sniOff,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("UpdateConfig(SNIGuard=false): %v", err)
 	}
-	if err := d.StopProxy(ctx); err != nil {
-		t.Fatalf("StopProxy after disabling SNI Guard failed: %v", err)
+	if respOff.Config.Proxy.Enabled {
+		t.Fatalf("expected Proxy.Enabled cleared when SNI Guard is disabled without explicit proxyEnabled")
 	}
 	if d.ProxyStatus().Running {
-		t.Fatalf("expected SNI Proxy to be stopped")
+		t.Fatalf("expected SNI Proxy to stop automatically when SNI Guard is disabled")
+	}
+	if err := d.StopProxy(ctx); err != nil {
+		t.Fatalf("idempotent StopProxy after disabling SNI Guard failed: %v", err)
+	}
+}
+
+func TestProxyLifecycleDriftOnConfigDisableAndProxyConfigChanged(t *testing.T) {
+	if !proxyConfigChanged(v1.ProxyConfig{Enabled: false}, v1.ProxyConfig{Enabled: true}) {
+		t.Fatal("expected proxyConfigChanged to detect Enabled false->true")
+	}
+	if !proxyConfigChanged(v1.ProxyConfig{Enabled: true}, v1.ProxyConfig{Enabled: false}) {
+		t.Fatal("expected proxyConfigChanged to detect Enabled true->false")
+	}
+
+	d, _ := newRuntimeTestDaemon(t)
+	ctx := context.Background()
+	httpOff := config.ProxyHTTPOff
+
+	// 1. Disabling SNI Guard with explicit ProxyEnabled=true keeps proxy running and marks RestartRequired.
+	if _, err := d.UpdateConfig(ctx, v1.ConfigPatchRequest{
+		ProxyListen:     strPtr("127.0.0.1:0"),
+		ProxyHTTPListen: &httpOff,
+		SNIGuard:        boolPtr(true),
+	}); err != nil {
+		t.Fatalf("enable SNIGuard: %v", err)
+	}
+	respKeep, err := d.UpdateConfig(ctx, v1.ConfigPatchRequest{
+		SNIGuard:     boolPtr(false),
+		ProxyEnabled: boolPtr(true),
+	})
+	if err != nil {
+		t.Fatalf("disable SNIGuard while keeping proxy enabled: %v", err)
+	}
+	if !respKeep.Config.Proxy.Enabled {
+		t.Fatal("expected explicit ProxyEnabled=true preserved")
+	}
+	if st := d.ProxyStatus(); !st.Running || !st.RestartRequired {
+		t.Fatalf("expected proxy still running with RestartRequired=true, got %+v", st)
+	}
+
+	// 2. Explicitly patching ProxyEnabled=false stops the running proxy.
+	respStop, err := d.UpdateConfig(ctx, v1.ConfigPatchRequest{
+		ProxyEnabled: boolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("disable ProxyEnabled: %v", err)
+	}
+	if respStop.Config.Proxy.Enabled {
+		t.Fatal("expected Proxy.Enabled=false")
+	}
+	if d.ProxyStatus().Running {
+		t.Fatal("expected running proxy to stop when ProxyEnabled is patched to false")
+	}
+
+	// 3. Switching legacy hostsMode="ip" from SNI Guard clears Proxy.Enabled and stops the proxy.
+	if _, err := d.UpdateConfig(ctx, v1.ConfigPatchRequest{
+		SNIGuard: boolPtr(true),
+	}); err != nil {
+		t.Fatalf("re-enable SNIGuard: %v", err)
+	}
+	if !d.ProxyStatus().Running {
+		t.Fatal("expected proxy running after re-enabling SNIGuard")
+	}
+	respIP, err := d.UpdateConfig(ctx, v1.ConfigPatchRequest{
+		HostsMode: strPtr("ip"),
+	})
+	if err != nil {
+		t.Fatalf("switch hostsMode=ip: %v", err)
+	}
+	if respIP.Config.Proxy.Enabled || d.ProxyStatus().Running {
+		t.Fatalf("expected hostsMode=ip to clear Proxy.Enabled and stop proxy; enabled=%v running=%v",
+			respIP.Config.Proxy.Enabled, d.ProxyStatus().Running)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -148,5 +149,55 @@ func TestWindowsNamedPipeCloseReturnsNetErrClosedAndDeadlineMatchesErrDeadlineEx
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("client Read did not unblock on Close()")
+	}
+}
+
+func TestNamedPipeConnPreservesMonotonicDeadline(t *testing.T) {
+	rB, err := newDeadlineBroadcaster()
+	if err != nil {
+		t.Fatalf("newDeadlineBroadcaster read: %v", err)
+	}
+	defer rB.close()
+	wB, err := newDeadlineBroadcaster()
+	if err != nil {
+		t.Fatalf("newDeadlineBroadcaster write: %v", err)
+	}
+	defer wB.close()
+
+	c := &namedPipeConn{readDeadlineB: rB, writeDeadlB: wB}
+
+	// Non-zero deadline with monotonic reading must retain the monotonic clock reading.
+	rd := time.Now().Add(5 * time.Second)
+	if !strings.Contains(rd.String(), "m=") {
+		t.Fatalf("expected time.Now().Add to carry monotonic clock reading, got %q", rd.String())
+	}
+	if err := c.SetReadDeadline(rd); err != nil {
+		t.Fatalf("SetReadDeadline: %v", err)
+	}
+	storedR := c.readDeadline.Load()
+	if storedR == nil || !strings.Contains(storedR.String(), "m=") || storedR.Sub(rd) != 0 {
+		t.Fatalf("expected readDeadline to preserve monotonic clock reading: got %v want %v", storedR, rd)
+	}
+
+	wd := time.Now().Add(10 * time.Second)
+	if err := c.SetWriteDeadline(wd); err != nil {
+		t.Fatalf("SetWriteDeadline: %v", err)
+	}
+	storedW := c.writeDeadline.Load()
+	if storedW == nil || !strings.Contains(storedW.String(), "m=") || storedW.Sub(wd) != 0 {
+		t.Fatalf("expected writeDeadline to preserve monotonic clock reading: got %v want %v", storedW, wd)
+	}
+
+	// Pre-epoch non-zero deadline stays stored (expired immediately instead of infinite).
+	preEpoch := time.Date(1960, 1, 1, 0, 0, 0, 0, time.UTC)
+	_ = c.SetReadDeadline(preEpoch)
+	if got := c.readDeadline.Load(); got == nil || time.Until(*got) > 0 {
+		t.Fatalf("expected pre-epoch deadline to remain non-nil and expired, got %v", got)
+	}
+
+	// Zero time clears both deadlines to nil.
+	_ = c.SetDeadline(time.Time{})
+	if c.readDeadline.Load() != nil || c.writeDeadline.Load() != nil {
+		t.Fatalf("expected zero SetDeadline to clear both deadlines to nil, got r=%v w=%v", c.readDeadline.Load(), c.writeDeadline.Load())
 	}
 }

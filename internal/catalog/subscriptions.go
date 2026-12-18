@@ -22,7 +22,7 @@ var ErrSubscriptionNotFound = errors.New("subscription not found")
 
 const (
 	maxSubscriptionIPFeeds = 16
-	maxSubscriptionsBytes  = 8 << 20 // 8 MiB strict read cap for subscriptions.yaml
+	maxSubscriptionsBytes  = 8 << 20 // 8 MiB strict read/write cap for subscriptions.yaml
 )
 
 // ValidateSubscription enforces strict schema and URL safety checks on a subscription.
@@ -387,5 +387,9 @@ func saveSubscriptions(path string, list []v1.Subscription) error {
 		return fmt.Errorf("marshal subscriptions: %w", err)
 	}
 	header := "# NetworkHelper-Core cloud subscription acceleration sources\n\n"
-	return atomic.WritePrivateFile(path, append([]byte(header), raw...))
+	out := append([]byte(header), raw...)
+	if int64(len(out)) > maxSubscriptionsBytes {
+		return fmt.Errorf("subscriptions file size %d exceeds maximum of %d bytes: %w", len(out), maxSubscriptionsBytes, atomic.ErrFileTooLarge)
+	}
+	return atomic.WritePrivateFile(path, out)
 }

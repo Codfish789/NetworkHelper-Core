@@ -4,7 +4,10 @@ package proxy
 
 import (
 	"os"
+	"os/user"
 	"path/filepath"
+	"strconv"
+	"syscall"
 	"testing"
 
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
@@ -91,5 +94,119 @@ func TestValidateNSSDirAndOwnerRejectsSymlinksAndOwnerMismatch(t *testing.T) {
 	}
 	if _, _, err := validateNSSDirAndOwner(nssDir, &euid32, euid); err == nil {
 		t.Fatal("expected validateNSSDirAndOwner to reject symlinked cert9.db")
+	}
+}
+
+func TestValidateNSSDirAndOwnerPermissionsAncestorsGIDAndStaging(t *testing.T) {
+	base := t.TempDir()
+	euid := os.Geteuid()
+	euid32 := uint32(euid)
+
+	// 1. Group/world-writable nssDir rejected (even with sticky bit on nssDir itself).
+	nssDir := filepath.Join(base, "nssdb")
+	if err := os.MkdirAll(nssDir, 0o700); err != nil {
+		t.Fatalf("mkdir nssdb: %v", err)
+	}
+	for _, badMode := range []os.FileMode{0o775, 0o777, 0o777 | os.ModeSticky} {
+		if err := os.Chmod(nssDir, badMode); err != nil {
+			t.Fatalf("chmod nssDir %#o: %v", badMode, err)
+		}
+		if _, _, err := validateNSSDirAndOwner(nssDir, &euid32, euid); err == nil {
+			t.Fatalf("expected validateNSSDirAndOwner to reject nssDir mode %#o", badMode)
+		}
+	}
+	if err := os.Chmod(nssDir, 0o700); err != nil {
+		t.Fatalf("restore nssDir 0700: %v", err)
+	}
+
+	// 2. Group/world-writable pkcs11.txt rejected.
+	pkcsPath := filepath.Join(nssDir, "pkcs11.txt")
+	if err := os.WriteFile(pkcsPath, []byte("stub"), 0o600); err != nil {
+		t.Fatalf("write pkcs11.txt: %v", err)
+	}
+	for _, badMode := range []os.FileMode{0o664, 0o620, 0o602} {
+		if err := os.Chmod(pkcsPath, badMode); err != nil {
+			t.Fatalf("chmod pkcs11.txt %#o: %v", badMode, err)
+		}
+		if _, _, err := validateNSSDirAndOwner(nssDir, &euid32, euid); err == nil {
+			t.Fatalf("expected validateNSSDirAndOwner to reject pkcs11.txt mode %#o", badMode)
+		}
+	}
+	if err := os.Chmod(pkcsPath, 0o600); err != nil {
+		t.Fatalf("restore pkcs11.txt 0600: %v", err)
+	}
+
+	// 3. Non-sticky group/world-writable ancestor rejected; sticky ancestor allowed.
+	parent := filepath.Join(base, "parent")
+	nested := filepath.Join(parent, "nssdb")
+	if err := os.MkdirAll(nested, 0o700); err != nil {
+		t.Fatalf("mkdir nested: %v", err)
+	}
+	if err := os.Chmod(parent, 0o775); err != nil {
+		t.Fatalf("chmod parent 0775: %v", err)
+	}
+	if _, _, err := validateNSSDirAndOwner(nested, &euid32, euid); err == nil {
+		t.Fatal("expected validateNSSDirAndOwner to reject non-sticky group-writable ancestor")
+	}
+	if err := os.Chmod(parent, 0o755); err != nil {
+		t.Fatalf("restore parent 0755: %v", err)
+	}
+
+	// 4. Symlinked ancestor rejected.
+	symParent := filepath.Join(base, "sym-parent")
+	if err := os.Symlink(parent, symParent); err != nil {
+		t.Fatalf("symlink parent: %v", err)
+	}
+	if _, _, err := validateNSSDirAndOwner(filepath.Join(symParent, "nssdb"), &euid32, euid); err == nil {
+		t.Fatal("expected validateNSSDirAndOwner to reject symlinked ancestor")
+	}
+
+	// 5. Privilege-drop GID resolution uses lookupNSSUserByID (not st.Gid) and fails closed on error.
+	if euid != 0 {
+		origLookup := lookupNSSUserByID
+		t.Cleanup(func() { lookupNSSUserByID = origLookup })
+
+		lookupNSSUserByID = func(id string) (*user.User, error) {
+			if id != strconv.FormatUint(uint64(euid32), 10) {
+				t.Fatalf("unexpected lookup id %q", id)
+			}
+			return &user.User{Uid: id, Gid: "42424"}, nil
+		}
+		gotUID, gotGID, err := validateNSSDirAndOwner(nssDir, &euid32, 0)
+		if err != nil || gotUID != euid32 || gotGID != 42424 {
+			t.Fatalf("expected looked-up primary GID 42424, got uid=%d gid=%d err=%v", gotUID, gotGID, err)
+		}
+
+		lookupNSSUserByID = func(string) (*user.User, error) {
+			return nil, user.UnknownUserIdError(euid)
+		}
+		if _, _, err := validateNSSDirAndOwner(nssDir, &euid32, 0); err == nil {
+			t.Fatal("expected validateNSSDirAndOwner to fail closed when primary GID lookup fails")
+		}
+	}
+
+	// 6. stageNSSImportCert writes into explicit /tmp (ignoring TMPDIR) with mode 0644 owned by caller.
+	fakeTmp := filepath.Join(base, "untrusted-tmp")
+	if err := os.MkdirAll(fakeTmp, 0o700); err != nil {
+		t.Fatalf("mkdir fakeTmp: %v", err)
+	}
+	t.Setenv("TMPDIR", fakeTmp)
+	staged, err := stageNSSImportCert(nssStageDir, []byte("-----BEGIN CERTIFICATE-----\nstub\n-----END CERTIFICATE-----\n"))
+	if err != nil {
+		t.Fatalf("stageNSSImportCert: %v", err)
+	}
+	defer func() { _ = os.Remove(staged) }()
+	if filepath.Dir(staged) != "/tmp" {
+		t.Fatalf("expected staged CA cert in /tmp (ignoring TMPDIR), got %q", staged)
+	}
+	fi, err := os.Lstat(staged)
+	if err != nil {
+		t.Fatalf("lstat staged: %v", err)
+	}
+	if fi.Mode().Perm() != 0o644 {
+		t.Fatalf("expected staged CA cert mode 0644, got %#o", fi.Mode().Perm())
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Uid != euid32 {
+		t.Fatalf("expected staged CA cert owned by uid %d, got %d", euid32, st.Uid)
 	}
 }

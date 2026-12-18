@@ -1,13 +1,16 @@
 package state
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,10 +21,11 @@ import (
 
 // CurrentSchemaVersion is the persisted state.json schema version.
 const (
-	CurrentSchemaVersion    = 1
-	MaxStateFileBytes       = 16 << 20 // 16 MiB strict read/write cap for state.json
-	maxStateFileBytes       = MaxStateFileBytes
-	prunedCandidatesPerRule = 4
+	CurrentSchemaVersion      = 1
+	MaxStateFileBytes         = 16 << 20 // 16 MiB strict read/write cap for state.json
+	maxStateFileBytes         = MaxStateFileBytes
+	oversizedPrefixProbeBytes = 4096 // bounded prefix scanned to verify schemaVersion on oversized state.json
+	prunedCandidatesPerRule   = 4
 )
 
 // ErrNewerSchemaVersion is returned when state.json was written by a newer Core version.
@@ -102,11 +106,18 @@ func (s *Store) Save(ctx context.Context, doc Document) error {
 	}
 	defer h.Release()
 
-	// Inspect any existing state.json before overwriting so newer schemas, oversized files,
-	// symlinks/I/O failures, and corrupt JSON files are preserved rather than silently clobbered.
+	// Inspect any existing state.json before overwriting so newer schemas, symlinks/I/O failures,
+	// and corrupt JSON files are preserved rather than silently clobbered. When an existing file
+	// exceeds MaxStateFileBytes (for example from a prior release before bounded writes), inspect
+	// only a bounded leading prefix to confirm it is a JSON object with schemaVersion <= CurrentSchemaVersion
+	// so Save can recover cleanly by atomically replacing it with the pruned document.
 	existing, err := atomic.ReadBoundedRegularFile(s.path, maxStateFileBytes)
 	if err != nil {
-		if !os.IsNotExist(err) {
+		if errors.Is(err, atomic.ErrFileTooLarge) {
+			if perr := verifyOversizedExistingState(s.path, err); perr != nil {
+				return perr
+			}
+		} else if !os.IsNotExist(err) {
 			return fmt.Errorf("inspect existing state file before overwrite: %w: %w", ErrUnreadableState, err)
 		}
 	} else if len(existing) > 0 {
@@ -128,6 +139,103 @@ func (s *Store) Save(ctx context.Context, doc Document) error {
 		return err
 	}
 	return atomic.WritePrivateFile(s.path, raw)
+}
+
+func verifyOversizedExistingState(path string, origErr error) error {
+	f, err := atomic.OpenRegularNoFollow(path)
+	if err != nil {
+		return fmt.Errorf("inspect oversized existing state file before overwrite: %w: %w", ErrUnreadableState, err)
+	}
+	defer f.Close()
+
+	prefix, err := io.ReadAll(io.LimitReader(f, oversizedPrefixProbeBytes))
+	if err != nil {
+		return fmt.Errorf("read oversized existing state file prefix: %w: %w", ErrUnreadableState, err)
+	}
+	if err := inspectOversizedStatePrefix(prefix); err != nil {
+		if errors.Is(err, ErrNewerSchemaVersion) {
+			return err
+		}
+		return fmt.Errorf("inspect oversized existing state file before overwrite: %w: %w: %w", ErrUnreadableState, err, origErr)
+	}
+	return nil
+}
+
+func inspectOversizedStatePrefix(prefix []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(prefix))
+	dec.UseNumber()
+
+	tok, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrCorruptState, err)
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return fmt.Errorf("%w: oversized state file does not begin with a JSON object", ErrCorruptState)
+	}
+
+	depth := 1
+	expectKey := true
+	seenTopLevelKey := false
+	currentKey := ""
+	for {
+		tok, err = dec.Token()
+		if err != nil {
+			if (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) && seenTopLevelKey {
+				return nil
+			}
+			return fmt.Errorf("%w: %v", ErrCorruptState, err)
+		}
+		if delim, ok := tok.(json.Delim); ok {
+			switch delim {
+			case '{', '[':
+				if depth == 1 && !expectKey && currentKey == "schemaVersion" {
+					return fmt.Errorf("%w: schemaVersion must be an integer", ErrCorruptState)
+				}
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					return nil
+				}
+				if depth == 1 {
+					expectKey = true
+					currentKey = ""
+				}
+			}
+			continue
+		}
+		if depth == 1 {
+			if expectKey {
+				key, ok := tok.(string)
+				if !ok {
+					return fmt.Errorf("%w: expected top-level JSON object key", ErrCorruptState)
+				}
+				seenTopLevelKey = true
+				currentKey = key
+				expectKey = false
+			} else {
+				if currentKey == "schemaVersion" {
+					num, ok := tok.(json.Number)
+					if !ok {
+						return fmt.Errorf("%w: schemaVersion must be an integer", ErrCorruptState)
+					}
+					ver, perr := strconv.ParseInt(string(num), 10, 64)
+					if perr != nil {
+						return fmt.Errorf("%w: invalid schemaVersion %q", ErrCorruptState, num)
+					}
+					if ver > CurrentSchemaVersion {
+						return fmt.Errorf("%w: refusing overwrite of schemaVersion=%d", ErrNewerSchemaVersion, ver)
+					}
+					if len(prefix) == oversizedPrefixProbeBytes && dec.InputOffset() >= int64(len(prefix)) {
+						return fmt.Errorf("%w: truncated schemaVersion at prefix boundary", ErrCorruptState)
+					}
+					return nil
+				}
+				expectKey = true
+				currentKey = ""
+			}
+		}
+	}
 }
 
 func marshalDocument(doc Document, indent bool) ([]byte, error) {

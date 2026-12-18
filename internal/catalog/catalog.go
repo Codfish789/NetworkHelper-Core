@@ -32,12 +32,13 @@ const (
 	// TombstoneMarker hides a deleted built-in rule inside the user overlay file.
 	TombstoneMarker = "__deleted__"
 
-	// Per-rule resource bounds preventing DoS via oversized domain or static IP lists.
+	// Per-rule and overlay resource bounds preventing DoS or unreadable oversized rules.yaml files.
 	MaxDomainsPerRule        = 256
 	MaxResolveDomainsPerRule = 128
 	MaxStaticIPsPerRule      = 256
+	MaxTotalOverlayRules     = 16384
 
-	maxOverlayFileBytes = 16 << 20 // 16 MiB strict read cap for rules.yaml
+	maxOverlayFileBytes = 16 << 20 // 16 MiB strict read/write cap for rules.yaml
 )
 
 // ErrRuleNotFound indicates the target rule ID does not exist.
@@ -363,6 +364,9 @@ func (s *Store) Upsert(ctx context.Context, r v1.Rule) ([]v1.Rule, []v1.RuleGrou
 				return ov, nil
 			}
 		}
+		if len(ov) >= MaxTotalOverlayRules {
+			return nil, fmt.Errorf("rules overlay count %d exceeds maximum of %d", len(ov)+1, MaxTotalOverlayRules)
+		}
 		return append(ov, rec), nil
 	})
 }
@@ -525,6 +529,9 @@ func (s *Store) ImportRulesWithOptions(ctx context.Context, imported []v1.Rule, 
 				}
 				ov[pos] = fullOverlayFromRule(r)
 			} else {
+				if len(ov) >= MaxTotalOverlayRules {
+					return nil, fmt.Errorf("rules overlay count %d exceeds maximum of %d", len(ov)+1, MaxTotalOverlayRules)
+				}
 				idx[r.ID] = len(ov)
 				ov = append(ov, fullOverlayFromRule(r))
 			}
@@ -561,6 +568,9 @@ func (s *Store) ReplaceSubscriptionRules(ctx context.Context, subID string, inco
 			}
 			idx[rec.ID] = len(kept)
 			kept = append(kept, rec)
+		}
+		if len(kept)+len(prepared) > MaxTotalOverlayRules {
+			return nil, fmt.Errorf("rules overlay count %d exceeds maximum of %d", len(kept)+len(prepared), MaxTotalOverlayRules)
 		}
 		for _, r := range prepared {
 			// Prevent a subscription from hijacking built-in rules or rules owned by the user / another subscription.
@@ -667,7 +677,11 @@ func saveOverlay(path string, records []OverlayRecord) error {
 		return fmt.Errorf("marshal rules overlay: %w", err)
 	}
 	header := "# NetworkHelper-Core user rules overlay (overrides built-in catalog by ID)\n\n"
-	return atomic.WritePrivateFile(path, append([]byte(header), raw...))
+	out := append([]byte(header), raw...)
+	if int64(len(out)) > maxOverlayFileBytes {
+		return fmt.Errorf("rules overlay size %d exceeds maximum of %d bytes: %w", len(out), maxOverlayFileBytes, atomic.ErrFileTooLarge)
+	}
+	return atomic.WritePrivateFile(path, out)
 }
 
 func mergeBuiltinsAndOverlay(builtins []v1.Rule, overlay []OverlayRecord) ([]v1.Rule, error) {

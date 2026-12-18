@@ -320,6 +320,94 @@ func TestStateStoreRefusesOverwriteOfOversizedOrCorruptExistingFile(t *testing.T
 		}
 	})
 
+	t.Run("oversized existing compatible JSON recovers cleanly", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "state.json")
+		s := NewStore(p)
+
+		var buf bytes.Buffer
+		buf.WriteString(`{"schemaVersion": 1, "updatedAt": "2026-01-01T00:00:00Z", "lastResults": [{"ruleId": "r", "reason": "`)
+		buf.Write(bytes.Repeat([]byte("x"), int(MaxStateFileBytes)+256))
+		buf.WriteString(`"}]}`)
+		if err := os.WriteFile(p, buf.Bytes(), 0o600); err != nil {
+			t.Fatalf("seed oversized compatible state: %v", err)
+		}
+
+		if err := s.Save(ctx, validDoc); err != nil {
+			t.Fatalf("expected Save to recover oversized compatible state.json, got %v", err)
+		}
+		loaded, corrupt, err := s.Load()
+		if err != nil || corrupt || len(loaded.ActiveEntries) != 1 || loaded.ActiveEntries[0].Domain != "fresh.example.com" {
+			t.Fatalf("unexpected reloaded doc after recovery: doc=%+v corrupt=%v err=%v", loaded, corrupt, err)
+		}
+	})
+
+	t.Run("oversized existing future schemaVersion rejected without overwrite", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			prefix string
+		}{
+			{"first field", `{"schemaVersion": 99, "pad": "`},
+			{"after scalar field", `{"updatedAt": "2026-01-01T00:00:00Z", "schemaVersion": 2, "pad": "`},
+			{"after nested object", `{"meta": {"schemaVersion": 1}, "schemaVersion": 42, "pad": "`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				p := filepath.Join(t.TempDir(), "state.json")
+				s := NewStore(p)
+
+				var buf bytes.Buffer
+				buf.WriteString(tc.prefix)
+				buf.Write(bytes.Repeat([]byte("z"), int(MaxStateFileBytes)+128))
+				buf.WriteString(`"}`)
+				if err := os.WriteFile(p, buf.Bytes(), 0o600); err != nil {
+					t.Fatalf("seed oversized future state: %v", err)
+				}
+				origSize := int64(buf.Len())
+
+				if err := s.Save(ctx, validDoc); !errors.Is(err, ErrNewerSchemaVersion) {
+					t.Fatalf("expected ErrNewerSchemaVersion, got %v", err)
+				}
+				fi, statErr := os.Stat(p)
+				if statErr != nil || fi.Size() != origSize {
+					t.Fatalf("oversized future state.json was altered: size=%v err=%v", fi, statErr)
+				}
+			})
+		}
+	})
+
+	t.Run("oversized non-object or malformed prefix rejected without overwrite", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			prefix string
+		}{
+			{"json array", `[{"schemaVersion": 1}, "`},
+			{"malformed after brace", `{not-valid-json`},
+			{"non-integer schemaVersion", `{"schemaVersion": "1", "pad": "`},
+			{"unterminated giant key", `{"`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				p := filepath.Join(t.TempDir(), "state.json")
+				s := NewStore(p)
+
+				var buf bytes.Buffer
+				buf.WriteString(tc.prefix)
+				buf.Write(bytes.Repeat([]byte("b"), int(MaxStateFileBytes)+128))
+				if err := os.WriteFile(p, buf.Bytes(), 0o600); err != nil {
+					t.Fatalf("seed oversized invalid state: %v", err)
+				}
+				origSize := int64(buf.Len())
+
+				err := s.Save(ctx, validDoc)
+				if !errors.Is(err, ErrUnreadableState) || !errors.Is(err, atomic.ErrFileTooLarge) {
+					t.Fatalf("expected ErrUnreadableState/ErrFileTooLarge, got %v", err)
+				}
+				fi, statErr := os.Stat(p)
+				if statErr != nil || fi.Size() != origSize {
+					t.Fatalf("oversized invalid state.json was altered: size=%v err=%v", fi, statErr)
+				}
+			})
+		}
+	})
+
 	t.Run("corrupt existing JSON file", func(t *testing.T) {
 		p := filepath.Join(t.TempDir(), "state.json")
 		s := NewStore(p)

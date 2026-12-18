@@ -945,7 +945,17 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 			werr = rc.Flush()
 		}
 		_ = rc.SetWriteDeadline(time.Time{})
-		return werr == nil
+		if werr != nil {
+			if !errors.Is(werr, context.Canceled) && r.Context().Err() == nil && s.daemon != nil && s.daemon.Logs() != nil {
+				s.daemon.Logs().Warn("control", "SSE stream write closed", map[string]any{
+					"error":     werr.Error(),
+					"cursor":    afterSeq,
+					"transport": requestTransport(r),
+				})
+			}
+			return false
+		}
+		return true
 	}
 
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")

@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 	"unsafe"
@@ -127,6 +128,31 @@ func canonicalizeWindowsPath(raw string) string {
 	}
 	resolved = filepath.Clean(stripWindowsDevicePrefix(resolved))
 	return strings.ToLower(resolved)
+}
+
+const (
+	fileNameNormalized = 0x0
+	volumeNameDOS      = 0x0
+)
+
+func finalPathFromHandle(h windows.Handle, fallback string) string {
+	buf := make([]uint16, windows.MAX_PATH)
+	n, err := windows.GetFinalPathNameByHandle(h, &buf[0], uint32(len(buf)), fileNameNormalized|volumeNameDOS)
+	if err != nil || n == 0 {
+		return fallback
+	}
+	if int(n) >= len(buf) {
+		buf = make([]uint16, n+1)
+		n, err = windows.GetFinalPathNameByHandle(h, &buf[0], uint32(len(buf)), fileNameNormalized|volumeNameDOS)
+		if err != nil || n == 0 || int(n) >= len(buf) {
+			return fallback
+		}
+	}
+	resolved := strings.TrimSpace(windows.UTF16ToString(buf[:n]))
+	if resolved == "" {
+		return fallback
+	}
+	return resolved
 }
 
 func isUnderWindowsProgramData(targetPath, programData string) bool {
@@ -357,29 +383,12 @@ func replaceFile(tmpPath, targetPath string, _ fs.FileMode, private bool) error 
 	return nil
 }
 
-type aceHeader struct {
-	AceType  byte
-	AceFlags byte
-	AceSize  uint16
-}
-
-type accessAllowedAce struct {
-	Header   aceHeader
-	Mask     uint32
-	SidStart uint32
-}
-
 const (
 	aceTypeAccessAllowed              = 0
 	aceTypeAccessDenied               = 1
 	aceTypeAccessDeniedObject         = 6
 	aceTypeAccessDeniedCallback       = 10
 	aceTypeAccessDeniedCallbackObject = 12
-)
-
-var (
-	advapi32DLL = windows.NewLazySystemDLL("advapi32.dll")
-	procGetAce  = advapi32DLL.NewProc("GetAce")
 )
 
 func openRegularNoFollowPlatform(path string) (*os.File, error) {
@@ -429,7 +438,6 @@ func openRegularNoFollowPlatform(path string) (*os.File, error) {
 }
 
 const (
-	aceFlagInherited       = 0x10 // INHERITED_ACE
 	windowsWriteAccessMask = windows.FILE_WRITE_DATA |
 		windows.FILE_APPEND_DATA |
 		windows.FILE_WRITE_ATTRIBUTES |
@@ -440,23 +448,6 @@ const (
 		windows.GENERIC_WRITE |
 		windows.GENERIC_ALL
 )
-
-func isBroadWindowsGroupSID(sid *windows.SID) bool {
-	for _, typ := range []windows.WELL_KNOWN_SID_TYPE{
-		windows.WinWorldSid,
-		windows.WinAuthenticatedUserSid,
-		windows.WinBuiltinUsersSid,
-		windows.WinBuiltinGuestsSid,
-		windows.WinBuiltinPowerUsersSid,
-		windows.WinInteractiveSid,
-		windows.WinAnonymousSid,
-	} {
-		if wk, err := windows.CreateWellKnownSid(typ); err == nil && sid.Equals(wk) {
-			return true
-		}
-	}
-	return false
-}
 
 func verifyWindowsOwnerSID(path string, ownerSID *windows.SID, underProgramData bool) error {
 	if ownerSID == nil {
@@ -491,12 +482,16 @@ func verifySafeConfigOpenFile(path string, f *os.File) error {
 		windows.DACL_SECURITY_INFORMATION|windows.OWNER_SECURITY_INFORMATION,
 	)
 	if err != nil {
+		runtime.KeepAlive(f)
 		return fmt.Errorf("inspect security info on %s: %w", path, err)
 	}
-	return verifySafeConfigSecurityDescriptor(path, sd)
+	finalPath := finalPathFromHandle(h, path)
+	runtime.KeepAlive(f)
+	return verifySafeConfigSecurityDescriptor(finalPath, sd)
 }
 
 func verifySafeConfigSecurityDescriptor(path string, sd *windows.SECURITY_DESCRIPTOR) error {
+	defer runtime.KeepAlive(sd)
 	underProgramData := isUnderWindowsProgramData(path, resolveWindowsProgramData())
 	if underProgramData {
 		return verifyPrivateSecurityDescriptor(path, sd)
@@ -526,22 +521,27 @@ func verifySafeConfigSecurityDescriptor(path string, sd *windows.SECURITY_DESCRI
 		currentUserSID = tokUser.User.Sid
 	}
 	for i := uint32(0); i < uint32(dacl.AceCount); i++ {
-		var ace *accessAllowedAce
-		r1, _, callErr := procGetAce.Call(uintptr(unsafe.Pointer(dacl)), uintptr(i), uintptr(unsafe.Pointer(&ace)))
-		if r1 == 0 || ace == nil {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if callErr := windows.GetAce(dacl, i, &ace); callErr != nil || ace == nil {
 			return fmt.Errorf("GetAce(%d) on %s failed: %w", i, path, callErr)
 		}
-		if ace.Header.AceType != aceTypeAccessAllowed || ace.Mask&windowsWriteAccessMask == 0 {
-			continue
-		}
-		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
-		if sid.Equals(systemSID) || sid.Equals(adminsSID) || sid.Equals(ownerSID) ||
-			(currentUserSID != nil && sid.Equals(currentUserSID)) ||
-			(ownerRightsSID != nil && sid.Equals(ownerRightsSID)) {
-			continue
-		}
-		if isBroadWindowsGroupSID(sid) || ace.Header.AceFlags&aceFlagInherited == 0 {
+		switch ace.Header.AceType {
+		case aceTypeAccessAllowed:
+			if uint32(ace.Mask)&windowsWriteAccessMask == 0 {
+				continue
+			}
+			sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
+			if sid.Equals(systemSID) || sid.Equals(adminsSID) || sid.Equals(ownerSID) ||
+				(currentUserSID != nil && sid.Equals(currentUserSID)) ||
+				(ownerRightsSID != nil && sid.Equals(ownerRightsSID)) {
+				continue
+			}
 			return fmt.Errorf("insecure Windows DACL on config file %s: grants write access to unauthorized principal %s", path, sid.String())
+		case aceTypeAccessDenied, aceTypeAccessDeniedObject, aceTypeAccessDeniedCallback, aceTypeAccessDeniedCallbackObject:
+			// Explicit deny ACEs do not grant access.
+			continue
+		default:
+			return fmt.Errorf("insecure Windows DACL on config file %s: unsupported ACE type %d", path, ace.Header.AceType)
 		}
 	}
 	return nil
@@ -555,12 +555,16 @@ func verifyPrivateOpenFile(path string, f *os.File) error {
 		windows.DACL_SECURITY_INFORMATION|windows.OWNER_SECURITY_INFORMATION,
 	)
 	if err != nil {
+		runtime.KeepAlive(f)
 		return fmt.Errorf("inspect DACL on %s: %w", path, err)
 	}
-	return verifyPrivateSecurityDescriptor(path, sd)
+	finalPath := finalPathFromHandle(h, path)
+	runtime.KeepAlive(f)
+	return verifyPrivateSecurityDescriptor(finalPath, sd)
 }
 
 func verifyPrivateSecurityDescriptor(path string, sd *windows.SECURITY_DESCRIPTOR) error {
+	defer runtime.KeepAlive(sd)
 	ctrl, _, err := sd.Control()
 	if err != nil {
 		return fmt.Errorf("inspect security descriptor control on %s: %w", path, err)
@@ -600,9 +604,8 @@ func verifyPrivateSecurityDescriptor(path string, sd *windows.SECURITY_DESCRIPTO
 	// Enumerate every ACE in the DACL using a strict ACE-type allowlist:
 	// only standard ACCESS_ALLOWED ACEs for trusted principals and explicit ACCESS_DENIED ACEs are accepted.
 	for i := uint32(0); i < uint32(dacl.AceCount); i++ {
-		var ace *accessAllowedAce
-		r1, _, callErr := procGetAce.Call(uintptr(unsafe.Pointer(dacl)), uintptr(i), uintptr(unsafe.Pointer(&ace)))
-		if r1 == 0 || ace == nil {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if callErr := windows.GetAce(dacl, i, &ace); callErr != nil || ace == nil {
 			return fmt.Errorf("GetAce(%d) on %s failed: %w", i, path, callErr)
 		}
 		switch ace.Header.AceType {
@@ -694,9 +697,24 @@ func ensurePrivateDirPlatform(dir string) error {
 	if oerr != nil {
 		return fmt.Errorf("read owner SID of private directory %s: %w", dir, oerr)
 	}
-	underProgramData := isUnderWindowsProgramData(dir, resolveWindowsProgramData())
-	if verr := verifyWindowsOwnerSID(dir, ownerSID, underProgramData); verr != nil {
+	programData := resolveWindowsProgramData()
+	finalDir := finalPathFromHandle(h, dir)
+	underProgramData := isUnderWindowsProgramData(finalDir, programData)
+	if verr := verifyWindowsOwnerSID(finalDir, ownerSID, underProgramData); verr != nil {
 		return fmt.Errorf("refuse untrusted private directory %s: %w", dir, verr)
+	}
+	runtime.KeepAlive(curSD)
+	if finalSDDL := buildPrivateDirSDDL(finalDir, currentProcessUserSID(), programData); finalSDDL != sddl {
+		finalSD, fserr := windows.SecurityDescriptorFromString(finalSDDL)
+		if fserr != nil {
+			return fmt.Errorf("build private dir SDDL: %w", fserr)
+		}
+		finalDACL, _, fderr := finalSD.DACL()
+		if fderr != nil || finalDACL == nil {
+			return fmt.Errorf("extract private dir DACL: %w", fderr)
+		}
+		sd = finalSD
+		dacl = finalDACL
 	}
 	if setErr := windows.SetSecurityInfo(
 		h,
@@ -707,8 +725,10 @@ func ensurePrivateDirPlatform(dir string) error {
 		dacl,
 		nil,
 	); setErr != nil {
+		runtime.KeepAlive(sd)
 		return fmt.Errorf("enforce private DACL on directory %s: %w", dir, setErr)
 	}
+	runtime.KeepAlive(sd)
 	return nil
 }
 
@@ -752,6 +772,14 @@ func openPrivateAppendFilePlatform(path string) (*os.File, error) {
 		_ = windows.CloseHandle(h)
 		return nil, fmt.Errorf("%w: %s is a reparse point or directory", ErrUnsafeTarget, path)
 	}
+	if fi.NumberOfLinks > 1 {
+		_ = windows.CloseHandle(h)
+		return nil, fmt.Errorf("%w: %s has multiple hard links (%d)", ErrUnsafeTarget, path, fi.NumberOfLinks)
+	}
+	if ft, terr := windows.GetFileType(h); terr != nil || ft != windows.FILE_TYPE_DISK {
+		_ = windows.CloseHandle(h)
+		return nil, fmt.Errorf("%w: %s is not a regular disk file", ErrUnsafeTarget, path)
+	}
 	curSD, gerr := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
 	if gerr != nil {
 		_ = windows.CloseHandle(h)
@@ -762,9 +790,27 @@ func openPrivateAppendFilePlatform(path string) (*os.File, error) {
 		_ = windows.CloseHandle(h)
 		return nil, fmt.Errorf("read owner SID of %s: %w", path, oerr)
 	}
-	if verr := verifyWindowsOwnerSID(path, ownerSID, isUnderWindowsProgramData(path, resolveWindowsProgramData())); verr != nil {
+	programData := resolveWindowsProgramData()
+	finalPath := finalPathFromHandle(h, path)
+	if verr := verifyWindowsOwnerSID(finalPath, ownerSID, isUnderWindowsProgramData(finalPath, programData)); verr != nil {
+		runtime.KeepAlive(curSD)
 		_ = windows.CloseHandle(h)
 		return nil, fmt.Errorf("refuse untrusted append target %s: %w", path, verr)
+	}
+	runtime.KeepAlive(curSD)
+	if finalSDDL := buildPrivateSDDL(finalPath, currentProcessUserSID(), programData); finalSDDL != sddl {
+		finalSD, fserr := windows.SecurityDescriptorFromString(finalSDDL)
+		if fserr != nil {
+			_ = windows.CloseHandle(h)
+			return nil, fmt.Errorf("build private SDDL: %w", fserr)
+		}
+		finalDACL, _, fderr := finalSD.DACL()
+		if fderr != nil || finalDACL == nil {
+			_ = windows.CloseHandle(h)
+			return nil, fmt.Errorf("extract private file DACL: %w", fderr)
+		}
+		sd = finalSD
+		dacl = finalDACL
 	}
 	// Enforce the protected DACL directly on the opened handle so pre-existing files
 	// created with inherited permissive ACLs are immediately tightened without TOCTOU.
@@ -777,9 +823,11 @@ func openPrivateAppendFilePlatform(path string) (*os.File, error) {
 		dacl,
 		nil,
 	); setErr != nil {
+		runtime.KeepAlive(sd)
 		_ = windows.CloseHandle(h)
 		return nil, fmt.Errorf("enforce private DACL on %s: %w", path, setErr)
 	}
+	runtime.KeepAlive(sd)
 	return os.NewFile(uintptr(h), path), nil
 }
 

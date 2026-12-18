@@ -1,11 +1,17 @@
 package config
 
 import (
+	"bytes"
+	"context"
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Codfish789/NetworkHelper-Core/internal/storage/atomic"
+	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
 )
 
 func TestIntervalAndProbeBounds(t *testing.T) {
@@ -178,7 +184,7 @@ func TestScoreWeightsRejectNaNInfAndExcessive(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := filepath.Join(dir, strings.ReplaceAll(tc.name, " ", "_")+".yaml")
-			if err := os.WriteFile(p, []byte(tc.yaml), 0o600); err != nil {
+			if err := atomic.WritePrivateFile(p, []byte(tc.yaml)); err != nil {
 				t.Fatalf("write yaml: %v", err)
 			}
 			if _, err := LoadFile(p); err == nil {
@@ -263,5 +269,42 @@ func TestPortValidationAndProxyListenCollision(t *testing.T) {
 		if _, err := Prepare(cfg); err != nil {
 			t.Fatalf("expected proxy.listen=%q httpListen=%q to be valid, got %v", pair[0], pair[1], err)
 		}
+	}
+}
+
+func TestConfigWriteSizeCapPreservesExistingFile(t *testing.T) {
+	ctx := context.Background()
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	store, err := OpenStore(cfgPath)
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	if err := store.SaveInitial(ctx); err != nil {
+		t.Fatalf("SaveInitial: %v", err)
+	}
+	before, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read config.yaml: %v", err)
+	}
+
+	if _, _, err := store.Update(ctx, nil, func(c *v1.Config) error {
+		c.Resolvers = []v1.ResolverConfig{{
+			Type:    "system",
+			Address: "system",
+			Name:    strings.Repeat("r", int(maxConfigFileBytes)+1024),
+		}}
+		return nil
+	}); !errors.Is(err, atomic.ErrFileTooLarge) {
+		t.Fatalf("expected ErrFileTooLarge on oversized config write, got %v", err)
+	}
+	after, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read config.yaml after failed write: %v", err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatal("oversized config Update modified existing config.yaml")
+	}
+	if _, err := LoadFile(cfgPath); err != nil {
+		t.Fatalf("reload config.yaml failed: %v", err)
 	}
 }

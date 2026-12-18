@@ -1,9 +1,10 @@
 package config
 
 import (
-	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/Codfish789/NetworkHelper-Core/internal/storage/atomic"
 )
 
 func TestLoggingConfigLegacyDefaultsAndValidation(t *testing.T) {
@@ -11,7 +12,7 @@ func TestLoggingConfigLegacyDefaultsAndValidation(t *testing.T) {
 
 	// 1. Legacy config.yaml completely omitting the logging block MUST preserve FileEnabled=true defaults.
 	legacyPath := filepath.Join(dir, "legacy.yaml")
-	if err := os.WriteFile(legacyPath, []byte("language: en-US\nmodes:\n  hostsOptimize: true\n  sniGuard: false\n"), 0o600); err != nil {
+	if err := atomic.WritePrivateFile(legacyPath, []byte("language: en-US\nmodes:\n  hostsOptimize: true\n  sniGuard: false\n")); err != nil {
 		t.Fatalf("write legacy config: %v", err)
 	}
 	legacyCfg, err := LoadFile(legacyPath)
@@ -24,7 +25,7 @@ func TestLoggingConfigLegacyDefaultsAndValidation(t *testing.T) {
 
 	// 2. Partial logging block (setting only level) MUST preserve FileEnabled=true and normalize case.
 	partialPath := filepath.Join(dir, "partial.yaml")
-	if err := os.WriteFile(partialPath, []byte("logging:\n  level: DEBUG\n"), 0o600); err != nil {
+	if err := atomic.WritePrivateFile(partialPath, []byte("logging:\n  level: DEBUG\n")); err != nil {
 		t.Fatalf("write partial config: %v", err)
 	}
 	partialCfg, err := LoadFile(partialPath)
@@ -37,7 +38,7 @@ func TestLoggingConfigLegacyDefaultsAndValidation(t *testing.T) {
 
 	// 3. Explicit fileEnabled=false and out-of-range clamping.
 	clampedPath := filepath.Join(dir, "clamped.yaml")
-	if err := os.WriteFile(clampedPath, []byte("logging:\n  level: WARN\n  fileEnabled: false\n  maxFileMB: 500\n  maxBackups: 99\n"), 0o600); err != nil {
+	if err := atomic.WritePrivateFile(clampedPath, []byte("logging:\n  level: WARN\n  fileEnabled: false\n  maxFileMB: 500\n  maxBackups: 99\n")); err != nil {
 		t.Fatalf("write clamped config: %v", err)
 	}
 	clampedCfg, err := LoadFile(clampedPath)
