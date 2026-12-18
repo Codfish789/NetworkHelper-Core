@@ -338,6 +338,7 @@ func TestRunHealthCheckLoopbackVerificationAndRecovery(t *testing.T) {
 		}
 	}
 
+	d.Scheduler().healthFailureThreshold = 1
 	d.Scheduler().executeHealth(ctx, time.Hour, time.NewTicker(time.Hour))
 	st := d.Scheduler().Status()
 	if st.RunCount <= beforeRuns {

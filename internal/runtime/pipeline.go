@@ -238,13 +238,36 @@ func ruleProbeSignature(rule v1.Rule, cfg v1.Config) string {
 }
 
 func (d *Daemon) ruleProbeSignature(rule v1.Rule, cfg v1.Config) string {
+	return d.ruleProbeSignatureForProviders(rule, cfg, nil)
+}
+
+func (d *Daemon) ruleProbeSignatureForProviders(rule v1.Rule, cfg v1.Config, providers []string) string {
 	base := ruleProbeSignature(rule, cfg)
-	if cfg.Probe.CloudflareOptimize && d != nil && d.cfPool != nil {
-		if digest := d.cfPool.ContentDigest(); digest != "" {
-			return fmt.Sprintf("%s|pool=%s", base, digest)
-		}
+	if !cfg.Probe.CloudflareOptimize || d == nil || d.cfPool == nil {
+		return base
 	}
-	return base
+	provs := append([]string(nil), providers...)
+	if rule.ForceCloudflare && !slices.Contains(provs, netprobe.CDNProviderCloudflare) {
+		provs = append(provs, netprobe.CDNProviderCloudflare)
+	}
+	if len(provs) == 0 {
+		return base
+	}
+	sort.Strings(provs)
+	provs = slices.Compact(provs)
+	snap := d.cfPool.DigestSnapshot()
+	h := sha256.New()
+	hasCF := false
+	for _, pid := range provs {
+		if pid == netprobe.CDNProviderCloudflare {
+			hasCF = true
+		}
+		_, _ = h.Write([]byte(pid + "=" + snap.Providers[pid] + ";"))
+	}
+	if hasCF && snap.Dynamic != "" {
+		_, _ = h.Write([]byte("dyn=" + snap.Dynamic))
+	}
+	return fmt.Sprintf("%s|pool=%s", base, hex.EncodeToString(h.Sum(nil))[:16])
 }
 
 func (d *Daemon) evaluateSingleRule(
@@ -257,7 +280,14 @@ func (d *Daemon) evaluateSingleRule(
 	speedEnabled bool,
 ) v1.RuleProbeResult {
 	start := time.Now()
-	sig := d.ruleProbeSignature(rule, cfg)
+	var prevProviders []string
+	if prev, ok := prevByID[rule.ID]; ok {
+		prevProviders = append([]string(nil), prev.CDNProviders...)
+		if len(prevProviders) == 0 && prev.CloudflareActive {
+			prevProviders = []string{netprobe.CDNProviderCloudflare}
+		}
+	}
+	sig := d.ruleProbeSignatureForProviders(rule, cfg, prevProviders)
 
 	// Incremental reuse window check (skip entire pipeline if signature & TTL match and speed requirements are satisfied).
 	if !fresh && reuseWindow > 0 {
@@ -354,9 +384,14 @@ func (d *Daemon) evaluateSingleRule(
 			})
 		}
 		allCovered := true
+		needV6 := cfg.Probe.PreferFamily == "ipv6" || cfg.Probe.PreferFamily == "ipv6_only"
 		for _, dom := range rule.Domains {
 			sel := netprobe.SelectBestForDomain(dom, staticMetrics, cfg.Probe.PreferFamily, cfg.Probe.TLSCheck)
 			if sel.IPv4 == "" && sel.IPv6 == "" {
+				allCovered = false
+				break
+			}
+			if needV6 && sel.IPv6 == "" {
 				allCovered = false
 				break
 			}
@@ -448,6 +483,7 @@ func (d *Daemon) evaluateSingleRule(
 				ips []string
 			}
 			var batches []providerBatch
+			var usedProviders []string
 			maxBatchLen := 0
 			for _, pid := range netprobe.CDNProviderOrder() {
 				if !detectedProviders[pid] {
@@ -461,6 +497,7 @@ func (d *Daemon) evaluateSingleRule(
 					netprobe.EffectiveProviderSource(pid, cfg.Probe) == "" {
 					continue
 				}
+				usedProviders = append(usedProviders, pid)
 				cdnIPs := d.cfPool.CandidatesForProvider(ctx, pid, cfg.Probe, false)
 				if len(cdnIPs) > 0 {
 					batches = append(batches, providerBatch{pid: pid, ips: cdnIPs})
@@ -468,6 +505,10 @@ func (d *Daemon) evaluateSingleRule(
 						maxBatchLen = len(cdnIPs)
 					}
 				}
+			}
+			if len(usedProviders) > 0 {
+				sort.Strings(usedProviders)
+				res.CDNProviders = usedProviders
 			}
 			// Round-robin interleave candidate seeds across all detected CDN providers so no single
 			// provider starves secondary CDNs before maxCandidatesPerRule truncation.
@@ -522,6 +563,11 @@ func (d *Daemon) evaluateSingleRule(
 		if len(initialSeeds) > 0 {
 			metrics = d.measureSeedBatch(ctx, lim, initialSeeds, port, cfg.Probe, timeout, icmpTimeout)
 		}
+		if ctx.Err() != nil {
+			res.Status = "failed"
+			res.Reason = "canceled"
+			return res
+		}
 
 		// Sort reachable candidates by TCP latency before TLS phase.
 		sort.SliceStable(metrics, func(i, j int) bool {
@@ -541,6 +587,11 @@ func (d *Daemon) evaluateSingleRule(
 				tlsBudget := effectiveTLSProbeLimit(metrics, cfg.Probe.MaxTLSProbes)
 				d.verifyTLSBatchForDomains(ctx, lim, metrics, rule.Domains, affinity, port, tlsBudget, timeout, useSNIEvasion, cfg.Proxy.SNIMode)
 			}
+			if ctx.Err() != nil {
+				res.Status = "failed"
+				res.Reason = "canceled"
+				return res
+			}
 			if len(preStatic) > 0 {
 				metrics = append(metrics, preStatic...)
 			}
@@ -553,7 +604,17 @@ func (d *Daemon) evaluateSingleRule(
 						rescueCap = len(reserveSeeds)
 					}
 					extra := d.measureSeedBatch(ctx, lim, reserveSeeds[:rescueCap], port, cfg.Probe, timeout, icmpTimeout)
+					if ctx.Err() != nil {
+						res.Status = "failed"
+						res.Reason = "canceled"
+						return res
+					}
 					d.verifyTLSBatchForDomains(ctx, lim, extra, rule.Domains, affinity, port, rescueCap, timeout, false, cfg.Proxy.SNIMode)
+					if ctx.Err() != nil {
+						res.Status = "failed"
+						res.Reason = "canceled"
+						return res
+					}
 					metrics = append(metrics, extra...)
 					for _, m := range extra {
 						if m.TLSValid {
@@ -585,6 +646,7 @@ func (d *Daemon) evaluateSingleRule(
 					for i := range metrics {
 						netprobe.SanitizeCandidateMetric(&metrics[i])
 					}
+					res.Signature = d.ruleProbeSignatureForProviders(rule, cfg, res.CDNProviders)
 					res.Candidates = metrics
 					res.DurationMs = time.Since(start).Milliseconds()
 					return res
@@ -612,6 +674,13 @@ func (d *Daemon) evaluateSingleRule(
 			})
 		}
 	}
+
+	if ctx.Err() != nil {
+		res.Status = "failed"
+		res.Reason = "canceled"
+		return res
+	}
+	res.Signature = d.ruleProbeSignatureForProviders(rule, cfg, res.CDNProviders)
 
 	// 5. Optional concurrent HTTP download throughput measurement on top TLS-valid candidates,
 	// honoring anti-SNI evasion when combined mode is active.
@@ -712,12 +781,15 @@ func (d *Daemon) measureSeedBatch(
 	var wg sync.WaitGroup
 	for i, s := range seeds {
 		wg.Add(1)
-		go func(idx int, ip, src string) {
+		resolvedDoms := append([]string(nil), s.domains...)
+		sort.Strings(resolvedDoms)
+		go func(idx int, ip, src string, doms []string) {
 			defer wg.Done()
 			m := v1.CandidateMetric{
-				IP:     ip,
-				Family: netprobe.IPFamily(ip),
-				Source: src,
+				IP:              ip,
+				Family:          netprobe.IPFamily(ip),
+				Source:          src,
+				ResolvedDomains: doms,
 			}
 			tcpRes := netprobe.MeasureTCP(ctx, lim, ip, port, pCfg.Samples, pCfg.Rounds, timeout)
 			m.TCPReachable = tcpRes.Reachable
@@ -736,7 +808,7 @@ func (d *Daemon) measureSeedBatch(
 				}
 			}
 			out[idx] = m
-		}(i, s.ip, s.source)
+		}(i, s.ip, s.source, resolvedDoms)
 	}
 	wg.Wait()
 	return out
@@ -1076,7 +1148,7 @@ func filterRules(all []v1.Rule, ruleIDs []string) []v1.Rule {
 		if id == "" || seen[id] {
 			continue
 		}
-		if r, ok := byID[id]; ok {
+		if r, ok := byID[id]; ok && r.Enabled {
 			seen[id] = true
 			out = append(out, r)
 		}

@@ -37,9 +37,13 @@ const (
 	MaxResolveDomainsPerRule = 128
 	MaxStaticIPsPerRule      = 256
 	MaxTotalOverlayRules     = 16384
-
-	maxOverlayFileBytes = 16 << 20 // 16 MiB strict read/write cap for rules.yaml
+	MaxRuleNameLen           = 128
+	MaxRuleGroupLen          = 64
+	MaxRuleNoteLen           = 512
 )
+
+// maxOverlayFileBytes is the strict read/write cap for rules.yaml (overridable in package tests).
+var maxOverlayFileBytes int64 = 16 << 20
 
 // ErrRuleNotFound indicates the target rule ID does not exist.
 var ErrRuleNotFound = errors.New("rule not found")
@@ -175,6 +179,15 @@ func ValidateRule(r v1.Rule) error {
 	id := strings.TrimSpace(r.ID)
 	if !SafeIdentifierRe.MatchString(id) {
 		return fmt.Errorf("rule id %q must match ^[A-Za-z0-9._-]{1,64}$", id)
+	}
+	if len(r.Name) > MaxRuleNameLen {
+		return fmt.Errorf("rule %q name exceeds maximum length of %d bytes", id, MaxRuleNameLen)
+	}
+	if len(r.Group) > MaxRuleGroupLen {
+		return fmt.Errorf("rule %q group exceeds maximum length of %d bytes", id, MaxRuleGroupLen)
+	}
+	if len(r.Note) > MaxRuleNoteLen {
+		return fmt.Errorf("rule %q note exceeds maximum length of %d bytes", id, MaxRuleNoteLen)
 	}
 	if len(r.Domains) == 0 {
 		return fmt.Errorf("rule %q must define at least one domain", id)
@@ -372,11 +385,14 @@ func (s *Store) Upsert(ctx context.Context, r v1.Rule) ([]v1.Rule, []v1.RuleGrou
 }
 
 // Patch partially updates an existing rule while supporting explicit clears of optional fields.
+// Built-in rules receive a sparse OverlayRecord containing only overridden fields so future
+// built-in catalog updates to untouched fields (e.g. domains) continue to flow through.
 func (s *Store) Patch(ctx context.Context, id string, p v1.RulePatch) ([]v1.Rule, []v1.RuleGroup, int64, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return nil, nil, 0, fmt.Errorf("empty rule id")
 	}
+	builtinIDs := builtinIDMap()
 	return s.transact(ctx, func(ov []OverlayRecord) ([]OverlayRecord, error) {
 		curMerged, err := mergeBuiltinsAndOverlay(Builtins(), ov)
 		if err != nil {
@@ -398,6 +414,28 @@ func (s *Store) Patch(ctx context.Context, id string, p v1.RulePatch) ([]v1.Rule
 		if err := ValidateRule(*target); err != nil {
 			return nil, err
 		}
+		if builtinIDs[id] {
+			var existing OverlayRecord
+			existingIdx := -1
+			for i := range ov {
+				if ov[i].ID == id {
+					existing = ov[i]
+					existingIdx = i
+					break
+				}
+			}
+			existing.ID = id
+			existing.Deleted = false
+			applyRulePatchToOverlay(&existing, *target, p)
+			if existingIdx >= 0 {
+				ov[existingIdx] = existing
+				return ov, nil
+			}
+			if len(ov) >= MaxTotalOverlayRules {
+				return nil, fmt.Errorf("rules overlay count %d exceeds maximum of %d", len(ov)+1, MaxTotalOverlayRules)
+			}
+			return append(ov, existing), nil
+		}
 		rec := fullOverlayFromRule(*target)
 		for i := range ov {
 			if ov[i].ID == id {
@@ -407,6 +445,53 @@ func (s *Store) Patch(ctx context.Context, id string, p v1.RulePatch) ([]v1.Rule
 		}
 		return append(ov, rec), nil
 	})
+}
+
+// ResetRule removes any user overlay or tombstone for a built-in rule, restoring its embedded defaults.
+func (s *Store) ResetRule(ctx context.Context, id string) ([]v1.Rule, []v1.RuleGroup, int64, error) {
+	id = strings.TrimSpace(id)
+	builtinIDs := builtinIDMap()
+	if !builtinIDs[id] {
+		return nil, nil, 0, fmt.Errorf("%w: %s (only built-in rules can be reset)", ErrRuleNotFound, id)
+	}
+	return s.transact(ctx, func(ov []OverlayRecord) ([]OverlayRecord, error) {
+		out := make([]OverlayRecord, 0, len(ov))
+		changed := false
+		for _, rec := range ov {
+			if rec.ID == id {
+				changed = true
+				continue
+			}
+			out = append(out, rec)
+		}
+		if !changed {
+			return nil, errNoOpTransaction
+		}
+		return out, nil
+	})
+}
+
+// ResetBuiltins removes all user overlays and tombstones for built-in rules while keeping
+// custom user rules and subscription-owned rules intact.
+func (s *Store) ResetBuiltins(ctx context.Context) (int, []v1.Rule, []v1.RuleGroup, int64, error) {
+	builtinIDs := builtinIDMap()
+	removed := 0
+	rules, groups, ver, err := s.transact(ctx, func(ov []OverlayRecord) ([]OverlayRecord, error) {
+		out := make([]OverlayRecord, 0, len(ov))
+		removed = 0
+		for _, rec := range ov {
+			if builtinIDs[strings.TrimSpace(rec.ID)] {
+				removed++
+				continue
+			}
+			out = append(out, rec)
+		}
+		if removed == 0 {
+			return nil, errNoOpTransaction
+		}
+		return out, nil
+	})
+	return removed, rules, groups, ver, err
 }
 
 // Delete removes a custom rule or writes a tombstone for a built-in rule.
@@ -549,6 +634,7 @@ func (s *Store) ReplaceSubscriptionRules(ctx context.Context, subID string, inco
 		return nil, nil, 0, fmt.Errorf("subscription id is required")
 	}
 	prepared := make([]v1.Rule, len(incoming))
+	seenIncoming := make(map[string]bool, len(incoming))
 	for i := range incoming {
 		r := incoming[i]
 		r.SubscriptionID = subID
@@ -556,6 +642,10 @@ func (s *Store) ReplaceSubscriptionRules(ctx context.Context, subID string, inco
 		if err := ValidateRule(r); err != nil {
 			return nil, nil, 0, fmt.Errorf("rule[%d]: %w", i, err)
 		}
+		if seenIncoming[r.ID] {
+			return nil, nil, 0, fmt.Errorf("subscription %q contains duplicate rule ID %q", subID, r.ID)
+		}
+		seenIncoming[r.ID] = true
 		prepared[i] = r
 	}
 	builtinIDs := builtinIDMap()
@@ -798,6 +888,49 @@ func applyRulePatch(r *v1.Rule, p v1.RulePatch) {
 	}
 	if p.Note != nil {
 		r.Note = *p.Note
+	}
+}
+
+func applyRulePatchToOverlay(ov *OverlayRecord, normalized v1.Rule, p v1.RulePatch) {
+	if p.Name != nil {
+		v := normalized.Name
+		ov.Name = &v
+	}
+	if p.Group != nil {
+		v := normalized.Group
+		ov.Group = &v
+	}
+	if p.Enabled != nil {
+		v := normalized.Enabled
+		ov.Enabled = &v
+	}
+	if p.Domains != nil {
+		v := append([]string{}, normalized.Domains...)
+		ov.Domains = &v
+	}
+	if p.ResolveDomains != nil {
+		v := append([]string{}, normalized.ResolveDomains...)
+		ov.ResolveDomains = &v
+	}
+	if p.StaticIPs != nil {
+		v := append([]string{}, normalized.StaticIPs...)
+		ov.StaticIPs = &v
+	}
+	if p.Port != nil {
+		v := normalized.Port
+		ov.Port = &v
+	}
+	if p.ProbeURL != nil {
+		v := normalized.ProbeURL
+		ov.ProbeURL = &v
+	}
+	if p.ForceCloudflare != nil {
+		v := normalized.ForceCloudflare
+		ov.ForceCloudflare = &v
+	}
+	if p.Note != nil {
+		v := normalized.Note
+		ov.Note = &v
 	}
 }
 

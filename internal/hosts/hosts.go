@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"runtime"
 	"strings"
 
 	"github.com/Codfish789/NetworkHelper-Core/internal/catalog"
@@ -116,7 +117,7 @@ func ReplaceManagedBlock(raw []byte, tag string, entries []v1.HostsEntry) ([]byt
 	hasBOM := strings.HasPrefix(string(raw), "\xef\xbb\xbf")
 	body := strings.TrimPrefix(string(raw), "\xef\xbb\xbf")
 	eol := "\n"
-	if strings.Contains(body, "\r\n") {
+	if strings.Contains(body, "\r\n") || (!strings.Contains(body, "\n") && runtime.GOOS == "windows") {
 		eol = "\r\n"
 	}
 

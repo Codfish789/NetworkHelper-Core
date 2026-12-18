@@ -2,8 +2,10 @@ package netprobe
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -11,7 +13,6 @@ import (
 	"net/http"
 	"net/netip"
 	"regexp"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,7 +22,6 @@ import (
 
 	"github.com/Codfish789/NetworkHelper-Core/internal/buildinfo"
 	"github.com/Codfish789/NetworkHelper-Core/internal/netguard"
-	"github.com/Codfish789/NetworkHelper-Core/internal/platform"
 )
 
 // Limiter bounds global probe concurrency across all concurrent rule evaluations.
@@ -194,6 +194,12 @@ func ProbeTLSWithoutSNI(ctx context.Context, lim *Limiter, ip string, port int, 
 	return dialTLS(ctx, lim, ip, port, "", true, timeout, nil)
 }
 
+func randomProbeDecoySNI() string {
+	var b [6]byte
+	_, _ = rand.Read(b[:])
+	return "edge-" + hex.EncodeToString(b[:]) + ".invalid"
+}
+
 // VerifyTLSWithSNIEvasion connects to ip:port using anti-SNI evasion (decoy or empty ServerName)
 // while STILL strictly verifying the peer certificate chain and hostname against realDomain.
 // The total wall-clock budget across fallback modes is partitioned within timeout, while
@@ -214,6 +220,12 @@ func VerifyTLSWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, port 
 		order = []string{"real"}
 	default:
 		autoMode = true
+	}
+	if lim != nil {
+		if err := lim.Acquire(ctx); err != nil {
+			return TLSResult{OK: false, Kind: TLSKindOther, Error: err.Error()}
+		}
+		defer lim.Release()
 	}
 	deadline := time.Now().Add(timeout)
 	var last TLSResult
@@ -261,13 +273,13 @@ func VerifyTLSWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, port 
 		}
 		var res TLSResult
 		if mode == "real" {
-			res = VerifyTLS(ctx, lim, ip, port, realDomain, modeTimeout, rootCAs)
+			res = VerifyTLS(ctx, nil, ip, port, realDomain, modeTimeout, rootCAs)
 		} else {
 			wireSNI := ""
 			if mode == "random" {
-				wireSNI = "edge-probe.invalid"
+				wireSNI = randomProbeDecoySNI()
 			}
-			res = dialTLSCustomVerify(ctx, lim, ip, port, wireSNI, realDomain, modeTimeout, rootCAs)
+			res = dialTLSCustomVerify(ctx, nil, ip, port, wireSNI, realDomain, modeTimeout, rootCAs)
 		}
 		if res.OK {
 			return res
@@ -313,6 +325,24 @@ func VerifyTLSBatchWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, 
 	}
 
 	results := make([]TLSResult, len(domains))
+	heldSlot := false
+	releaseSlot := func() {
+		if heldSlot && lim != nil {
+			heldSlot = false
+			lim.Release()
+		}
+	}
+	if lim != nil {
+		if err := lim.Acquire(ctx); err != nil {
+			res := TLSResult{OK: false, Kind: TLSKindOther, Error: err.Error()}
+			for i := range results {
+				results[i] = res
+			}
+			return results
+		}
+		heldSlot = true
+		defer releaseSlot()
+	}
 	deadline := time.Now().Add(timeout)
 	var last TLSResult
 	anyOK := false
@@ -360,7 +390,7 @@ func VerifyTLSBatchWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, 
 		wireSNI := ""
 		switch mode {
 		case "random":
-			wireSNI = "edge-probe.invalid"
+			wireSNI = randomProbeDecoySNI()
 		case "real":
 			targetIdx := 0
 			for i := range domains {
@@ -373,8 +403,8 @@ func VerifyTLSBatchWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, 
 			probedRealIdx = targetIdx
 		}
 
-		batchRes, ok, certPresented, firstErr := dialTLSMultiVerify(ctx, lim, ip, port, wireSNI, domains, modeTimeout, rootCAs)
-		if certPresented || firstErr.Kind == TLSKindCert || firstErr.Kind == TLSKindAlert || firstErr.Kind == TLSKindReset {
+		batchRes, ok, certPresented, firstErr := dialTLSMultiVerify(ctx, nil, ip, port, wireSNI, domains, modeTimeout, rootCAs)
+		if certPresented || firstErr.Kind == TLSKindCert || firstErr.Kind == TLSKindAlert {
 			sawServerResponse = true
 		}
 		if ok {
@@ -410,6 +440,8 @@ func VerifyTLSBatchWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, 
 	}
 
 	canUseRealSNI := autoMode || normMode == "real"
+	// Release the outer sequential slot before fanning out parallel per-domain verification to avoid deadlock when cap(lim)==1.
+	releaseSlot()
 	if canUseRealSNI && ctx.Err() == nil && (anyOK || (last.Kind != TLSKindRefused && sawServerResponse)) {
 		var missing []int
 		for i := range domains {
@@ -735,6 +767,7 @@ func MeasureThroughputWithSNI(
 	if _, err := netguard.ValidateOutboundURL("https://"+net.JoinHostPort(cleanIP, strconv.Itoa(port)), false); err != nil {
 		return 0
 	}
+	hasDomainPlaceholder := strings.Contains(probeURL, "{domain}")
 	targetURL := strings.ReplaceAll(probeURL, "{domain}", domain)
 	if _, err := netguard.ValidateOutboundURL(targetURL, false); err != nil {
 		return 0
@@ -796,7 +829,7 @@ func MeasureThroughputWithSNI(
 		} else {
 			wireSNI := ""
 			if mode == "random" {
-				wireSNI = "edge-probe.invalid"
+				wireSNI = randomProbeDecoySNI()
 			}
 			tlsCfg = &tls.Config{
 				ServerName:            wireSNI,
@@ -810,6 +843,7 @@ func MeasureThroughputWithSNI(
 		tr := &http.Transport{
 			Proxy:                 nil,
 			DisableKeepAlives:     true,
+			DisableCompression:    true,
 			TLSHandshakeTimeout:   modeBudget,
 			ResponseHeaderTimeout: modeBudget,
 			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
@@ -823,10 +857,11 @@ func MeasureThroughputWithSNI(
 			cancel()
 			return 0
 		}
-		req.Host = domain
+		if hasDomainPlaceholder {
+			req.Host = domain
+		}
 		req.Header.Set("User-Agent", "NetworkHelper-Core/"+buildinfo.Version)
 
-		start := time.Now()
 		client := &http.Client{
 			Transport: tr,
 			Timeout:   modeBudget,
@@ -846,18 +881,28 @@ func MeasureThroughputWithSNI(
 			}
 			continue
 		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+		isRedirect := resp.StatusCode == http.StatusMovedPermanently ||
+			resp.StatusCode == http.StatusFound ||
+			resp.StatusCode == http.StatusSeeOther ||
+			resp.StatusCode == http.StatusTemporaryRedirect ||
+			resp.StatusCode == http.StatusPermanentRedirect
+		if resp.StatusCode < 200 || resp.StatusCode >= 400 || isRedirect {
 			_ = resp.Body.Close()
 			tr.CloseIdleConnections()
 			cancel()
 			continue
 		}
+		bodyStart := time.Now()
 		n, _ := io.Copy(io.Discard, io.LimitReader(resp.Body, maxBytes))
 		_ = resp.Body.Close()
 		tr.CloseIdleConnections()
 		cancel()
-		elapsed := time.Since(start).Seconds()
-		if elapsed > 0 && n > 0 {
+		elapsed := time.Since(bodyStart).Seconds()
+		if n > 0 {
+			// Guard against coarse OS monotonic timer granularity on fast local/cached replies.
+			if elapsed < 1e-4 {
+				elapsed = 1e-4
+			}
 			return float64(n) / elapsed
 		}
 	}
@@ -865,67 +910,6 @@ func MeasureThroughputWithSNI(
 }
 
 var icmpRTTRegex = regexp.MustCompile(`(?i)(?:time|时间|時間|zeit|temps)\s*[=<]\s*(\d+(?:\.\d+)?)\s*ms`)
-
-// MeasureICMP invokes the resolved OS ping utility (hidden window on Windows) and parses RTT in milliseconds.
-// Returns 0, false if ping is unavailable, IP is invalid, or target is unreachable.
-func MeasureICMP(ctx context.Context, ip string, timeout time.Duration) (float64, bool) {
-	parsed := net.ParseIP(strings.TrimSpace(ip))
-	if parsed == nil {
-		return 0, false
-	}
-	isV6 := parsed.To4() == nil
-	binName := "ping"
-	if runtime.GOOS == "darwin" && isV6 {
-		binName = "ping6"
-	}
-	pingBin, err := platform.ResolveSystemBinary(binName)
-	if err != nil {
-		return 0, false
-	}
-	if timeout <= 0 {
-		timeout = 1200 * time.Millisecond
-	}
-	pCtx, cancel := context.WithTimeout(ctx, timeout+500*time.Millisecond)
-	defer cancel()
-
-	ms := int(timeout.Milliseconds())
-	if ms < 200 {
-		ms = 200
-	}
-	sec := int((timeout + time.Second - 1) / time.Second)
-	if sec < 1 {
-		sec = 1
-	}
-
-	var args []string
-	switch runtime.GOOS {
-	case "windows":
-		if isV6 {
-			args = []string{"-6", "-n", "1", "-w", strconv.Itoa(ms), parsed.String()}
-		} else {
-			args = []string{"-4", "-n", "1", "-w", strconv.Itoa(ms), parsed.String()}
-		}
-	case "darwin":
-		if isV6 {
-			// macOS ping6(8) uses -x <ms> for per-packet reply timeout (-i is send interval, unused with -c 1).
-			args = []string{"-c", "1", "-x", strconv.Itoa(ms), parsed.String()}
-		} else {
-			args = []string{"-c", "1", "-W", strconv.Itoa(ms), parsed.String()}
-		}
-	default:
-		if isV6 {
-			args = []string{"-6", "-c", "1", "-W", strconv.Itoa(sec), parsed.String()}
-		} else {
-			args = []string{"-4", "-c", "1", "-W", strconv.Itoa(sec), parsed.String()}
-		}
-	}
-
-	out, err := platform.RunCommand(pCtx, pingBin, args...)
-	if err != nil && out == "" {
-		return 0, false
-	}
-	return ParsePingOutput(out)
-}
 
 // ParsePingOutput extracts RTT in ms from multilingual ping outputs (English, Chinese, German, French).
 func ParsePingOutput(output string) (float64, bool) {

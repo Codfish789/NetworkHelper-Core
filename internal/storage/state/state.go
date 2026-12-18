@@ -142,6 +142,37 @@ func (s *Store) Save(ctx context.Context, doc Document) error {
 	return atomic.WritePrivateFile(s.path, raw)
 }
 
+// Reset recovers from a corrupt or unreadable state.json by moving the existing regular file
+// aside into a timestamped .corrupt backup (when present and non-empty) and writing a fresh
+// empty state document atomically under the exclusive OS lock.
+func (s *Store) Reset(ctx context.Context) (string, error) {
+	h, err := lock.Acquire(ctx, lock.LockPath(s.path), lock.DefaultOptions())
+	if err != nil {
+		return "", err
+	}
+	defer h.Release()
+
+	var backupPath string
+	if info, serr := os.Lstat(s.path); serr == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular() && info.Size() > 0 {
+		candidate := fmt.Sprintf("%s.corrupt.%s", s.path, time.Now().UTC().Format("20060102T150405.000Z"))
+		if rerr := os.Rename(s.path, candidate); rerr == nil {
+			backupPath = candidate
+		}
+	}
+	doc := Document{
+		SchemaVersion: CurrentSchemaVersion,
+		UpdatedAt:     time.Now().UTC(),
+	}
+	raw, err := encodeBounded(doc)
+	if err != nil {
+		return backupPath, err
+	}
+	if err := atomic.WritePrivateFile(s.path, raw); err != nil {
+		return backupPath, err
+	}
+	return backupPath, nil
+}
+
 func verifyOversizedExistingState(path string, origErr error) error {
 	f, err := atomic.OpenRegularNoFollow(path)
 	if err != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,7 +17,58 @@ import (
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
 )
 
-const maxLoopbackUpstreamHealthCandidates = 3
+const (
+	maxLoopbackUpstreamHealthCandidates = 4
+	maxConcurrentHealthChecks           = 16
+)
+
+func filterAndOrderHealthCandidates(raw []string, preferFamily string, allowLoopback bool, maxCount int) []string {
+	seen := make(map[string]bool, len(raw))
+	var v4, v6 []string
+	for _, rawIP := range raw {
+		var norm string
+		if pub, ok := netguard.ParseRoutablePublicIP(rawIP); ok {
+			norm = pub
+		} else if allowLoopback {
+			if parsed := net.ParseIP(strings.TrimSpace(rawIP)); parsed != nil && parsed.IsLoopback() {
+				norm = parsed.String()
+			}
+		}
+		if norm == "" || seen[norm] {
+			continue
+		}
+		seen[norm] = true
+		if netprobe.IPFamily(norm) == "ipv6" {
+			v6 = append(v6, norm)
+		} else {
+			v4 = append(v4, norm)
+		}
+	}
+	var ordered []string
+	switch preferFamily {
+	case "ipv4_only":
+		ordered = v4
+	case "ipv6_only":
+		ordered = v6
+	case "ipv4":
+		ordered = append(v4, v6...)
+	case "ipv6":
+		ordered = append(v6, v4...)
+	default: // dual: preserve original preference while keeping both families represented
+		for i := 0; i < len(v4) || i < len(v6); i++ {
+			if i < len(v4) {
+				ordered = append(ordered, v4[i])
+			}
+			if i < len(v6) {
+				ordered = append(ordered, v6[i])
+			}
+		}
+	}
+	if maxCount > 0 && len(ordered) > maxCount {
+		ordered = ordered[:maxCount]
+	}
+	return ordered
+}
 
 func resolveProxyListenInfo(runningListen, cfgListen string) (dialAddr, listenHost string, port int) {
 	for _, addr := range []string{runningListen, cfgListen} {
@@ -213,13 +265,86 @@ func (d *Daemon) RunHealthCheck(ctx context.Context, rep JobReporter) (v1.Health
 		}
 	}
 
-	var done atomic.Int32
-	var wg sync.WaitGroup
+	type tcpKey struct {
+		ip   string
+		port int
+	}
+	type tcpCall struct {
+		done chan struct{}
+		res  netprobe.TCPMeasurement
+	}
+	var (
+		tcpMu    sync.Mutex
+		tcpCache = make(map[tcpKey]*tcpCall)
+	)
+	probeTCPOnce := func(ip string, port int) netprobe.TCPMeasurement {
+		k := tcpKey{ip: ip, port: port}
+		tcpMu.Lock()
+		if call, ok := tcpCache[k]; ok {
+			tcpMu.Unlock()
+			select {
+			case <-call.done:
+				return call.res
+			case <-ctx.Done():
+				return netprobe.TCPMeasurement{}
+			}
+		}
+		call := &tcpCall{done: make(chan struct{})}
+		tcpCache[k] = call
+		tcpMu.Unlock()
 
+		call.res = netprobe.MeasureTCP(ctx, lim, ip, port, 2, 1, timeout)
+		close(call.done)
+		return call.res
+	}
+
+	var done atomic.Int32
+	markDone := func(idx int, item v1.HealthCheckItem, label string) {
+		report.Items[idx] = item
+		c := int(done.Add(1))
+		if rep != nil {
+			rep.Progress("health", c, len(entries), label)
+		}
+	}
+
+	sem := make(chan struct{}, maxConcurrentHealthChecks)
+	type pendingLoopback struct {
+		idx         int
+		ent         v1.HostsEntry
+		probePort   int
+		cands       []string
+		anyTCP      bool
+		bestLatency float64
+		lastErr     string
+	}
+	type pendingDirect struct {
+		idx    int
+		ent    v1.HostsEntry
+		port   int
+		tcpRes netprobe.TCPMeasurement
+	}
+	var (
+		pendMu        sync.Mutex
+		loopbackPend  []*pendingLoopback
+		directTLSPend []*pendingDirect
+		wg            sync.WaitGroup
+	)
+
+	// Phase 1: classify entries, resolve loopback upstream candidates (bounded concurrency,
+	// checking ctx.Err()), and run deduplicated TCP checks for direct entries.
 	for i, e := range entries {
+		if ctx.Err() != nil {
+			break
+		}
 		wg.Add(1)
 		go func(idx int, ent v1.HostsEntry) {
 			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
 			upstreamPort := portByRule[ent.RuleID]
 			if upstreamPort <= 0 {
 				upstreamPort = 443
@@ -244,22 +369,29 @@ func (d *Daemon) RunHealthCheck(ctx context.Context, rep JobReporter) (v1.Health
 				case !proxySt.Running:
 					item.Healthy = false
 					item.Error = "local reverse proxy is stopped"
+					markDone(idx, item, fmt.Sprintf("Checked %s (%s)", ent.Domain, ent.IP))
 				case !proxyTCPOK:
 					item.Healthy = false
 					item.TCPReachable = false
 					item.Error = "local reverse proxy TCP connection failed"
+					markDone(idx, item, fmt.Sprintf("Checked %s (%s)", ent.Domain, ent.IP))
 				default:
 					if aligned, alignErr := checkLoopbackDataPath(ipParsed, proxyListenHost, proxyPort, redirectSt); !aligned {
 						item.Healthy = false
 						item.TCPReachable = true
 						item.LatencyMs = proxyLatencyMs
 						item.Error = alignErr
+						markDone(idx, item, fmt.Sprintf("Checked %s (%s)", ent.Domain, ent.IP))
 					} else if !d.proxySrv.IsDomainAllowed(ent.Domain) {
 						item.Healthy = false
 						item.TCPReachable = true
 						item.LatencyMs = proxyLatencyMs
 						item.Error = "domain not in active proxy allowlist"
+						markDone(idx, item, fmt.Sprintf("Checked %s (%s)", ent.Domain, ent.IP))
 					} else {
+						if ctx.Err() != nil {
+							return
+						}
 						probePort := upstreamPort
 						if d.healthUpstreamPort > 0 {
 							probePort = d.healthUpstreamPort
@@ -267,124 +399,239 @@ func (d *Daemon) RunHealthCheck(ctx context.Context, rep JobReporter) (v1.Health
 						rawCands, cerr := d.healthCandidatesForDomain(ctx, ent.Domain)
 						var cands []string
 						if cerr == nil {
-							for _, rawIP := range rawCands {
-								if pub, ok := netguard.ParseRoutablePublicIP(rawIP); ok {
-									cands = append(cands, pub)
-									continue
-								}
-								if d.healthAllowLoopbackUpstreams {
-									if parsed := net.ParseIP(strings.TrimSpace(rawIP)); parsed != nil && parsed.IsLoopback() {
-										cands = append(cands, parsed.String())
-									}
-								}
-							}
+							cands = filterAndOrderHealthCandidates(rawCands, cfg.Probe.PreferFamily, d.healthAllowLoopbackUpstreams, maxLoopbackUpstreamHealthCandidates)
 						}
 						if len(cands) == 0 {
 							item.Healthy = false
 							item.TCPReachable = false
 							item.Error = "no routable upstream IP candidates"
-						} else {
-							if len(cands) > maxLoopbackUpstreamHealthCandidates {
-								cands = cands[:maxLoopbackUpstreamHealthCandidates]
-							}
-							var (
-								anyTCP      bool
-								bestLatency float64
-								lastErr     = "upstream TCP connection failed"
-							)
-							for _, candIP := range cands {
-								if ctx.Err() != nil {
-									break
-								}
-								tcpRes := netprobe.MeasureTCP(ctx, lim, candIP, probePort, 2, 1, timeout)
-								if !tcpRes.Reachable {
-									lastErr = "upstream TCP connection failed"
-									continue
-								}
-								anyTCP = true
-								bestLatency = tcpRes.MedianMs
-								if cfg.Probe.TLSCheck {
-									tlsRes := netprobe.VerifyTLSWithSNIEvasion(ctx, lim, candIP, probePort, ent.Domain, sniMode, timeout, d.healthTLSRootCAs)
-									if tlsRes.OK {
-										item.TCPReachable = true
-										item.TLSValid = true
-										item.Healthy = true
-										item.LatencyMs = netprobe.EffectiveLatencyMs(v1.CandidateMetric{
-											IP:           candIP,
-											TCPReachable: true,
-											TCPLatencyMs: tcpRes.MedianMs,
-											TLSChecked:   true,
-											TLSValid:     true,
-											TLSLatencyMs: tlsRes.LatencyMs,
-										})
-										break
-									}
-									lastErr = "upstream TLS check failed: " + tlsRes.Error
-									continue
-								}
-								item.TCPReachable = true
-								item.Healthy = true
-								item.LatencyMs = tcpRes.MedianMs
-								break
-							}
-							if !item.Healthy {
-								item.TCPReachable = anyTCP
-								item.LatencyMs = bestLatency
-								item.Error = lastErr
-							}
+							markDone(idx, item, fmt.Sprintf("Checked %s (%s)", ent.Domain, ent.IP))
+							return
 						}
-					}
-				}
-			} else {
-				if _, pubOK := netguard.ParseRoutablePublicIP(ent.IP); !pubOK {
-					item.Healthy = false
-					item.Error = "non-public or unroutable IP rejected"
-					report.Items[idx] = item
-					c := int(done.Add(1))
-					if rep != nil {
-						rep.Progress("health", c, len(entries), fmt.Sprintf("Skipped %s (%s)", ent.Domain, ent.IP))
-					}
-					return
-				}
-
-				tcpRes := netprobe.MeasureTCP(ctx, lim, ent.IP, port, 2, 1, timeout)
-				item.TCPReachable = tcpRes.Reachable
-				item.LatencyMs = tcpRes.MedianMs
-
-				if !tcpRes.Reachable {
-					item.Healthy = false
-					item.Error = "TCP connection failed"
-				} else if cfg.Probe.TLSCheck {
-					tlsRes := netprobe.VerifyTLS(ctx, lim, ent.IP, port, ent.Domain, timeout, d.healthTLSRootCAs)
-					item.TLSValid = tlsRes.OK
-					item.Healthy = tlsRes.OK
-					if tlsRes.OK {
-						item.LatencyMs = netprobe.EffectiveLatencyMs(v1.CandidateMetric{
-							IP:           ent.IP,
-							TCPReachable: tcpRes.Reachable,
-							TCPLatencyMs: tcpRes.MedianMs,
-							TLSChecked:   true,
-							TLSValid:     true,
-							TLSLatencyMs: tlsRes.LatencyMs,
+						report.Items[idx] = item
+						pendMu.Lock()
+						loopbackPend = append(loopbackPend, &pendingLoopback{
+							idx:       idx,
+							ent:       ent,
+							probePort: probePort,
+							cands:     cands,
+							lastErr:   "upstream TCP connection failed",
 						})
-					} else {
-						item.Error = tlsRes.Error
+						pendMu.Unlock()
 					}
-				} else {
-					item.Healthy = true
 				}
+				return
 			}
 
-			report.Items[idx] = item
-			c := int(done.Add(1))
-			if rep != nil {
-				rep.Progress("health", c, len(entries), fmt.Sprintf("Checked %s (%s)", ent.Domain, ent.IP))
+			if _, pubOK := netguard.ParseRoutablePublicIP(ent.IP); !pubOK {
+				item.Healthy = false
+				item.Error = "non-public or unroutable IP rejected"
+				markDone(idx, item, fmt.Sprintf("Skipped %s (%s)", ent.Domain, ent.IP))
+				return
+			}
+
+			tcpRes := probeTCPOnce(ent.IP, port)
+			item.TCPReachable = tcpRes.Reachable
+			item.LatencyMs = tcpRes.MedianMs
+			if !tcpRes.Reachable {
+				item.Healthy = false
+				item.Error = "TCP connection failed"
+				markDone(idx, item, fmt.Sprintf("Checked %s (%s)", ent.Domain, ent.IP))
+			} else if cfg.Probe.TLSCheck {
+				report.Items[idx] = item
+				pendMu.Lock()
+				directTLSPend = append(directTLSPend, &pendingDirect{
+					idx:    idx,
+					ent:    ent,
+					port:   port,
+					tcpRes: tcpRes,
+				})
+				pendMu.Unlock()
+			} else {
+				item.Healthy = true
+				markDone(idx, item, fmt.Sprintf("Checked %s (%s)", ent.Domain, ent.IP))
 			}
 		}(i, e)
 	}
 	wg.Wait()
+
+	// Phase 2: batch direct-mode TLS checks per (IP, port) so SAN-sharing domains reuse handshakes.
+	if len(directTLSPend) > 0 && ctx.Err() == nil {
+		groups := make(map[tcpKey][]*pendingDirect)
+		for _, pd := range directTLSPend {
+			k := tcpKey{ip: pd.ent.IP, port: pd.port}
+			groups[k] = append(groups[k], pd)
+		}
+		var dwg sync.WaitGroup
+		for k, list := range groups {
+			dwg.Add(1)
+			go func(key tcpKey, items []*pendingDirect) {
+				defer dwg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					return
+				}
+				doms := make([]string, len(items))
+				for i, pd := range items {
+					doms[i] = pd.ent.Domain
+				}
+				var tlsResults []netprobe.TLSResult
+				if len(doms) == 1 {
+					tlsResults = []netprobe.TLSResult{netprobe.VerifyTLS(ctx, lim, key.ip, key.port, doms[0], timeout, d.healthTLSRootCAs)}
+				} else {
+					tlsResults = netprobe.VerifyTLSBatchWithSNIEvasion(ctx, lim, key.ip, key.port, doms, "real", timeout, d.healthTLSRootCAs)
+				}
+				for i, pd := range items {
+					item := report.Items[pd.idx]
+					var tr netprobe.TLSResult
+					if i < len(tlsResults) {
+						tr = tlsResults[i]
+					}
+					item.TLSValid = tr.OK
+					item.Healthy = tr.OK
+					if tr.OK {
+						item.LatencyMs = netprobe.EffectiveLatencyMs(v1.CandidateMetric{
+							IP:           key.ip,
+							TCPReachable: pd.tcpRes.Reachable,
+							TCPLatencyMs: pd.tcpRes.MedianMs,
+							TLSChecked:   true,
+							TLSValid:     true,
+							TLSLatencyMs: tr.LatencyMs,
+						})
+					} else {
+						item.Error = tr.Error
+					}
+					markDone(pd.idx, item, fmt.Sprintf("Checked %s (%s)", pd.ent.Domain, pd.ent.IP))
+				}
+			}(k, list)
+		}
+		dwg.Wait()
+	}
+
+	// Phase 3: probe loopback upstream candidates rank-by-rank (0..max-1), grouping domains that
+	// share a candidate (IP, port) so SAN-covered domains share one TCP probe + one TLS handshake.
+	active := loopbackPend
+	for rank := 0; rank < maxLoopbackUpstreamHealthCandidates && len(active) > 0 && ctx.Err() == nil; rank++ {
+		groups := make(map[tcpKey][]*pendingLoopback)
+		var nextActive []*pendingLoopback
+		var exhausted []*pendingLoopback
+		for _, pl := range active {
+			if rank >= len(pl.cands) {
+				exhausted = append(exhausted, pl)
+				continue
+			}
+			k := tcpKey{ip: pl.cands[rank], port: pl.probePort}
+			groups[k] = append(groups[k], pl)
+		}
+		for _, pl := range exhausted {
+			item := report.Items[pl.idx]
+			item.Healthy = false
+			item.TCPReachable = pl.anyTCP
+			item.LatencyMs = pl.bestLatency
+			item.Error = pl.lastErr
+			markDone(pl.idx, item, fmt.Sprintf("Checked %s (%s)", pl.ent.Domain, pl.ent.IP))
+		}
+		var (
+			nextMu sync.Mutex
+			rwg    sync.WaitGroup
+		)
+		for k, list := range groups {
+			rwg.Add(1)
+			go func(key tcpKey, items []*pendingLoopback) {
+				defer rwg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					return
+				}
+				tcpRes := probeTCPOnce(key.ip, key.port)
+				if !tcpRes.Reachable {
+					nextMu.Lock()
+					for _, pl := range items {
+						pl.lastErr = "upstream TCP connection failed"
+						nextActive = append(nextActive, pl)
+					}
+					nextMu.Unlock()
+					return
+				}
+				for _, pl := range items {
+					if !pl.anyTCP || (tcpRes.MedianMs > 0 && (pl.bestLatency == 0 || tcpRes.MedianMs < pl.bestLatency)) {
+						pl.bestLatency = tcpRes.MedianMs
+					}
+					pl.anyTCP = true
+				}
+				if !cfg.Probe.TLSCheck {
+					for _, pl := range items {
+						item := report.Items[pl.idx]
+						item.TCPReachable = true
+						item.Healthy = true
+						item.LatencyMs = tcpRes.MedianMs
+						markDone(pl.idx, item, fmt.Sprintf("Checked %s (%s)", pl.ent.Domain, pl.ent.IP))
+					}
+					return
+				}
+				// Deduplicate domain names in this (IP, port) batch before calling VerifyTLSBatchWithSNIEvasion.
+				sort.Slice(items, func(i, j int) bool { return items[i].ent.Domain < items[j].ent.Domain })
+				domSet := make(map[string]int, len(items))
+				doms := make([]string, 0, len(items))
+				for _, pl := range items {
+					norm := strings.ToLower(strings.TrimSpace(pl.ent.Domain))
+					if _, ok := domSet[norm]; !ok {
+						domSet[norm] = len(doms)
+						doms = append(doms, pl.ent.Domain)
+					}
+				}
+				tlsResults := netprobe.VerifyTLSBatchWithSNIEvasion(ctx, lim, key.ip, key.port, doms, sniMode, timeout, d.healthTLSRootCAs)
+				var retry []*pendingLoopback
+				for _, pl := range items {
+					norm := strings.ToLower(strings.TrimSpace(pl.ent.Domain))
+					dIdx := domSet[norm]
+					var tr netprobe.TLSResult
+					if dIdx < len(tlsResults) {
+						tr = tlsResults[dIdx]
+					}
+					if tr.OK {
+						item := report.Items[pl.idx]
+						item.TCPReachable = true
+						item.TLSValid = true
+						item.Healthy = true
+						item.LatencyMs = netprobe.EffectiveLatencyMs(v1.CandidateMetric{
+							IP:           key.ip,
+							TCPReachable: true,
+							TCPLatencyMs: tcpRes.MedianMs,
+							TLSChecked:   true,
+							TLSValid:     true,
+							TLSLatencyMs: tr.LatencyMs,
+						})
+						markDone(pl.idx, item, fmt.Sprintf("Checked %s (%s)", pl.ent.Domain, pl.ent.IP))
+					} else {
+						pl.lastErr = "upstream TLS check failed: " + tr.Error
+						retry = append(retry, pl)
+					}
+				}
+				if len(retry) > 0 {
+					nextMu.Lock()
+					nextActive = append(nextActive, retry...)
+					nextMu.Unlock()
+				}
+			}(k, list)
+		}
+		rwg.Wait()
+		active = nextActive
+	}
 	if err := ctx.Err(); err != nil {
 		return report, err
+	}
+	for _, pl := range active {
+		item := report.Items[pl.idx]
+		item.Healthy = false
+		item.TCPReachable = pl.anyTCP
+		item.LatencyMs = pl.bestLatency
+		item.Error = pl.lastErr
+		markDone(pl.idx, item, fmt.Sprintf("Checked %s (%s)", pl.ent.Domain, pl.ent.IP))
 	}
 	for _, it := range report.Items {
 		if it.Healthy {

@@ -23,10 +23,15 @@ import (
 )
 
 func buildMockAResponse(req []byte, ip [4]byte) []byte {
-	resp := make([]byte, len(req))
-	copy(resp, req)
+	qEnd := len(req)
+	if q, err := wire.ParseQuery(req); err == nil && q.QuestionEndOff >= 12 && q.QuestionEndOff <= len(req) {
+		qEnd = q.QuestionEndOff
+	}
+	resp := make([]byte, qEnd)
+	copy(resp, req[:qEnd])
 	binary.BigEndian.PutUint16(resp[2:4], 0x8180)
 	binary.BigEndian.PutUint16(resp[6:8], 1)
+	binary.BigEndian.PutUint16(resp[10:12], 0)
 	resp = append(resp, 0xC0, 0x0C)
 	resp = binary.BigEndian.AppendUint16(resp, wire.TypeA)
 	resp = binary.BigEndian.AppendUint16(resp, wire.ClassIN)

@@ -153,6 +153,10 @@ func SelectBestForDomain(domain string, candidates []v1.CandidateMetric, preferF
 		if eligible[i].Score != eligible[j].Score {
 			return eligible[i].Score < eligible[j].Score
 		}
+		li, lj := EffectiveLatencyMs(eligible[i]), EffectiveLatencyMs(eligible[j])
+		if li != lj {
+			return li < lj
+		}
 		if eligible[i].TLSValid != eligible[j].TLSValid {
 			return eligible[i].TLSValid
 		}
@@ -177,8 +181,24 @@ func SelectBestForDomain(domain string, candidates []v1.CandidateMetric, preferF
 		if bestV4 != nil {
 			sel.IPv4 = bestV4.IP
 			primary = bestV4
+		} else if bestV6 != nil {
+			sel.IPv6 = bestV6.IP
+			primary = bestV6
+		}
+	case "ipv4_only":
+		if bestV4 != nil {
+			sel.IPv4 = bestV4.IP
+			primary = bestV4
 		}
 	case "ipv6":
+		if bestV6 != nil {
+			sel.IPv6 = bestV6.IP
+			primary = bestV6
+		} else if bestV4 != nil {
+			sel.IPv4 = bestV4.IP
+			primary = bestV4
+		}
+	case "ipv6_only":
 		if bestV6 != nil {
 			sel.IPv6 = bestV6.IP
 			primary = bestV6

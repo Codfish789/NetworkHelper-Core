@@ -150,10 +150,14 @@ func TestOverlayWriteSizeAndRuleCountCapsPreserveExistingFile(t *testing.T) {
 			t.Fatalf("read rules.yaml: %v", err)
 		}
 
+		origCap := maxOverlayFileBytes
+		maxOverlayFileBytes = int64(len(before)) + 128
+		defer func() { maxOverlayFileBytes = origCap }()
+
 		hugeRule := v1.Rule{
 			ID:      "huge-rule",
 			Domains: []string{"huge.example.test"},
-			Note:    strings.Repeat("n", int(maxOverlayFileBytes)+1024),
+			Note:    strings.Repeat("n", MaxRuleNoteLen),
 		}
 		if _, _, _, err := store.Upsert(ctx, hugeRule); !errors.Is(err, atomic.ErrFileTooLarge) {
 			t.Fatalf("expected ErrFileTooLarge on oversized Upsert, got %v", err)

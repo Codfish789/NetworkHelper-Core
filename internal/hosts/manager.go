@@ -105,6 +105,8 @@ func (m *Manager) Inspect(cfg v1.HostsConfig) v1.HostsStatus {
 		if entries, perr := ParseManaged(raw, cfg.Tag); perr == nil {
 			st.Entries = entries
 			st.EntryCount = len(entries)
+		} else if st.WriteError == "" {
+			st.WriteError = perr.Error()
 		}
 	}
 	return st
@@ -290,6 +292,43 @@ func readBoundedBackupFile(path string) ([]byte, error) {
 	return raw, nil
 }
 
+// RestoreInitialBackup atomically restores the immutable initial hosts baseline backup (hosts.initial.bak).
+func (m *Manager) RestoreInitialBackup(ctx context.Context) error {
+	return m.RestoreBackupByID(ctx, InitialBackupID)
+}
+
+// ReadBackupByID returns the raw content and metadata of a retained hosts backup snapshot.
+func (m *Manager) ReadBackupByID(backupID string) (v1.HostsBackupDocument, error) {
+	backupID = strings.TrimSpace(backupID)
+	if !isValidBackupID(backupID) {
+		return v1.HostsBackupDocument{}, fmt.Errorf("invalid backup ID %q", backupID)
+	}
+	target := filepath.Join(m.backupDirectory(), backupID)
+	info, err := os.Lstat(target)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return v1.HostsBackupDocument{}, ErrNoBackup
+		}
+		return v1.HostsBackupDocument{}, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return v1.HostsBackupDocument{}, fmt.Errorf("unsafe backup file %q", backupID)
+	}
+	raw, err := readBoundedBackupFile(target)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return v1.HostsBackupDocument{}, ErrNoBackup
+		}
+		return v1.HostsBackupDocument{}, fmt.Errorf("read backup %s: %w", backupID, err)
+	}
+	return v1.HostsBackupDocument{
+		ID:        backupID,
+		CreatedAt: info.ModTime().UTC(),
+		SizeBytes: info.Size(),
+		Content:   string(raw),
+	}, nil
+}
+
 // RestoreLatestBackup restores the most recent saved hosts backup atomically under an OS lock.
 func (m *Manager) RestoreLatestBackup(ctx context.Context) error {
 	h, err := lock.Acquire(ctx, m.lockPath(), lock.DefaultOptions())
@@ -405,6 +444,13 @@ func (m *Manager) writeBackup(raw []byte) error {
 	if _, err := os.Lstat(initialPath); os.IsNotExist(err) {
 		if werr := writeFn(initialPath, raw); werr != nil {
 			return werr
+		}
+	}
+	// Skip writing a duplicate rolling backup when the newest rolling backup already matches raw bytes
+	// (still creates the first rolling backup alongside the immutable hosts.initial.bak baseline).
+	if existing := m.listRollingBackups(); len(existing) > 0 {
+		if prevRaw, rerr := readBoundedBackupFile(existing[len(existing)-1]); rerr == nil && Digest(prevRaw) == Digest(raw) {
+			return nil
 		}
 	}
 	var rnd [4]byte

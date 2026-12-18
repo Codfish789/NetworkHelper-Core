@@ -22,6 +22,45 @@ type transportCacheEntry struct {
 	tr  *http.Transport
 }
 
+type upstreamTrackerKey struct{}
+
+type requestUpstreamTracker struct {
+	mu sync.Mutex
+	ip string
+}
+
+func (t *requestUpstreamTracker) set(ip string) {
+	if t == nil || ip == "" {
+		return
+	}
+	t.mu.Lock()
+	t.ip = ip
+	t.mu.Unlock()
+}
+
+func (t *requestUpstreamTracker) get() string {
+	if t == nil {
+		return ""
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.ip
+}
+
+func withRequestUpstreamTracker(ctx context.Context) (context.Context, *requestUpstreamTracker) {
+	tr := &requestUpstreamTracker{}
+	return context.WithValue(ctx, upstreamTrackerKey{}, tr), tr
+}
+
+func recordContextUpstreamIP(ctx context.Context, ip string) {
+	if ctx == nil || ip == "" {
+		return
+	}
+	if tr, ok := ctx.Value(upstreamTrackerKey{}).(*requestUpstreamTracker); ok {
+		tr.set(ip)
+	}
+}
+
 func (s *Server) transportForHost(gen *proxyGeneration, host, scheme string) *http.Transport {
 	key := scheme + "|" + host
 	gen.transportMu.Lock()
@@ -55,7 +94,7 @@ func (s *Server) transportForHost(gen *proxyGeneration, host, scheme string) *ht
 		MaxIdleConns:          32,
 		MaxIdleConnsPerHost:   16,
 		IdleConnTimeout:       90 * time.Second,
-		ResponseHeaderTimeout: 30 * time.Second,
+		ResponseHeaderTimeout: gen.responseHeaderTimeout,
 		ForceAttemptHTTP2:     scheme == "https",
 		HTTP2: &http.HTTP2Config{
 			SendPingTimeout:  15 * time.Second,
@@ -65,16 +104,22 @@ func (s *Server) transportForHost(gen *proxyGeneration, host, scheme string) *ht
 		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
 			port := s.upstreamHTTPPort
 			if scheme == "https" {
-				port = s.upstreamPort
+				port = s.targetHTTPSPort(host)
 			}
 			conn, upIP, err := s.dialUpstreamTCPWithGen(gen, ctx, host, port, nil)
-			if err == nil && upIP != "" {
-				gen.setLastHostIP(host, upIP)
+			if upIP != "" {
+				recordContextUpstreamIP(ctx, upIP)
+				if err == nil {
+					gen.setLastHostIP(host, upIP)
+				}
 			}
 			return conn, err
 		},
 		DialTLSContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			conn, _, _, err := s.dialUpstreamTLSInfo(gen, ctx, host, s.upstreamPort, []string{"h2", "http/1.1"})
+			conn, upIP, _, err := s.dialUpstreamTLSInfo(gen, ctx, host, s.targetHTTPSPort(host), []string{"h2", "http/1.1"})
+			if upIP != "" {
+				recordContextUpstreamIP(ctx, upIP)
+			}
 			return conn, err
 		},
 	}
@@ -213,8 +258,36 @@ func (s *Server) dialUpstreamTCPWithGen(gen *proxyGeneration, ctx context.Contex
 		}
 		if len(filtered) > 0 {
 			ips = filtered
-		} else if freshIPs := s.freshCandidatesExcluding(ctx, domain, exclude); len(freshIPs) > 0 {
+		} else {
+			freshIPs := s.freshCandidatesExcluding(ctx, domain, exclude)
+			if len(freshIPs) == 0 {
+				return nil, "", fmt.Errorf("all upstream candidates for %s are excluded and no fresh candidates available", domain)
+			}
 			ips = freshIPs
+			usedFresh = true
+		}
+	}
+	if !usedFresh && gen != nil && len(ips) > 0 {
+		allUnhealthy := true
+		for _, ip := range ips {
+			if !gen.isIPUnhealthy(ip) {
+				allUnhealthy = false
+				break
+			}
+		}
+		if allUnhealthy {
+			known := make(map[string]bool, len(exclude)+len(ips))
+			for k, v := range exclude {
+				if v {
+					known[k] = true
+				}
+			}
+			for _, ip := range ips {
+				known[ip] = true
+			}
+			if freshIPs := s.freshCandidatesExcluding(ctx, domain, known); len(freshIPs) > 0 {
+				ips = append(freshIPs, ips...)
+			}
 			usedFresh = true
 		}
 	}
@@ -235,9 +308,11 @@ func (s *Server) dialUpstreamTCPWithGen(gen *proxyGeneration, ctx context.Contex
 	}
 	if freshIPs := s.freshCandidatesExcluding(ctx, domain, tried); len(freshIPs) > 0 {
 		freshIPs = orderAndCapCandidates(gen, freshIPs)
-		if fConn, fIP, fErr := s.raceDialUpstreamIPs(ctx, domain, port, freshIPs); fErr == nil {
+		fConn, fIP, fErr := s.raceDialUpstreamIPs(ctx, domain, port, freshIPs)
+		if fErr == nil {
 			return fConn, fIP, nil
 		}
+		return nil, "", fmt.Errorf("%w (fresh fallback: %v)", dialErr, fErr)
 	}
 	return nil, "", dialErr
 }
@@ -366,10 +441,14 @@ func isSNIOrCertRejection(err error) bool {
 	if err == nil {
 		return false
 	}
+	// Never treat an untrusted root CA (potential MITM) as a benign SNI virtual-host rejection.
 	var uaErr x509.UnknownAuthorityError
+	if errors.As(err, &uaErr) {
+		return false
+	}
 	var hnErr x509.HostnameError
 	var ciErr x509.CertificateInvalidError
-	if errors.As(err, &uaErr) || errors.As(err, &hnErr) || errors.As(err, &ciErr) {
+	if errors.As(err, &hnErr) || errors.As(err, &ciErr) {
 		return true
 	}
 	msg := strings.ToLower(err.Error())
@@ -418,7 +497,11 @@ func (s *Server) dialUpstreamTLSInfo(gen *proxyGeneration, ctx context.Context, 
 		}
 		lastIP = upIP
 		tlsCfg := gen.sniStrategy.BuildTLSConfig(domain, mode, nextProtos)
-		tlsConn := tls.Client(rawConn, tlsCfg)
+		var wireConn net.Conn = rawConn
+		if mode == "fragment" {
+			wireConn = &fragmentingConn{Conn: rawConn}
+		}
+		tlsConn := tls.Client(wireConn, tlsCfg)
 		hsCtx, cancel := context.WithTimeout(ctx, upstreamTLSHandshakeTimeout)
 		err = tlsConn.HandshakeContext(hsCtx)
 		cancel()

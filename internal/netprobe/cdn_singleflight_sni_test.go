@@ -208,6 +208,10 @@ func TestMeasureThroughputWithSNIRejectsHTTPAndNon2xx3xx(t *testing.T) {
 	}
 }
 
+func isRandomDecoySNI(s string) bool {
+	return strings.HasPrefix(s, "edge-") && strings.HasSuffix(s, ".invalid")
+}
+
 func TestVerifyTLSWithSNIEvasionPartitionsBudget(t *testing.T) {
 	priv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	tmpl := &x509.Certificate{
@@ -240,7 +244,7 @@ func TestVerifyTLSWithSNIEvasionPartitionsBudget(t *testing.T) {
 				defer conn.Close()
 				tlsConn := tls.Server(conn, &tls.Config{
 					GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-						if hello.ServerName == "edge-probe.invalid" {
+						if isRandomDecoySNI(hello.ServerName) {
 							time.Sleep(3 * time.Second)
 						}
 						return &tls.Config{Certificates: []tls.Certificate{cert}}, nil
@@ -326,7 +330,7 @@ func TestVerifyTLSWithSNIEvasionPromotesRealOnDefaultCert(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(seenSNIs) != 2 || seenSNIs[0] != "edge-probe.invalid" || seenSNIs[1] != "community.cloudflare.steamstatic.com" {
-		t.Fatalf("expected attempt order [edge-probe.invalid, realDomain] (skipping redundant empty SNI), got %v", seenSNIs)
+	if len(seenSNIs) != 2 || !isRandomDecoySNI(seenSNIs[0]) || seenSNIs[1] != "community.cloudflare.steamstatic.com" {
+		t.Fatalf("expected attempt order [edge-*.invalid, realDomain] (skipping redundant empty SNI), got %v", seenSNIs)
 	}
 }

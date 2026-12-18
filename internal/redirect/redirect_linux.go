@@ -102,6 +102,17 @@ func platformStatus(ctx context.Context, cfg v1.Config) v1.RedirectStatus {
 				return st
 			}
 		}
+		// If iptables is installed without a matching rule, still inspect nftables so an active
+		// nftables table is not hidden when both binaries coexist on the same host.
+		if nftBin, nftErr := platform.ResolveSystemBinary("nft"); nftErr == nil {
+			out, cerr := platform.RunCommand(ctx, nftBin, "list", "table", "inet", nftTableName)
+			if cerr == nil && nftRulePattern(ip, proxyHost, port).MatchString(out) {
+				st.Installed = true
+				st.Command = nftCommandString(ip, proxyHost, port)
+				st.Detail = fmt.Sprintf("active via nftables (%s:443 -> %s)", ip, destLabel)
+				return st
+			}
+		}
 		st.Detail = "not installed"
 		return st
 	}
@@ -254,6 +265,10 @@ func platformRemove(ctx context.Context, cfg v1.Config) (v1.RedirectStatus, erro
 		// Best-effort cleanup of the opposite IP family's dedicated chain in case config switched v4<->v6.
 		if otherName, otherBin, otherErr := iptablesBinary(!isV6); otherErr == nil {
 			_ = cleanupIptablesChain(ctx, otherName, otherBin)
+		}
+		// Best-effort cleanup of any leftover nftables table when both iptables and nft coexist.
+		if nftBin, nftErr := platform.ResolveSystemBinary("nft"); nftErr == nil {
+			_, _ = platform.RunCommand(ctx, nftBin, "delete", "table", "inet", nftTableName)
 		}
 		return platformStatus(ctx, cfg), nil
 	}

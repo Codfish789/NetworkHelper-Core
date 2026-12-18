@@ -97,11 +97,12 @@ var cloudflareOfficialCIDRs = []string{
 // Built-in offline fallback edge sample IPs distributed across CF anycast blocks.
 var builtinCloudflarePool = []string{
 	"104.16.132.229", "104.16.133.229", "104.17.2.81", "104.18.2.161",
-	"104.19.128.1", "104.20.1.1", "104.21.1.1", "104.22.1.1",
-	"104.24.1.1", "104.25.1.1", "104.26.1.1", "104.27.1.1",
-	"162.159.128.1", "162.159.135.42", "162.159.136.234", "162.159.200.1",
-	"172.64.144.1", "172.64.155.1", "172.67.1.1", "188.114.96.1",
-	"188.114.97.1", "188.114.98.1", "188.114.99.1", "198.41.192.1",
+	"104.19.128.17", "104.20.1.17", "104.21.1.17", "104.22.1.17",
+	"104.24.1.17", "104.25.1.17", "104.26.1.17", "104.27.1.17",
+	"162.159.128.17", "162.159.135.42", "162.159.136.234", "162.159.200.17",
+	"172.64.144.17", "172.64.155.17", "172.67.1.17", "188.114.96.17",
+	"188.114.97.17", "188.114.98.17", "188.114.99.17", "198.41.192.17",
+	"2606:4700::6810:84e5", "2606:4700::6810:85e5",
 }
 
 // IsCloudflareIP reports whether ip falls inside Cloudflare's official anycast prefixes.
@@ -127,6 +128,29 @@ type CloudflarePool struct {
 	memExpires     time.Time
 	lastError      string
 	providerStates map[string]*cdnProviderRuntime
+
+	digestMu    sync.Mutex
+	digestGen   uint64
+	digestReady bool
+	digestSnap  PoolDigestSnapshot
+}
+
+// PoolDigestSnapshot captures deterministic per-provider, dynamic-feed, and combined pool digests.
+type PoolDigestSnapshot struct {
+	Combined  string
+	Dynamic   string
+	Providers map[string]string
+}
+
+// ChangedProviders returns the sorted list of CDN provider IDs whose sampled candidate pool changed.
+func (s PoolDigestSnapshot) ChangedProviders(other PoolDigestSnapshot) []string {
+	var changed []string
+	for _, pid := range cdnProviderOrder {
+		if s.Providers[pid] != other.Providers[pid] {
+			changed = append(changed, pid)
+		}
+	}
+	return changed
 }
 
 // Generation returns a monotonically increasing counter bumped on every pool refresh,
@@ -139,12 +163,40 @@ func (p *CloudflarePool) Generation() uint64 {
 }
 
 // ContentDigest returns a stable 16-hex-character SHA-256 digest of the pool's active
-// base IPs, dynamic feed IPs, subscription IPs, provider edge IPs, and live prefixes.
-// Unlike Generation(), it stays identical across restarts when the loaded pool contents match.
+// sampled base IPs, dynamic feed IPs, subscription IPs, and per-provider sampled edge IPs.
+// Results are cached per Generation() and remain identical across restarts when loaded contents match.
 func (p *CloudflarePool) ContentDigest() string {
-	if p == nil {
+	return p.DigestSnapshot().Combined
+}
+
+// ProviderDigest returns the stable 16-hex-character digest for a single CDN provider's sampled pool.
+func (p *CloudflarePool) ProviderDigest(providerID string) string {
+	pid, ok := NormalizeCDNProviderID(providerID)
+	if !ok {
 		return ""
 	}
+	return p.DigestSnapshot().Providers[pid]
+}
+
+// DynamicDigest returns the stable 16-hex-character digest for custom feed and subscription IPs.
+func (p *CloudflarePool) DynamicDigest() string {
+	return p.DigestSnapshot().Dynamic
+}
+
+// DigestSnapshot returns a generation-cached snapshot of combined, dynamic, and per-provider digests.
+func (p *CloudflarePool) DigestSnapshot() PoolDigestSnapshot {
+	if p == nil {
+		return PoolDigestSnapshot{}
+	}
+	gen := p.generation.Load()
+	p.digestMu.Lock()
+	if p.digestReady && p.digestGen == gen {
+		snap := cloneDigestSnapshot(p.digestSnap)
+		p.digestMu.Unlock()
+		return snap
+	}
+	p.digestMu.Unlock()
+
 	p.mu.Lock()
 	if p.providerStates == nil {
 		p.providerStates = initProviderStates(p.cachePath)
@@ -152,46 +204,73 @@ func (p *CloudflarePool) ContentDigest() string {
 	base := append([]string(nil), p.baseIPs...)
 	extra, sub := p.snapshotDynamicIPsLocked()
 	provIPs := make(map[string][]string, len(cdnProviderOrder))
-	rts := make([]*cdnProviderRuntime, len(cdnProviderOrder))
-	for i, pid := range cdnProviderOrder {
+	for _, pid := range cdnProviderOrder {
 		if rt := p.providerStates[pid]; rt != nil {
 			provIPs[pid] = append([]string(nil), rt.baseIPs...)
-			rts[i] = rt
 		}
 	}
 	p.mu.Unlock()
 
-	p.prefixMu.RLock()
-	provPrefs := make(map[string][]string, len(cdnProviderOrder))
-	for i, pid := range cdnProviderOrder {
-		if rt := rts[i]; rt != nil && len(rt.livePrefixes) > 0 {
-			list := make([]string, len(rt.livePrefixes))
-			for j, pref := range rt.livePrefixes {
-				list[j] = pref.String()
-			}
-			provPrefs[pid] = list
-		}
-	}
-	p.prefixMu.RUnlock()
-
-	h := sha256.New()
-	writeSlice := func(label string, items []string) {
+	hashSorted := func(label string, lists ...[]string) string {
+		h := sha256.New()
 		_, _ = h.Write([]byte(label))
-		_, _ = h.Write([]byte{'='})
-		for _, s := range items {
-			_, _ = h.Write([]byte(s))
-			_, _ = h.Write([]byte{','})
+		_, _ = h.Write([]byte{':'})
+		for i, list := range lists {
+			if i > 0 {
+				_, _ = h.Write([]byte{'|'})
+			}
+			cp := append([]string(nil), list...)
+			sort.Strings(cp)
+			for _, s := range cp {
+				_, _ = h.Write([]byte(s))
+				_, _ = h.Write([]byte{','})
+			}
 		}
-		_, _ = h.Write([]byte{'\n'})
+		return hex.EncodeToString(h.Sum(nil))[:16]
 	}
-	writeSlice("base", base)
-	writeSlice("extra", extra)
-	writeSlice("sub", sub)
+
+	dynDigest := hashSorted("dyn", extra, sub)
+	provDigests := make(map[string]string, len(cdnProviderOrder))
+	comb := sha256.New()
+	_, _ = comb.Write([]byte("dyn=" + dynDigest + "\n"))
 	for _, pid := range cdnProviderOrder {
-		writeSlice("ip:"+pid, provIPs[pid])
-		writeSlice("pref:"+pid, provPrefs[pid])
+		var d string
+		if pid == CDNProviderCloudflare {
+			d = hashSorted("cf", base, provIPs[pid])
+		} else {
+			d = hashSorted("ip:"+pid, provIPs[pid])
+		}
+		provDigests[pid] = d
+		_, _ = comb.Write([]byte(pid + "=" + d + "\n"))
 	}
-	return hex.EncodeToString(h.Sum(nil))[:16]
+	snap := PoolDigestSnapshot{
+		Combined:  hex.EncodeToString(comb.Sum(nil))[:16],
+		Dynamic:   dynDigest,
+		Providers: provDigests,
+	}
+
+	p.digestMu.Lock()
+	if p.generation.Load() == gen {
+		p.digestGen = gen
+		p.digestSnap = cloneDigestSnapshot(snap)
+		p.digestReady = true
+	}
+	p.digestMu.Unlock()
+	return snap
+}
+
+func cloneDigestSnapshot(in PoolDigestSnapshot) PoolDigestSnapshot {
+	out := PoolDigestSnapshot{
+		Combined: in.Combined,
+		Dynamic:  in.Dynamic,
+	}
+	if len(in.Providers) > 0 {
+		out.Providers = make(map[string]string, len(in.Providers))
+		for k, v := range in.Providers {
+			out.Providers[k] = v
+		}
+	}
+	return out
 }
 
 // NewCloudflarePool constructs a Cloudflare edge optimizer pool backed by cachePath,
@@ -655,6 +734,13 @@ func (p *CloudflarePool) resolveBasePool(ctx context.Context, cfg v1.ProbeConfig
 	if isHTTPURL(cfSource) {
 		raw, err := fetchBoundedText(ctx, cfSource, maxCDNListBytes, "")
 		if err == nil {
+			if spec := cdnProviderByID[CDNProviderCloudflare]; spec != nil && spec.defaultIPv6Source != "" && cfSource == spec.defaultSource && ctx.Err() == nil {
+				if rawV6, v6Err := fetchBoundedText(ctx, spec.defaultIPv6Source, maxCDNListBytes, ""); v6Err == nil && strings.TrimSpace(rawV6) != "" {
+					if int64(len(raw)+1+len(rawV6)) <= maxCDNListBytes {
+						raw = raw + "\n" + rawV6
+					}
+				}
+			}
 			if parsed, parsedPrefixes := parseProviderPublicList(CDNProviderCloudflare, raw); len(parsed) > 0 {
 				if cfRT != nil && cfRT.invalidationEpoch.Load() != startEpoch {
 					return currentBase()
@@ -679,6 +765,9 @@ func (p *CloudflarePool) resolveBasePool(ctx context.Context, cfg v1.ProbeConfig
 				return parsed
 			}
 			err = fmt.Errorf("remote cloudflare list contained no valid IPs/CIDRs")
+		}
+		if ctx.Err() != nil {
+			return currentBase()
 		}
 		// Fallback to stale disk cache or built-in pool.
 		if len(staleDisk) > 0 {
@@ -782,9 +871,14 @@ func fetchBoundedText(ctx context.Context, rawURL string, limit int64, accept st
 	return string(body), nil
 }
 
-// sampleCIDRList deterministically samples spread-out globally routable edge IPs across CIDR blocks or explicit IPs.
+// sampleCIDRList deterministically samples spread-out globally routable edge IPs across CIDR blocks or explicit IPs,
+// interleaving IPv4 and IPv6 buckets so neither family starves the other before maxCount truncation.
 func sampleCIDRList(text string, maxCount int) []string {
-	var buckets [][]string
+	if maxCount <= 0 {
+		return nil
+	}
+	var v4Buckets [][]string
+	var v6Buckets [][]string
 	sc := bufio.NewScanner(strings.NewReader(text))
 	sc.Buffer(make([]byte, 0, 64*1024), maxCDNScannerLineBytes)
 	for sc.Scan() {
@@ -800,7 +894,12 @@ func sampleCIDRList(text string, maxCount int) []string {
 		}
 		if addr, err := netip.ParseAddr(line); err == nil {
 			if netguard.IsRoutablePublicIP(addr) {
-				buckets = append(buckets, []string{addr.Unmap().String()})
+				u := addr.Unmap()
+				if u.Is4() {
+					v4Buckets = append(v4Buckets, []string{u.String()})
+				} else {
+					v6Buckets = append(v6Buckets, []string{u.String()})
+				}
 			}
 			continue
 		}
@@ -820,34 +919,65 @@ func sampleCIDRList(text string, maxCount int) []string {
 			base := prefix.Addr().As4()
 			bits := prefix.Bits()
 			var ips []string
-			// Start at .2 rather than .1 so sampled IPv4 addresses avoid common network/gateway
-			// addresses (.0 and .1) while keeping explicit /31 and /32 prefixes untouched.
+			// Start at .2 rather than .1 so sampled IPv4 addresses avoid network/gateway
+			// addresses while keeping explicit /31 and /32 prefixes untouched.
+			// For blocks larger than /24, spread samples across distinct /24s inside the block.
 			offsets := []byte{2, 17, 65, 129}
-			for _, off := range offsets {
+			var slash24Steps [4]int
+			if bits < 24 {
+				num24 := 1 << (24 - bits)
+				if num24 > 1 {
+					slash24Steps = [4]int{0, 1, num24 / 2, num24 - 1}
+				}
+			}
+			seenLocal := map[string]bool{}
+			for i, off := range offsets {
 				cand := base
 				if bits <= 24 {
+					if step := slash24Steps[i]; step > 0 {
+						baseInt := (uint32(base[0]) << 24) | (uint32(base[1]) << 16) | (uint32(base[2]) << 8)
+						nextInt := baseInt + uint32(step)<<8
+						cand[0] = byte(nextInt >> 24)
+						cand[1] = byte(nextInt >> 16)
+						cand[2] = byte(nextInt >> 8)
+					}
 					cand[3] = off
-				} else {
-					cand[3] = base[3] | (off & ((1 << (32 - bits)) - 1))
+				} else if bits < 32 {
+					hostMask := byte((1 << (32 - bits)) - 1)
+					cand[3] = base[3] | (off & hostMask)
+					if bits <= 30 {
+						host := cand[3] & hostMask
+						if host == 0 || host == 1 || host == hostMask {
+							continue
+						}
+					}
 				}
 				if bits <= 30 && (cand[3] == 0 || cand[3] == 1) {
 					continue
 				}
 				a := netip.AddrFrom4(cand)
 				if prefix.Contains(a) && netguard.IsRoutablePublicIP(a) {
-					ips = append(ips, a.String())
+					s := a.String()
+					if !seenLocal[s] {
+						seenLocal[s] = true
+						ips = append(ips, s)
+					}
 				}
 			}
 			if len(ips) > 0 {
-				buckets = append(buckets, ips)
+				v4Buckets = append(v4Buckets, ips)
 			}
 		} else if prefix.Addr().Is6() {
 			base := prefix.Addr().As16()
 			bits := prefix.Bits()
 			var ips []string
 			offsets := []byte{1, 17, 65, 129}
-			for _, off := range offsets {
+			seenLocal := map[string]bool{}
+			for i, off := range offsets {
 				cand := base
+				if bits <= 48 && i > 0 {
+					cand[7] = byte(i * 17)
+				}
 				if bits <= 120 {
 					cand[15] = off
 				} else if bits < 128 {
@@ -855,12 +985,15 @@ func sampleCIDRList(text string, maxCount int) []string {
 				}
 				a := netip.AddrFrom16(cand)
 				if prefix.Contains(a) && netguard.IsRoutablePublicIP(a) {
-					a = a.Unmap()
-					ips = append(ips, a.String())
+					s := a.Unmap().String()
+					if !seenLocal[s] {
+						seenLocal[s] = true
+						ips = append(ips, s)
+					}
 				}
 			}
 			if len(ips) > 0 {
-				buckets = append(buckets, ips)
+				v6Buckets = append(v6Buckets, ips)
 			}
 		}
 	}
@@ -871,20 +1004,42 @@ func sampleCIDRList(text string, maxCount int) []string {
 
 	seen := map[string]bool{}
 	var out []string
-	// Round-robin across CIDR buckets for maximum network path diversity.
-	for layer := 0; layer < 4 && len(out) < maxCount; layer++ {
-		for _, b := range buckets {
-			if layer < len(b) {
-				ip := b[layer]
-				if !seen[ip] {
-					seen[ip] = true
-					out = append(out, ip)
-					if len(out) >= maxCount {
-						break
+	appendFrom := func(buckets [][]string, limit int) {
+		added := 0
+		for layer := 0; layer < 4 && added < limit && len(out) < maxCount; layer++ {
+			for _, b := range buckets {
+				if layer < len(b) {
+					ip := b[layer]
+					if !seen[ip] {
+						seen[ip] = true
+						out = append(out, ip)
+						added++
+						if added >= limit || len(out) >= maxCount {
+							break
+						}
 					}
 				}
 			}
 		}
+	}
+	if len(v4Buckets) > 0 && len(v6Buckets) > 0 {
+		v6Quota := maxCount / 4
+		if v6Quota < 2 {
+			v6Quota = 2
+		}
+		v4Quota := maxCount - v6Quota
+		appendFrom(v4Buckets, v4Quota)
+		appendFrom(v6Buckets, v6Quota)
+		if len(out) < maxCount {
+			appendFrom(v4Buckets, maxCount-len(out))
+		}
+		if len(out) < maxCount {
+			appendFrom(v6Buckets, maxCount-len(out))
+		}
+	} else if len(v4Buckets) > 0 {
+		appendFrom(v4Buckets, maxCount)
+	} else {
+		appendFrom(v6Buckets, maxCount)
 	}
 	return out
 }

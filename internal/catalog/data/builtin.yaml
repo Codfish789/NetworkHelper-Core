@@ -51,6 +51,20 @@
     - community.cloudflare.steamstatic.com
     - avatars.cloudflare.steamstatic.com
     - store.cloudflare.steamstatic.com
+    - shared.cloudflare.steamstatic.com
+    - clan.cloudflare.steamstatic.com
+
+- id: steam-fastly-static
+  name: Steam Static Assets (Fastly)
+  group: Steam CDN
+  enabled: true
+  domains:
+    - community.fastly.steamstatic.com
+    - shared.fastly.steamstatic.com
+    - store.fastly.steamstatic.com
+    - avatars.fastly.steamstatic.com
+    - clan.fastly.steamstatic.com
+    - video.fastly.steamstatic.com
 
 - id: steam-images
   name: Steam User Media & Images
@@ -64,7 +78,7 @@
 - id: steam-community-video
   name: Steam Community Video Thumbnails
   group: Steam CDN
-  enabled: true
+  enabled: false
   domains:
     - img.youtube.com
   note: Community video thumbnails are served from YouTube image hosts
@@ -84,6 +98,11 @@
     - github.githubassets.com
     - avatars.githubusercontent.com
     - camo.githubusercontent.com
+    - media.githubusercontent.com
+    - user-images.githubusercontent.com
+    - private-user-images.githubusercontent.com
+    - api.githubcopilot.com
+    - copilot-proxy.githubusercontent.com
 
 - id: github-ecosystem
   name: GitHub Dev & Uploads
@@ -103,6 +122,7 @@
   group: Development
   enabled: false
   domains:
+    - ghcr.io
     - objects-origin.githubusercontent.com
     - release-assets.githubusercontent.com
     - pkg-containers.githubusercontent.com
@@ -113,8 +133,11 @@
   enabled: true
   domains:
     - registry-1.docker.io
+    - index.docker.io
     - auth.docker.io
     - hub.docker.com
+    - login.docker.com
+    - desktop.docker.com
     - production.cloudflare.docker.com
 
 - id: huggingface
@@ -125,15 +148,20 @@
     - huggingface.co
     - www.huggingface.co
     - cdn-lfs.huggingface.co
+    - cdn-lfs-us-1.huggingface.co
+    - cdn-lfs.hf.co
+    - cas-bridge.xethub.hf.co
+    - endpoints.huggingface.co
     - hf.co
 
-- id: greasyfork
-  name: GreasyFork
+- id: container-registries
+  name: Container Registries (Quay / GCR / K8s)
   group: Development
-  enabled: true
+  enabled: false
   domains:
-    - greasyfork.org
-    - sleazyfork.org
+    - quay.io
+    - gcr.io
+    - registry.k8s.io
 
 - id: npm-registry
   name: npm Registry
@@ -143,35 +171,228 @@
     - registry.npmjs.org
     - www.npmjs.com
 
-- id: openai
-  name: OpenAI
+- id: pypi
+  name: PyPI (Python Packages)
   group: Development
+  enabled: false
+  domains:
+    - pypi.org
+    - files.pythonhosted.org
+
+- id: go-proxy
+  name: Go Modules & Docs
+  group: Development
+  enabled: false
+  domains:
+    - proxy.golang.org
+    - sum.golang.org
+    - index.golang.org
+    - pkg.go.dev
+    - go.dev
+
+- id: crates-io
+  name: Rust (crates.io & rustup)
+  group: Development
+  enabled: false
+  domains:
+    - crates.io
+    - index.crates.io
+    - static.crates.io
+    - static.rust-lang.org
+    - sh.rustup.rs
+
+- id: maven-gradle
+  name: Maven Central & Gradle
+  group: Development
+  enabled: false
+  domains:
+    - repo.maven.apache.org
+    - repo1.maven.org
+    - plugins.gradle.org
+    - services.gradle.org
+
+- id: nuget
+  name: NuGet (.NET Packages)
+  group: Development
+  enabled: false
+  domains:
+    - api.nuget.org
+    - www.nuget.org
+
+- id: rubygems
+  name: RubyGems
+  group: Development
+  enabled: false
+  domains:
+    - rubygems.org
+    - api.rubygems.org
+    - index.rubygems.org
+
+- id: vscode-marketplace
+  name: VS Code Marketplace & Updates
+  group: Development
+  enabled: false
+  domains:
+    - marketplace.visualstudio.com
+    - update.code.visualstudio.com
+    - gallery.vsassets.io
+
+- id: jetbrains
+  name: JetBrains & Plugins
+  group: Development
+  enabled: false
+  domains:
+    - www.jetbrains.com
+    - plugins.jetbrains.com
+    - download.jetbrains.com
+    - data.services.jetbrains.com
+
+- id: gitlab
+  name: GitLab
+  group: Development
+  enabled: false
+  domains:
+    - gitlab.com
+    - registry.gitlab.com
+    - assets.gitlab-static.net
+
+- id: stackoverflow
+  name: Stack Overflow
+  group: Development
+  enabled: false
+  domains:
+    - stackoverflow.com
+    - cdn.sstatic.net
+    - stackexchange.com
+
+- id: mdn
+  name: MDN Web Docs
+  group: Development
+  enabled: false
+  domains:
+    - developer.mozilla.org
+    - interactive-examples.mdn.mozilla.net
+
+- id: cloudflare-dash
+  name: Cloudflare Dashboard & API
+  group: Development
+  enabled: false
+  domains:
+    - dash.cloudflare.com
+    - api.cloudflare.com
+    - developers.cloudflare.com
+    - www.cloudflare.com
+
+- id: greasyfork
+  name: GreasyFork
+  group: Development
+  enabled: false
+  domains:
+    - greasyfork.org
+
+- id: openai
+  name: OpenAI / ChatGPT
+  group: AI
   enabled: false
   domains:
     - openai.com
     - www.openai.com
+    - chatgpt.com
+    - www.chatgpt.com
     - chat.openai.com
     - api.openai.com
-    - cdn.oaistatic.com
+    - auth.openai.com
     - auth0.openai.com
+    - cdn.openai.com
+    - cdn.oaistatic.com
+    - ws.chatgpt.com
+    - files.oaiusercontent.com
+
+- id: anthropic-claude
+  name: Anthropic / Claude
+  group: AI
+  enabled: false
+  domains:
+    - claude.ai
+    - api.anthropic.com
+    - www.anthropic.com
+    - console.anthropic.com
+
+- id: google-gemini
+  name: Google Gemini & AI Studio
+  group: AI
+  enabled: false
+  domains:
+    - gemini.google.com
+    - aistudio.google.com
+    - generativelanguage.googleapis.com
+
+- id: cursor-ai
+  name: Cursor
+  group: AI
+  enabled: false
+  domains:
+    - www.cursor.com
+    - cursor.com
+    - api2.cursor.sh
+    - downloads.cursor.com
+
+- id: perplexity
+  name: Perplexity
+  group: AI
+  enabled: false
+  domains:
+    - www.perplexity.ai
+    - perplexity.ai
+    - api.perplexity.ai
+
+- id: deepl
+  name: DeepL
+  group: AI
+  enabled: false
+  domains:
+    - www.deepl.com
+    - api.deepl.com
+    - api-free.deepl.com
+    - www2.deepl.com
+
+- id: ollama
+  name: Ollama
+  group: AI
+  enabled: false
+  domains:
+    - ollama.com
+    - registry.ollama.ai
+
+- id: openrouter
+  name: OpenRouter
+  group: AI
+  enabled: false
+  domains:
+    - openrouter.ai
+    - api.openrouter.ai
 
 - id: discord
   name: Discord
   group: Communication
-  enabled: true
+  enabled: false
   domains:
     - discord.com
     - www.discord.com
+    - discordapp.com
+    - discord.gg
     - gateway.discord.gg
     - cdn.discordapp.com
     - media.discordapp.net
     - images-ext-1.discordapp.net
+    - images-ext-2.discordapp.net
     - status.discord.com
+    - updates.discord.com
 
 - id: twitch-core
   name: Twitch Core
   group: Live Streaming
-  enabled: true
+  enabled: false
   domains:
     - www.twitch.tv
     - twitch.tv
@@ -184,56 +405,90 @@
 - id: twitch-assets
   name: Twitch Assets & Chat
   group: Live Streaming
-  enabled: true
+  enabled: false
   domains:
     - assets.twitch.tv
     - clips-media-assets2.twitch.tv
     - panels.twitch.tv
     - irc-ws.chat.twitch.tv
-    - pubsub-edge.twitch.tv
+    - eventsub.wss.twitch.tv
     - supervisor.ext-twitch.tv
     - id-cdn.twitch.tv
 
 - id: nexus-mods
   name: Nexus Mods
   group: Mods
-  enabled: true
+  enabled: false
   domains:
     - www.nexusmods.com
     - nexusmods.com
     - cdn.nexusmods.com
     - files.nexus-cdn.com
+
+- id: fandom
+  name: Fandom Wikis
+  group: Mods
+  enabled: false
+  domains:
     - fandom.com
+    - www.fandom.com
+    - static.wikia.nocookie.net
 
 - id: modio
   name: Mod.io
   group: Mods
-  enabled: true
+  enabled: false
   domains:
     - mod.io
     - binary.lge.modcdn.io
 
+- id: curseforge
+  name: CurseForge
+  group: Mods
+  enabled: false
+  domains:
+    - www.curseforge.com
+    - curseforge.com
+    - api.curseforge.com
+    - edge.forgecdn.net
+    - mediafilez.forgecdn.net
+
+- id: modrinth
+  name: Modrinth
+  group: Mods
+  enabled: false
+  domains:
+    - modrinth.com
+    - api.modrinth.com
+    - cdn.modrinth.com
+
 - id: origin-cdn
-  name: Origin / EA Download CDN
+  name: EA Download CDN
   group: Gaming Platforms
-  enabled: true
+  enabled: false
   domains:
     - origin-a.akamaihd.net
 
 - id: uplay-store
   name: Ubisoft Store
   group: Gaming Platforms
-  enabled: true
+  enabled: false
   domains:
     - store.ubisoft.com
 
 - id: roblox
   name: Roblox
   group: Gaming Platforms
-  enabled: true
+  enabled: false
   domains:
     - www.roblox.com
     - roblox.com
+    - apis.roblox.com
+    - auth.roblox.com
+    - clientsettings.roblox.com
+    - assetdelivery.roblox.com
+    - setup.rbxcdn.com
+    - tr.rbxcdn.com
 
 - id: epic-games
   name: Epic Games
@@ -248,15 +503,15 @@
     - download.epicgames.com
 
 - id: ea-app
-  name: EA App / Origin Auth
+  name: EA App & Auth
   group: Gaming Platforms
   enabled: false
   domains:
-    - www.origin.com
-    - origin.com
+    - www.ea.com
+    - ea.com
     - accounts.ea.com
     - signin.ea.com
-    - launcher.dm.origin.com
+    - gateway.ea.com
 
 - id: ubisoft-connect
   name: Ubisoft Connect
@@ -297,42 +552,161 @@
     - us.battle.net
     - eu.battle.net
 
+- id: itch-io
+  name: itch.io
+  group: Gaming Platforms
+  enabled: false
+  domains:
+    - itch.io
+    - img.itch.zone
+    - static.itch.io
+
+- id: steamdb
+  name: SteamDB
+  group: Gaming Platforms
+  enabled: false
+  domains:
+    - steamdb.info
+
+- id: protondb
+  name: ProtonDB
+  group: Gaming Platforms
+  enabled: false
+  domains:
+    - www.protondb.com
+    - protondb.com
+
+- id: riot-games
+  name: Riot Games
+  group: Gaming Platforms
+  enabled: false
+  domains:
+    - auth.riotgames.com
+    - authenticate.riotgames.com
+    - www.riotgames.com
+    - clientconfig.rpg.riotgames.com
+
+- id: minecraft
+  name: Minecraft
+  group: Gaming Platforms
+  enabled: false
+  domains:
+    - www.minecraft.net
+    - launchermeta.mojang.com
+    - piston-meta.mojang.com
+    - piston-data.mojang.com
+    - resources.download.minecraft.net
+    - libraries.minecraft.net
+
 - id: google-fonts
   name: Google Fonts & Ajax CDN
   group: Public CDN
-  enabled: true
+  enabled: false
   domains:
     - fonts.gstatic.com
     - fonts.googleapis.com
     - ajax.googleapis.com
-    - themes.googleusercontent.com
 
 - id: gravatar-bootstrap
-  name: Gravatar & Bootstrap CDN
+  name: Gravatar
   group: Public CDN
-  enabled: true
+  enabled: false
   domains:
     - gravatar.com
     - secure.gravatar.com
-    - maxcdn.bootstrapcdn.com
 
 - id: google-translate
   name: Google Translate
   group: Public CDN
-  enabled: true
+  enabled: false
   domains:
     - translate.google.com
-    - translate.google.cn
     - translate.googleapis.com
+
+- id: jsdelivr
+  name: jsDelivr CDN
+  group: Public CDN
+  enabled: false
+  domains:
+    - cdn.jsdelivr.net
+    - fastly.jsdelivr.net
+    - gcore.jsdelivr.net
+
+- id: cdnjs
+  name: cdnjs (Cloudflare)
+  group: Public CDN
+  enabled: false
+  domains:
+    - cdnjs.cloudflare.com
+
+- id: unpkg
+  name: unpkg CDN
+  group: Public CDN
+  enabled: false
+  domains:
+    - unpkg.com
+
+- id: wikipedia
+  name: Wikipedia & Wikimedia
+  group: Knowledge
+  enabled: false
+  domains:
+    - www.wikipedia.org
+    - en.wikipedia.org
+    - zh.wikipedia.org
+    - ja.wikipedia.org
+    - upload.wikimedia.org
+
+- id: archive-org
+  name: Internet Archive
+  group: Knowledge
+  enabled: false
+  domains:
+    - archive.org
+    - web.archive.org
+
+- id: figma
+  name: Figma
+  group: Productivity
+  enabled: false
+  domains:
+    - www.figma.com
+    - figma.com
+    - static.figma.com
+    - s3-alpha.figma.com
+
+- id: notion
+  name: Notion
+  group: Productivity
+  enabled: false
+  domains:
+    - www.notion.so
+    - notion.so
+    - api.notion.com
+    - img.notionusercontent.com
+
+- id: obsidian
+  name: Obsidian
+  group: Productivity
+  enabled: false
+  domains:
+    - obsidian.md
+    - forum.obsidian.md
+    - publish.obsidian.md
+    - api.obsidian.md
 
 - id: spotify
   name: Spotify
   group: Media
-  enabled: true
+  enabled: false
   domains:
     - spotify.com
     - open.spotify.com
     - www.spotify.com
+    - api.spotify.com
+    - accounts.spotify.com
+    - spclient.wg.spotify.com
+    - i.scdn.co
 
 - id: youtube
   name: YouTube
@@ -341,15 +715,19 @@
   domains:
     - www.youtube.com
     - youtube.com
+    - m.youtube.com
+    - music.youtube.com
+    - youtu.be
     - i.ytimg.com
     - s.ytimg.com
     - yt3.ggpht.com
     - i9.ytimg.com
+    - youtubei.googleapis.com
 
 - id: captcha-suite
   name: Captcha Services (reCAPTCHA / hCaptcha / Arkose)
   group: Captcha
-  enabled: true
+  enabled: false
   domains:
     - www.recaptcha.net
     - recaptcha.net
@@ -362,15 +740,18 @@
 - id: onedrive
   name: OneDrive
   group: Cloud Storage
-  enabled: true
+  enabled: false
   domains:
     - onedrive.live.com
     - storage.live.com
+    - api.onedrive.com
+    - skyapi.onedrive.live.com
+    - 1drv.ms
 
 - id: mega
   name: MEGA
   group: Cloud Storage
-  enabled: true
+  enabled: false
   domains:
     - mega.nz
     - mega.io
@@ -379,7 +760,7 @@
 - id: dropbox
   name: Dropbox
   group: Cloud Storage
-  enabled: true
+  enabled: false
   domains:
     - dropbox.com
     - www.dropbox.com
@@ -422,8 +803,11 @@
   domains:
     - www.pixiv.net
     - pixiv.net
+    - accounts.pixiv.net
+    - app-api.pixiv.net
     - s.pximg.net
     - i.pximg.net
+    - i-cf.pximg.net
 
 - id: bangumi
   name: Bangumi
@@ -449,8 +833,12 @@
   domains:
     - x.com
     - www.x.com
+    - api.x.com
     - twitter.com
     - www.twitter.com
+    - api.twitter.com
+    - upload.twitter.com
+    - t.co
     - abs.twimg.com
     - pbs.twimg.com
     - video.twimg.com
@@ -462,14 +850,19 @@
   domains:
     - www.reddit.com
     - reddit.com
+    - old.reddit.com
+    - gateway.reddit.com
+    - oauth.reddit.com
     - styles.redditmedia.com
     - preview.redd.it
+    - external-preview.redd.it
     - i.redd.it
+    - v.redd.it
 
 - id: web-essentials
   name: Creative & Hosting (Pinterest / ArtStation / Imgur / Vercel)
   group: Other
-  enabled: true
+  enabled: false
   domains:
     - pinterest.com
     - www.pinterest.com
@@ -479,5 +872,3 @@
     - i.imgur.com
     - vercel.app
     - vercel.com
-    - appcenter.ms
-    - in.appcenter.ms

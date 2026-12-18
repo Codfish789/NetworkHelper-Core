@@ -35,10 +35,11 @@ const (
 // CloudPack represents a remote or inline acceleration source payload.
 // It supports either a bare rule array or an object containing rules plus optional IP pool hints.
 type CloudPack struct {
-	Name                string    `yaml:"name,omitempty" json:"name,omitempty"`
-	Rules               []v1.Rule `yaml:"rules" json:"rules"`
-	CloudflareCustomIPs []string  `yaml:"cloudflareCustomIPs,omitempty" json:"cloudflareCustomIPs,omitempty"`
-	IPFeeds             []string  `yaml:"ipFeeds,omitempty" json:"ipFeeds,omitempty"`
+	Name                string              `yaml:"name,omitempty" json:"name,omitempty"`
+	Rules               []v1.Rule           `yaml:"rules" json:"rules"`
+	CloudflareCustomIPs []string            `yaml:"cloudflareCustomIPs,omitempty" json:"cloudflareCustomIPs,omitempty"`
+	CDNCustomIPs        map[string][]string `yaml:"cdnCustomIPs,omitempty" json:"cdnCustomIPs,omitempty"`
+	IPFeeds             []string            `yaml:"ipFeeds,omitempty" json:"ipFeeds,omitempty"`
 }
 
 // PackVerifyOptions configures optional cryptographic integrity verification for fetched cloud packs.
@@ -129,11 +130,34 @@ func ParseCloudPack(raw []byte) (CloudPack, error) {
 		}
 	}
 	pack.CloudflareCustomIPs = cleanCF
-	var cleanFeeds []string
-	for _, rawFeed := range dedupeTrim(pack.IPFeeds) {
-		if len(cleanFeeds) >= 16 {
-			break
+	if len(pack.CDNCustomIPs) > 0 {
+		cleanCDN := make(map[string][]string, len(pack.CDNCustomIPs))
+		for rawPID, rawList := range pack.CDNCustomIPs {
+			pid := strings.ToLower(strings.TrimSpace(rawPID))
+			if pid == "" {
+				continue
+			}
+			if len(rawList) > MaxCustomIPsPerPack {
+				return CloudPack{}, fmt.Errorf("rule pack cdnCustomIPs[%q] contains %d IPs (limit %d)", pid, len(rawList), MaxCustomIPsPerPack)
+			}
+			var list []string
+			for _, rawIP := range dedupeTrim(rawList) {
+				if ip, ok := netguard.ParseRoutablePublicIP(rawIP); ok {
+					list = append(list, ip)
+				}
+			}
+			if len(list) > 0 {
+				cleanCDN[pid] = list
+			}
 		}
+		pack.CDNCustomIPs = cleanCDN
+	}
+	dedupedFeeds := dedupeTrim(pack.IPFeeds)
+	if len(dedupedFeeds) > maxSubscriptionIPFeeds {
+		return CloudPack{}, fmt.Errorf("rule pack contains %d ipFeeds (limit %d)", len(dedupedFeeds), maxSubscriptionIPFeeds)
+	}
+	var cleanFeeds []string
+	for _, rawFeed := range dedupedFeeds {
 		if _, ferr := netguard.ValidateOutboundURL(rawFeed, false); ferr != nil {
 			return CloudPack{}, fmt.Errorf("invalid pack ipFeed URL %q: %w", rawFeed, ferr)
 		}

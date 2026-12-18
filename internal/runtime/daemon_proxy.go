@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"time"
 
@@ -153,20 +154,63 @@ func (d *Daemon) RestartProxy() error {
 
 func (d *Daemon) ProxyStatus() v1.ProxyStatus { return d.proxySrv.Status() }
 
+// ProxySNICache returns all non-expired cached SNI evasion strategy entries from the active proxy.
+func (d *Daemon) ProxySNICache() []v1.ProxySNICacheEntry { return d.proxySrv.SNICache() }
+
+// CARootCertPEM reads the public Root CA certificate PEM bytes from the effective CA directory.
+func (d *Daemon) CARootCertPEM() ([]byte, error) {
+	cfg, _ := d.cfgStore.Snapshot()
+	caDir, _ := resolveEffectiveCA(d.mode, d.dataDir, cfg)
+	pemBytes, err := proxy.ReadCACertPEM(caDir)
+	if err != nil {
+		if errors.Is(err, proxy.ErrCANotInitialized) {
+			return nil, v1.NewAPIError(v1.ErrCodeNotFound, err.Error(), false, nil)
+		}
+		return nil, v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), false, nil)
+	}
+	return pemBytes, nil
+}
+
+const caStatusCacheTTL = 10 * time.Second
+
+func (d *Daemon) invalidateCACache() {
+	d.caCacheMu.Lock()
+	d.caCacheAt = time.Time{}
+	d.caCacheKey = ""
+	d.caCacheMu.Unlock()
+}
+
 func (d *Daemon) CAStatus(ctx context.Context) v1.CAStatus {
 	cfg, _ := d.cfgStore.Snapshot()
 	caDir, proxyCfg := resolveEffectiveCA(d.mode, d.dataDir, cfg)
-	return proxy.InspectCA(ctx, caDir, proxyCfg)
+	key := caDir + "\x00" + proxyCfg.NSSUser + "\x00" + proxyCfg.NSSDataHome
+	d.caCacheMu.Lock()
+	if !d.caCacheAt.IsZero() && d.caCacheKey == key && time.Since(d.caCacheAt) < caStatusCacheTTL {
+		cached := d.caCacheVal
+		d.caCacheMu.Unlock()
+		return cached
+	}
+	d.caCacheMu.Unlock()
+
+	st := proxy.InspectCA(ctx, caDir, proxyCfg)
+	d.caCacheMu.Lock()
+	d.caCacheKey = key
+	d.caCacheVal = st
+	d.caCacheAt = time.Now()
+	d.caCacheMu.Unlock()
+	return st
 }
 
 func (d *Daemon) CAInit(ctx context.Context) (v1.CAStatus, error) {
 	cfg, _ := d.cfgStore.Snapshot()
 	caDir, _ := resolveEffectiveCA(d.mode, d.dataDir, cfg)
 	if _, err := proxy.InitCA(caDir); err != nil {
+		d.invalidateCACache()
 		d.auditLog.Record("ca.init", "api", "error", err.Error(), nil)
 		d.logs.Warn("ca", fmt.Sprintf("Local Root CA init failed: %v", err), map[string]any{"action": "init", "error": err.Error()})
 		return d.CAStatus(ctx), v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), false, nil)
 	}
+	d.invalidateCACache()
 	st := d.CAStatus(ctx)
 	d.auditLog.Record("ca.init", "api", "ok", st.FingerprintSHA256, nil)
 	d.bus.Publish("ca.updated", "", st)
@@ -182,6 +226,7 @@ func (d *Daemon) CAInstall(ctx context.Context) (v1.CAStatus, error) {
 	cfg, _ := d.cfgStore.Snapshot()
 	caDir, proxyCfg := resolveEffectiveCA(d.mode, d.dataDir, cfg)
 	st, err := proxy.InstallCATrust(ctx, caDir, proxyCfg)
+	d.invalidateCACache()
 	if err != nil {
 		d.auditLog.Record("ca.install", "api", "error", err.Error(), nil)
 		d.logs.Warn("ca", fmt.Sprintf("Local Root CA trust install failed: %v", err), map[string]any{"action": "install", "error": err.Error()})
@@ -202,6 +247,7 @@ func (d *Daemon) CARemove(ctx context.Context) (v1.CAStatus, error) {
 	cfg, _ := d.cfgStore.Snapshot()
 	caDir, proxyCfg := resolveEffectiveCA(d.mode, d.dataDir, cfg)
 	st, err := proxy.RemoveCATrust(ctx, caDir, proxyCfg)
+	d.invalidateCACache()
 	if err != nil {
 		d.auditLog.Record("ca.remove", "api", "error", err.Error(), nil)
 		d.logs.Warn("ca", fmt.Sprintf("Local Root CA trust removal failed: %v", err), map[string]any{"action": "remove", "error": err.Error()})
@@ -222,13 +268,23 @@ func (d *Daemon) CARotate(ctx context.Context, reinstallTrust bool) (v1.CAStatus
 	cfg, _ := d.cfgStore.Snapshot()
 	caDir, proxyCfg := resolveEffectiveCA(d.mode, d.dataDir, cfg)
 	st, err := proxy.RotateCA(ctx, caDir, proxyCfg, reinstallTrust)
+	d.invalidateCACache()
 	if err != nil {
+		if d.proxySrv.Status().Running && st.Exists && st.Valid {
+			if rerr := d.proxySrv.ReloadCA(caDir); rerr != nil {
+				d.proxySrv.MarkRestartRequired()
+			}
+			d.bus.Publish("ca.updated", "", st)
+		}
 		d.auditLog.Record("ca.rotate", "api", "error", err.Error(), nil)
 		d.logs.Warn("ca", fmt.Sprintf("Local Root CA rotation failed: %v", err), map[string]any{"action": "rotate", "reinstallTrust": reinstallTrust, "error": err.Error()})
 		return st, v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), false, nil)
 	}
 	if d.proxySrv.Status().Running {
-		d.proxySrv.MarkRestartRequired()
+		if rerr := d.proxySrv.ReloadCA(caDir); rerr != nil {
+			d.logs.Warn("ca", fmt.Sprintf("Hot-reload of rotated CA into running proxy failed; restart required: %v", rerr), map[string]any{"error": rerr.Error()})
+			d.proxySrv.MarkRestartRequired()
+		}
 	}
 	d.auditLog.Record("ca.rotate", "api", "ok", fmt.Sprintf("fp=%s reinstall=%v", st.FingerprintSHA256, reinstallTrust), nil)
 	d.bus.Publish("ca.updated", "", st)
@@ -241,7 +297,17 @@ func (d *Daemon) CARotate(ctx context.Context, reinstallTrust bool) (v1.CAStatus
 	return st, nil
 }
 
+func (d *Daemon) effectiveRedirectConfig(cfg v1.Config) v1.Config {
+	if _, portStr, err := net.SplitHostPort(strings.TrimSpace(cfg.Proxy.Listen)); err == nil && portStr == "0" {
+		if st := d.proxySrv.Status(); st.Running && strings.TrimSpace(st.Listen) != "" {
+			cfg.Proxy.Listen = st.Listen
+		}
+	}
+	return cfg
+}
+
 func (d *Daemon) checkRedirectStatus(ctx context.Context, cfg v1.Config) v1.RedirectStatus {
+	cfg = d.effectiveRedirectConfig(cfg)
 	if d.redirectStatusFn != nil {
 		return d.redirectStatusFn(ctx, cfg)
 	}
@@ -266,6 +332,7 @@ func mapRedirectAPIError(err error) error {
 
 func (d *Daemon) RedirectInstall(ctx context.Context) (v1.RedirectStatus, error) {
 	cfg, _ := d.cfgStore.Snapshot()
+	cfg = d.effectiveRedirectConfig(cfg)
 	st, err := redirect.Install(ctx, cfg)
 	if err != nil {
 		d.auditLog.Record("redirect.install", "api", "error", err.Error(), nil)
@@ -278,6 +345,7 @@ func (d *Daemon) RedirectInstall(ctx context.Context) (v1.RedirectStatus, error)
 
 func (d *Daemon) RedirectRemove(ctx context.Context) (v1.RedirectStatus, error) {
 	cfg, _ := d.cfgStore.Snapshot()
+	cfg = d.effectiveRedirectConfig(cfg)
 	st, err := redirect.Remove(ctx, cfg)
 	if err != nil {
 		d.auditLog.Record("redirect.remove", "api", "error", err.Error(), nil)

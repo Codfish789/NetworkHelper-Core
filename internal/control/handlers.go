@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -45,6 +46,7 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, http.StatusOK, tkt)
 	})
 	m.HandleFunc("GET /api/v1/events", s.handleSSE)
+	m.HandleFunc("GET /api/v1/logs/stream", s.handleLogSSE)
 
 	// Jobs
 	m.HandleFunc("GET /api/v1/jobs", func(w http.ResponseWriter, r *http.Request) {
@@ -122,6 +124,20 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("GET /api/v1/hosts/backups", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, s.daemon.ListHostsBackups())
 	})
+	m.HandleFunc("GET /api/v1/hosts/backups/{backupId}", func(w http.ResponseWriter, r *http.Request) {
+		doc, err := s.daemon.ReadHostsBackup(r.PathValue("backupId"))
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, doc)
+	})
+	m.HandleFunc("POST /api/v1/hosts/flush", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		writeJSON(w, http.StatusOK, s.daemon.FlushHostsDNS(r.Context()))
+	})
 	m.HandleFunc("POST /api/v1/hosts/restore/{backupId}", func(w http.ResponseWriter, r *http.Request) {
 		if !s.checkMutationRate(w, r) {
 			return
@@ -142,7 +158,7 @@ func (s *Server) registerRoutes() {
 			writeAPIError(w, err)
 			return
 		}
-		out, err := s.daemon.RestoreHosts(r.Context(), req.FromBackup)
+		out, err := s.daemon.RestoreHostsWithOptions(r.Context(), req.FromBackup, req.RestoreInitial)
 		if err != nil {
 			writeAPIError(w, err)
 			return
@@ -225,6 +241,45 @@ func (s *Server) registerRoutes() {
 		s.daemon.Bus().Publish("rules.updated", "", resp)
 		writeJSON(w, http.StatusOK, resp)
 	})
+	m.HandleFunc("POST /api/v1/rules/reset-builtins", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		resetCount, rules, groups, ver, err := s.daemon.RuleStore().ResetBuiltins(r.Context())
+		if err != nil {
+			writeAPIError(w, v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), false, nil))
+			return
+		}
+		resp := v1.RulesResponse{Version: ver, Rules: rules, Groups: groups}
+		if resetCount > 0 {
+			s.daemon.Planner().InvalidateAll()
+			s.daemon.SyncProxyAllowlist()
+			s.daemon.RecordAudit("rules.reset_builtins", "api", "ok", fmt.Sprintf("reset=%d version=%d", resetCount, ver), nil)
+			s.daemon.Bus().Publish("rules.updated", "", resp)
+		}
+		writeJSON(w, http.StatusOK, resp)
+	})
+	m.HandleFunc("POST /api/v1/rules/{id}/reset", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		ruleID := r.PathValue("id")
+		rules, groups, ver, err := s.daemon.RuleStore().ResetRule(r.Context(), ruleID)
+		if err != nil {
+			code := v1.ErrCodeValidationFailed
+			if errors.Is(err, catalog.ErrRuleNotFound) {
+				code = v1.ErrCodeNotFound
+			}
+			writeAPIError(w, v1.NewAPIError(code, err.Error(), false, nil))
+			return
+		}
+		s.daemon.Planner().InvalidateAll()
+		s.daemon.SyncProxyAllowlist()
+		s.daemon.RecordAudit("rules.reset", "api", "ok", fmt.Sprintf("rule=%s version=%d", ruleID, ver), nil)
+		resp := v1.RulesResponse{Version: ver, Rules: rules, Groups: groups}
+		s.daemon.Bus().Publish("rules.updated", "", resp)
+		writeJSON(w, http.StatusOK, resp)
+	})
 	m.HandleFunc("POST /api/v1/rules/group-toggle", func(w http.ResponseWriter, r *http.Request) {
 		if !s.checkMutationRate(w, r) {
 			return
@@ -253,7 +308,7 @@ func (s *Server) registerRoutes() {
 			return
 		}
 		var req v1.RuleImportRequest
-		if err := decodeJSON(w, r, &req, catalog.MaxPackBytes+16*1024); err != nil {
+		if err := decodeJSON(w, r, &req, 2*catalog.MaxPackBytes+64*1024); err != nil {
 			writeAPIError(w, err)
 			return
 		}
@@ -262,10 +317,10 @@ func (s *Server) registerRoutes() {
 			Ed25519PublicKey: req.Ed25519PublicKey,
 			Signature:        req.Signature,
 		}
-		var parsed []v1.Rule
+		var pack catalog.CloudPack
 		var err error
 		if strings.TrimSpace(req.URL) != "" {
-			parsed, err = catalog.FetchPackURLVerified(r.Context(), req.URL, verifyOpts)
+			pack, _, _, _, _, err = catalog.FetchCloudPackURLVerified(r.Context(), req.URL, "", verifyOpts)
 		} else {
 			raw := []byte(req.Content)
 			if verifyOpts.ExpectedSHA256 != "" || verifyOpts.Ed25519PublicKey != "" || verifyOpts.Signature != "" {
@@ -275,25 +330,33 @@ func (s *Server) registerRoutes() {
 					return
 				}
 			}
-			parsed, err = catalog.ParsePack(raw)
+			pack, err = catalog.ParseCloudPack(raw)
 		}
 		if err != nil {
 			writeAPIError(w, v1.NewAPIError(v1.ErrCodeValidationFailed, err.Error(), false, nil))
 			return
 		}
-		imported, total, ver, err := s.daemon.RuleStore().ImportRulesWithOptions(r.Context(), parsed, catalog.ImportOptions{
+		imported, total, ver, err := s.daemon.RuleStore().ImportRulesWithOptions(r.Context(), pack.Rules, catalog.ImportOptions{
 			AllowOverwrite: req.AllowOverwrite,
 		})
 		if err != nil {
 			writeAPIError(w, v1.NewAPIError(v1.ErrCodeValidationFailed, err.Error(), false, nil))
 			return
 		}
+		customIPs, ipFeeds, warnings := s.daemon.MergeImportedPackPools(r.Context(), pack)
 		s.daemon.Planner().InvalidateAll()
 		s.daemon.SyncProxyAllowlist()
-		s.daemon.RecordAudit("rules.import", "api", "ok", fmt.Sprintf("imported=%d total=%d version=%d", imported, total, ver), nil)
+		s.daemon.RecordAudit("rules.import", "api", "ok", fmt.Sprintf("imported=%d total=%d customIps=%d ipFeeds=%d version=%d", imported, total, customIPs, ipFeeds, ver), nil)
 		rulesSnap, groupsSnap, snapVer := s.daemon.RuleStore().Snapshot()
 		s.daemon.Bus().Publish("rules.updated", "", v1.RulesResponse{Version: snapVer, Rules: rulesSnap, Groups: groupsSnap})
-		writeJSON(w, http.StatusOK, v1.RuleImportResponse{Version: ver, Imported: imported, Total: total})
+		writeJSON(w, http.StatusOK, v1.RuleImportResponse{
+			Version:           ver,
+			Imported:          imported,
+			Total:             total,
+			CustomIPsImported: customIPs,
+			IPFeedsImported:   ipFeeds,
+			Warnings:          warnings,
+		})
 	})
 	m.HandleFunc("GET /api/v1/rules/export", func(w http.ResponseWriter, r *http.Request) {
 		raw, err := s.daemon.RuleStore().ExportYAML()
@@ -332,6 +395,20 @@ func (s *Server) registerRoutes() {
 	// Proxy
 	m.HandleFunc("GET /api/v1/proxy/status", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, s.daemon.ProxyStatus())
+	})
+	m.HandleFunc("GET /api/v1/proxy/upstreams", func(w http.ResponseWriter, r *http.Request) {
+		up := s.daemon.OptimizedUpstreams()
+		if up == nil {
+			up = map[string][]string{}
+		}
+		writeJSON(w, http.StatusOK, v1.ProxyUpstreamsResponse{Upstreams: up})
+	})
+	m.HandleFunc("GET /api/v1/proxy/sni-cache", func(w http.ResponseWriter, r *http.Request) {
+		entries := s.daemon.ProxySNICache()
+		if entries == nil {
+			entries = []v1.ProxySNICacheEntry{}
+		}
+		writeJSON(w, http.StatusOK, v1.ProxySNICacheResponse{Entries: entries})
 	})
 	m.HandleFunc("POST /api/v1/proxy/start", func(w http.ResponseWriter, r *http.Request) {
 		if !s.checkMutationRate(w, r) {
@@ -375,6 +452,18 @@ func (s *Server) registerRoutes() {
 	// CA & Trust
 	m.HandleFunc("GET /api/v1/ca/status", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, s.daemon.CAStatus(r.Context()))
+	})
+	m.HandleFunc("GET /api/v1/ca/cert", func(w http.ResponseWriter, r *http.Request) {
+		pemBytes, err := s.daemon.CARootCertPEM()
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-pem-file")
+		w.Header().Set("Content-Disposition", `attachment; filename="networkhelper-ca.pem"`)
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(pemBytes)
 	})
 	m.HandleFunc("POST /api/v1/ca/init", func(w http.ResponseWriter, r *http.Request) {
 		if !s.checkMutationRate(w, r) {
@@ -513,6 +602,25 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, http.StatusOK, st)
 	})
 
+	// DNS diagnostics & cache
+	m.HandleFunc("GET /api/v1/dns/resolve", func(w http.ResponseWriter, r *http.Request) {
+		domain := strings.TrimSpace(r.URL.Query().Get("domain"))
+		fresh := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("fresh")), "true")
+		resp, err := s.daemon.ResolveDNS(r.Context(), domain, fresh)
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+	})
+	m.HandleFunc("POST /api/v1/dns/cache/clear", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		s.daemon.ClearDNSCache()
+		writeJSON(w, http.StatusOK, map[string]bool{"cleared": true})
+	})
+
 	// Cloud Subscriptions
 	m.HandleFunc("GET /api/v1/subscriptions", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, s.daemon.Subscriptions().List())
@@ -581,7 +689,24 @@ func (s *Server) registerRoutes() {
 			writeAPIError(w, err)
 			return
 		}
-		res, err := s.daemon.Subscriptions().SyncOne(r.Context(), r.PathValue("id"), req)
+		subID := r.PathValue("id")
+		if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("async")), "true") {
+			snap, err := s.daemon.Jobs().Start("subscription-sync", "api", "", "sub-sync|"+subID, func(ctx context.Context, rep runtime.JobReporter) (any, error) {
+				rep.Progress("sync", 0, 1, "Synchronizing subscription "+subID)
+				res, serr := s.daemon.Subscriptions().SyncOne(ctx, subID, req)
+				if serr == nil {
+					rep.Progress("sync", 1, 1, "Completed")
+				}
+				return res, serr
+			})
+			if err != nil {
+				writeAPIError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusAccepted, snap)
+			return
+		}
+		res, err := s.daemon.Subscriptions().SyncOne(r.Context(), subID, req)
 		if err != nil {
 			writeAPIError(w, err)
 			return
@@ -595,6 +720,22 @@ func (s *Server) registerRoutes() {
 		var req v1.SubscriptionSyncRequest
 		if err := decodeJSON(w, r, &req, 64*1024); err != nil {
 			writeAPIError(w, err)
+			return
+		}
+		if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("async")), "true") {
+			snap, err := s.daemon.Jobs().Start("subscription-sync", "api", "", "sub-sync-all", func(ctx context.Context, rep runtime.JobReporter) (any, error) {
+				rep.Progress("sync", 0, 1, "Synchronizing all enabled subscriptions")
+				res, serr := s.daemon.Subscriptions().SyncAll(ctx, req)
+				if serr == nil {
+					rep.Progress("sync", 1, 1, "Completed")
+				}
+				return res, serr
+			})
+			if err != nil {
+				writeAPIError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusAccepted, snap)
 			return
 		}
 		results, err := s.daemon.Subscriptions().SyncAll(r.Context(), req)
@@ -627,6 +768,31 @@ func (s *Server) registerRoutes() {
 	})
 	m.HandleFunc("POST /api/v1/ip-update/run", func(w http.ResponseWriter, r *http.Request) {
 		if !s.checkMutationRate(w, r) {
+			return
+		}
+		if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("async")), "true") {
+			snap, err := s.daemon.Jobs().Start("ip-update", "api", "", "ip-update-run", func(ctx context.Context, rep runtime.JobReporter) (any, error) {
+				rep.Progress("ip-update", 0, 1, "Refreshing CDN edge IP pools")
+				st, rerr := s.daemon.IPUpdater().TriggerNow(ctx)
+				if rerr != nil {
+					s.daemon.RecordAudit("ip_update.run", "api", "error", rerr.Error(), nil)
+					return st, rerr
+				}
+				outcome := "ok"
+				detail := fmt.Sprintf("poolSize=%d total=%d", st.LastPoolSize, st.TotalAttempts)
+				if st.LastError != "" {
+					outcome = "error"
+					detail = st.LastError
+				}
+				s.daemon.RecordAudit("ip_update.run", "api", outcome, detail, nil)
+				rep.Progress("ip-update", 1, 1, "Completed")
+				return st, nil
+			})
+			if err != nil {
+				writeAPIError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusAccepted, snap)
 			return
 		}
 		st, err := s.daemon.IPUpdater().TriggerNow(r.Context())
@@ -669,7 +835,12 @@ func (s *Server) registerRoutes() {
 		if !s.checkMutationRate(w, r) {
 			return
 		}
-		snap, err := s.daemon.SpeedTestScheduler().RunNow(r.Context())
+		var req v1.SpeedTestRunRequest
+		if err := decodeJSON(w, r, &req, 256*1024); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		snap, err := s.daemon.SpeedTestScheduler().RunNowWithRequest(r.Context(), req)
 		if err != nil {
 			s.daemon.RecordAudit("speed_test.run", "api", "error", err.Error(), nil)
 			writeAPIError(w, err)
@@ -730,6 +901,37 @@ func (s *Server) registerRoutes() {
 		s.daemon.RecordAudit("logs.clear", "api", "ok", "cleared in-memory log ring", nil)
 		writeJSON(w, http.StatusOK, map[string]bool{"cleared": true})
 	})
+	m.HandleFunc("GET /api/v1/logs/download", func(w http.ResponseWriter, r *http.Request) {
+		name, raw, err := s.daemon.Logs().ReadLogFile(r.URL.Query().Get("file"))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				writeAPIError(w, v1.NewAPIError(v1.ErrCodeNotFound, "log file not found", false, nil))
+				return
+			}
+			if strings.Contains(err.Error(), "invalid log file name") {
+				writeAPIError(w, v1.NewAPIError(v1.ErrCodeValidationFailed, err.Error(), false, nil))
+				return
+			}
+			writeAPIError(w, v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), false, nil))
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", name))
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(raw)
+	})
+	m.HandleFunc("POST /api/v1/state/reset", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		resp, err := s.daemon.ResetState(r.Context())
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+	})
 	m.HandleFunc("GET /api/v1/audit", func(w http.ResponseWriter, r *http.Request) {
 		limit, err := parseNonNegIntQuery(r.URL.Query().Get("limit"), "limit")
 		if err != nil {
@@ -784,7 +986,7 @@ func parseNonNegInt64Query(raw, name string) (int64, error) {
 func canonicalProbeFingerprint(kind string, req v1.ProbeJobRequest) string {
 	ids := append([]string(nil), req.RuleIDs...)
 	sort.Strings(ids)
-	raw, _ := json.Marshal([]any{kind, ids, req.Fresh, req.WithSpeed})
+	raw, _ := json.Marshal([]any{kind, ids, req.Fresh, req.WithSpeed, req.Force})
 	return string(raw)
 }
 
@@ -911,8 +1113,25 @@ func supportsFlush(w http.ResponseWriter) bool {
 }
 
 func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
+	includeLogs := !strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("includeLogs")), "false")
+	s.serveSSEStream(w, r, s.daemon.Bus(), func(afterSeq int64) (*runtime.EventSubscription, error) {
+		return s.daemon.Bus().SubscribeWithOptions(afterSeq, includeLogs)
+	})
+}
+
+func (s *Server) handleLogSSE(w http.ResponseWriter, r *http.Request) {
+	s.serveSSEStream(w, r, s.daemon.Logs().LogBus(), func(afterSeq int64) (*runtime.EventSubscription, error) {
+		return s.daemon.Logs().SubscribeStream(afterSeq)
+	})
+}
+
+func (s *Server) serveSSEStream(w http.ResponseWriter, r *http.Request, bus *runtime.EventBus, subscribe func(int64) (*runtime.EventSubscription, error)) {
 	if !supportsFlush(w) {
 		writeAPIError(w, v1.NewAPIError(v1.ErrCodeInternalError, "streaming unsupported", false, nil))
+		return
+	}
+	if bus == nil {
+		writeAPIError(w, v1.NewAPIError(v1.ErrCodeInternalError, "event stream unavailable", false, nil))
 		return
 	}
 
@@ -930,7 +1149,7 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	sub, err := s.daemon.Bus().Subscribe(afterSeq)
+	sub, err := subscribe(afterSeq)
 	if err != nil {
 		writeAPIError(w, err)
 		return
@@ -969,8 +1188,8 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 
 	writeResync := func(seq int64) bool {
 		fallback := v1.EventEnvelope{
-			InstanceID: s.daemon.Bus().InstanceID(),
-			Generation: s.daemon.Bus().Generation(),
+			InstanceID: bus.InstanceID(),
+			Generation: bus.Generation(),
 			Seq:        seq,
 			Type:       "resync_required",
 			Timestamp:  time.Now().UTC(),

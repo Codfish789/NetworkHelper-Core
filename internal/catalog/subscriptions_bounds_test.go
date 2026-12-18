@@ -57,9 +57,13 @@ func TestSubscriptionsWriteSizeCapPreservesExistingFile(t *testing.T) {
 		t.Fatalf("read subscriptions.yaml: %v", err)
 	}
 
+	origCap := maxSubscriptionsBytes
+	maxSubscriptionsBytes = int64(len(before)) + 128
+	defer func() { maxSubscriptionsBytes = origCap }()
+
 	if _, _, err := store.Upsert(ctx, v1.Subscription{
 		ID:   "sub-huge",
-		Name: strings.Repeat("s", int(maxSubscriptionsBytes)+1024),
+		Name: strings.Repeat("s", MaxSubscriptionNameLen),
 		URL:  "https://example.com/huge.yaml",
 	}); !errors.Is(err, atomic.ErrFileTooLarge) {
 		t.Fatalf("expected ErrFileTooLarge on oversized subscription write, got %v", err)

@@ -5,28 +5,41 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
+	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Codfish789/NetworkHelper-Core/internal/netguard"
+	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
 )
+
+const (
+	maxSNICacheEntries = 512
+	sniCacheTTL        = 30 * time.Minute
+)
+
+type sniCacheEntry struct {
+	mode      string
+	expiresAt time.Time
+}
 
 // SNIStrategy selects which TLS ClientHello ServerName is sent upstream while ALWAYS
 // verifying the peer certificate chain against the real requested hostname.
 type SNIStrategy struct {
-	mode     string // auto | real | random | empty
+	mode     string // auto | real | random | empty | fragment
 	insecure bool
 	rootCAs  *x509.CertPool
 
 	mu    sync.RWMutex
-	cache map[string]string // domain -> last working mode ("real" | "random" | "empty")
+	cache map[string]sniCacheEntry // domain -> last working mode with TTL
 }
 
 // NewSNIStrategy constructs an adaptive upstream SNI strategy engine.
 func NewSNIStrategy(mode string, insecure bool, rootCAs *x509.CertPool) *SNIStrategy {
 	mode = strings.ToLower(strings.TrimSpace(mode))
 	switch mode {
-	case "real", "random", "empty", "auto":
+	case "real", "random", "empty", "fragment", "auto":
 	default:
 		mode = "auto"
 	}
@@ -34,7 +47,7 @@ func NewSNIStrategy(mode string, insecure bool, rootCAs *x509.CertPool) *SNIStra
 		mode:     mode,
 		insecure: insecure,
 		rootCAs:  rootCAs,
-		cache:    make(map[string]string),
+		cache:    make(map[string]sniCacheEntry),
 	}
 }
 
@@ -46,9 +59,14 @@ func (s *SNIStrategy) AttemptOrder(realDomain string) []string {
 		return []string{s.mode}
 	}
 	key := strings.ToLower(strings.TrimSpace(realDomain))
+	now := time.Now()
 	s.mu.RLock()
-	cached := s.cache[key]
+	ent, ok := s.cache[key]
 	s.mu.RUnlock()
+	cached := ""
+	if ok && now.Before(ent.expiresAt) {
+		cached = ent.mode
+	}
 
 	base := []string{"random", "empty", "real"}
 	if cached == "" || cached == "random" {
@@ -63,18 +81,27 @@ func (s *SNIStrategy) AttemptOrder(realDomain string) []string {
 	return out
 }
 
-const maxSNICacheEntries = 512
-
 // RecordSuccess remembers a working SNI mode for realDomain under auto mode.
 func (s *SNIStrategy) RecordSuccess(realDomain, mode string) {
 	if s.mode != "auto" {
 		return
 	}
+	now := time.Now()
 	s.mu.Lock()
 	if len(s.cache) >= maxSNICacheEntries {
-		clear(s.cache)
+		for k, v := range s.cache {
+			if !now.Before(v.expiresAt) {
+				delete(s.cache, k)
+			}
+		}
+		if len(s.cache) >= maxSNICacheEntries {
+			clear(s.cache)
+		}
 	}
-	s.cache[strings.ToLower(strings.TrimSpace(realDomain))] = mode
+	s.cache[strings.ToLower(strings.TrimSpace(realDomain))] = sniCacheEntry{
+		mode:      mode,
+		expiresAt: now.Add(sniCacheTTL),
+	}
 	s.mu.Unlock()
 }
 
@@ -86,6 +113,38 @@ func (s *SNIStrategy) RecordFailure(realDomain string) {
 	s.mu.Lock()
 	delete(s.cache, strings.ToLower(strings.TrimSpace(realDomain)))
 	s.mu.Unlock()
+}
+
+// Clear removes all cached SNI strategy entries.
+func (s *SNIStrategy) Clear() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	clear(s.cache)
+	s.mu.Unlock()
+}
+
+// Snapshot returns all non-expired cached SNI strategy decisions sorted by host.
+func (s *SNIStrategy) Snapshot() []v1.ProxySNICacheEntry {
+	if s == nil {
+		return []v1.ProxySNICacheEntry{}
+	}
+	now := time.Now()
+	s.mu.RLock()
+	out := make([]v1.ProxySNICacheEntry, 0, len(s.cache))
+	for host, ent := range s.cache {
+		if now.Before(ent.expiresAt) {
+			out = append(out, v1.ProxySNICacheEntry{
+				Host:      host,
+				Mode:      ent.mode,
+				ExpiresAt: ent.expiresAt.UTC(),
+			})
+		}
+	}
+	s.mu.RUnlock()
+	sort.Slice(out, func(i, j int) bool { return out[i].Host < out[j].Host })
+	return out
 }
 
 // BuildTLSConfig constructs an upstream tls.Config for the given realDomain and attempt mode.
@@ -109,7 +168,7 @@ func (s *SNIStrategy) BuildTLSConfig(realDomain, mode string, nextProtos []strin
 		}
 	}
 
-	if mode == "real" {
+	if mode == "real" || mode == "fragment" {
 		return &tls.Config{
 			ServerName: wireSNI,
 			RootCAs:    s.rootCAs,

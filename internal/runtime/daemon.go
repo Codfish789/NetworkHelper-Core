@@ -21,6 +21,7 @@ import (
 	"github.com/Codfish789/NetworkHelper-Core/internal/buildinfo"
 	"github.com/Codfish789/NetworkHelper-Core/internal/catalog"
 	"github.com/Codfish789/NetworkHelper-Core/internal/config"
+	"github.com/Codfish789/NetworkHelper-Core/internal/dns/localdns"
 	"github.com/Codfish789/NetworkHelper-Core/internal/dns/resolver"
 	"github.com/Codfish789/NetworkHelper-Core/internal/hosts"
 	"github.com/Codfish789/NetworkHelper-Core/internal/i18n"
@@ -69,6 +70,8 @@ type Daemon struct {
 	jobs        *JobManager
 	planner     *PlanRegistry
 	proxySrv    *proxy.Server
+	dnsSrv      *localdns.Server
+	netWatch    *networkWatcher
 	scheduler   *Scheduler
 	subMgr      *SubscriptionManager
 	ipUpdater   *IPUpdater
@@ -80,6 +83,11 @@ type Daemon struct {
 	startupMu               sync.Mutex
 	startupCancel           context.CancelFunc
 	startupDone             chan struct{}
+	startupActive           bool
+	caCacheMu               sync.Mutex
+	caCacheKey              string
+	caCacheVal              v1.CAStatus
+	caCacheAt               time.Time
 	fullProbeSem            chan struct{}
 	icmpSem                 chan struct{}
 	snapMu                  sync.RWMutex
@@ -211,6 +219,23 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 			}
 		},
 	})
+	d.dnsSrv = localdns.NewServer(localdns.Options{
+		Lookup:   d.LookupLocalDNS,
+		Resolver: d.currentResolver,
+		OnLog: func(level, msg string, fields map[string]any) {
+			switch level {
+			case "debug":
+				d.logs.Debug("localdns", msg, fields)
+			case "warn":
+				d.logs.Warn("localdns", msg, fields)
+			case "error":
+				d.logs.Error("localdns", msg, fields)
+			default:
+				d.logs.Info("localdns", msg, fields)
+			}
+		},
+	})
+	d.netWatch = newNetworkWatcher(d)
 	d.scheduler = NewScheduler(d)
 	d.subMgr = NewSubscriptionManager(d)
 	d.ipUpdater = NewIPUpdater(d)
@@ -243,6 +268,12 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 			logs.Warn("proxy", fmt.Sprintf("Auto-start local proxy failed: %v", perr), map[string]any{"error": perr.Error()})
 		}
 	}
+	if cfg.DNSServer.Enabled {
+		if derr := d.dnsSrv.Start(cfg.DNSServer.Listen); derr != nil {
+			logs.Warn("localdns", fmt.Sprintf("Auto-start local DNS forwarder failed: %v", derr), map[string]any{"listen": cfg.DNSServer.Listen, "error": derr.Error()})
+		}
+	}
+	d.netWatch.Start()
 	if cfg.Scheduler.AutoStart {
 		if _, scErr := d.scheduler.Start(v1.SchedulerStartRequest{}); scErr != nil {
 			logs.Warn("scheduler", fmt.Sprintf("Auto-start scheduler failed: %v", scErr), map[string]any{"error": scErr.Error()})
@@ -285,12 +316,35 @@ func (d *Daemon) Close(ctx context.Context) error {
 		"uptimeSec": int64(time.Since(d.startedAt).Seconds()),
 	})
 	d.bus.Close()
-	d.speedSched.Stop()
-	d.ipUpdater.Stop()
-	d.subMgr.Stop()
-	d.scheduler.Stop()
-	d.stopStartupRestore(daemonCloseCoordTimeout)
-	d.jobs.WaitAll(5 * time.Second)
+
+	// Stop all background loops and pending startup restore in parallel, reserving >= 2s for
+	// loopback hosts cleanup whenever the caller supplies a tight deadline.
+	stopBudget := daemonCloseCoordTimeout
+	if dl, ok := ctx.Deadline(); ok {
+		if rem := time.Until(dl) - 2*time.Second; rem > 200*time.Millisecond && rem < stopBudget {
+			stopBudget = rem
+		} else if rem <= 200*time.Millisecond {
+			stopBudget = 200 * time.Millisecond
+		}
+	}
+	var stopWG sync.WaitGroup
+	stopOne := func(fn func()) {
+		stopWG.Add(1)
+		go func() {
+			defer stopWG.Done()
+			fn()
+		}()
+	}
+	stopOne(func() { d.speedSched.Stop() })
+	stopOne(func() { d.ipUpdater.Stop() })
+	stopOne(func() { d.subMgr.Stop() })
+	stopOne(func() { d.scheduler.Stop() })
+	stopOne(func() { d.netWatch.Stop() })
+	stopOne(func() { d.dnsSrv.Stop() })
+	stopOne(func() { d.stopStartupRestore(stopBudget) })
+	stopWG.Wait()
+
+	d.jobs.WaitAll(stopBudget)
 	baseCtx := context.WithoutCancel(ctx)
 	coordCtx, coordCancel := context.WithTimeout(baseCtx, daemonCloseCoordTimeout)
 	defer coordCancel()
@@ -323,17 +377,21 @@ func (d *Daemon) Close(ctx context.Context) error {
 		d.proxyOpMu.Unlock()
 		return nil
 	}); err != nil {
-		d.logs.Warn("daemon", fmt.Sprintf("Shutdown coordinator acquisition failed (%v); running fallback proxy stop and loopback hosts cleanup", err), map[string]any{
+		d.logs.Warn("daemon", fmt.Sprintf("Shutdown coordinator acquisition failed (%v); running fallback loopback hosts cleanup and proxy stop", err), map[string]any{
 			"error": err.Error(),
 		})
-		// Ensure proxy listeners still close AND loopback hosts are still cleaned up if coordinator timed out.
-		d.proxyOpMu.Lock()
-		if d.proxySrv.Status().Running {
+		// Restore loopback hosts BEFORE stopping the proxy in fallback so domains are never stranded
+		// pointing at a dead loopback port, and use TryLock to avoid hanging forever on proxyOpMu.
+		restoreLoopbackHosts("fallback")
+
+		if d.proxyOpMu.TryLock() {
+			if d.proxySrv.Status().Running {
+				_ = d.proxySrv.Stop()
+			}
+			d.proxyOpMu.Unlock()
+		} else if d.proxySrv.Status().Running {
 			_ = d.proxySrv.Stop()
 		}
-		d.proxyOpMu.Unlock()
-
-		restoreLoopbackHosts("fallback")
 	}
 	if d.restoreNetguardFallback != nil {
 		d.restoreNetguardFallback()
@@ -409,8 +467,328 @@ func (d *Daemon) setRestoreOnStartup(v bool) {
 	d.snapMu.Unlock()
 }
 
+func (d *Daemon) isRestoreOnStartup() bool {
+	d.snapMu.RLock()
+	defer d.snapMu.RUnlock()
+	return d.restoreOnStartup
+}
+
+func (d *Daemon) hasOptimizedUpstreams() bool {
+	d.snapMu.RLock()
+	defer d.snapMu.RUnlock()
+	return len(d.optimizedUpstreams) > 0
+}
+
+func (d *Daemon) optimizedUpstreamsCount() int {
+	d.snapMu.RLock()
+	defer d.snapMu.RUnlock()
+	return len(d.optimizedUpstreams)
+}
+
+// OptimizedUpstreams returns a cloned copy of the active domain -> upstream IP map.
+func (d *Daemon) OptimizedUpstreams() map[string][]string {
+	d.snapMu.RLock()
+	defer d.snapMu.RUnlock()
+	return cloneUpstreamsMap(d.optimizedUpstreams)
+}
+
+func domainMatchesPattern(domain, pattern string) bool {
+	domain = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
+	pattern = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(pattern)), ".")
+	if domain == "" || pattern == "" {
+		return false
+	}
+	if domain == pattern {
+		return true
+	}
+	if strings.HasPrefix(pattern, "*.") {
+		suffix := pattern[1:] // ".example.com"
+		return len(domain) > len(suffix) && strings.HasSuffix(domain, suffix)
+	}
+	return false
+}
+
+// UpstreamPortForDomain implements proxy.UpstreamPortResolver using enabled rules' configured ports.
+func (d *Daemon) UpstreamPortForDomain(domain string) int {
+	rules, _, _ := d.ruleStore.Snapshot()
+	for _, r := range rules {
+		if !r.Enabled {
+			continue
+		}
+		for _, pat := range r.Domains {
+			if domainMatchesPattern(domain, pat) {
+				return catalog.EffectivePort(r)
+			}
+		}
+	}
+	return 443
+}
+
+// LookupLocalDNS answers accelerated exact and wildcard rule domains for the optional loopback DNS forwarder.
+func (d *Daemon) LookupLocalDNS(domain string) ([]netip.Addr, bool) {
+	dom := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
+	if dom == "" {
+		return nil, false
+	}
+	cfg, _ := d.cfgStore.Snapshot()
+	if !cfg.Modes.SNIGuard && !cfg.Modes.HostsOptimize {
+		return nil, false
+	}
+	rules, _, _ := d.ruleStore.Snapshot()
+	matchedRule := false
+	for _, r := range rules {
+		if !r.Enabled {
+			continue
+		}
+		for _, pat := range r.Domains {
+			if domainMatchesPattern(dom, pat) {
+				matchedRule = true
+				break
+			}
+		}
+		if matchedRule {
+			break
+		}
+	}
+	if !matchedRule {
+		return nil, false
+	}
+	if cfg.Modes.SNIGuard && d.proxySrv.Status().Running {
+		lb := strings.TrimSpace(cfg.Hosts.LoopbackIP)
+		if lb == "" {
+			lb = "127.0.0.1"
+		}
+		if addr, err := netip.ParseAddr(lb); err == nil {
+			return []netip.Addr{addr.Unmap()}, true
+		}
+	}
+	d.snapMu.RLock()
+	ips := append([]string(nil), d.optimizedUpstreams[dom]...)
+	d.snapMu.RUnlock()
+	if len(ips) == 0 {
+		return nil, false
+	}
+	out := make([]netip.Addr, 0, len(ips))
+	for _, rawIP := range ips {
+		if addr, err := netip.ParseAddr(strings.TrimSpace(rawIP)); err == nil {
+			out = append(out, addr.Unmap())
+		}
+	}
+	if len(out) == 0 {
+		return nil, false
+	}
+	return out, true
+}
+
+// FlushHostsDNS flushes the OS DNS resolver cache once (even when hosts.flushDns is false,
+// because the caller explicitly requested an immediate flush).
+func (d *Daemon) FlushHostsDNS(ctx context.Context) v1.FlushResult {
+	cfg, _ := d.cfgStore.Snapshot()
+	hCfg := cfg.Hosts
+	hCfg.FlushDNS = true
+	if hCfg.FlushTimes <= 0 {
+		hCfg.FlushTimes = 1
+	}
+	res := hosts.FlushDNS(ctx, hCfg)
+	d.auditLog.Record("hosts.flush", "api", res.Status, res.Error, nil)
+	return res
+}
+
+// ReadHostsBackup returns the raw content and metadata of a retained hosts backup snapshot.
+func (d *Daemon) ReadHostsBackup(backupID string) (v1.HostsBackupDocument, error) {
+	doc, err := d.hostsMgr.ReadBackupByID(backupID)
+	if err != nil {
+		if errors.Is(err, hosts.ErrNoBackup) {
+			return v1.HostsBackupDocument{}, v1.NewAPIError(v1.ErrCodeNotFound, err.Error(), false, nil)
+		}
+		if strings.Contains(err.Error(), "invalid backup ID") {
+			return v1.HostsBackupDocument{}, v1.NewAPIError(v1.ErrCodeValidationFailed, err.Error(), false, nil)
+		}
+		return v1.HostsBackupDocument{}, v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), false, nil)
+	}
+	return doc, nil
+}
+
+// ResolveDNS resolves domain through Core's active DNS cascade (optionally bypassing cache).
+func (d *Daemon) ResolveDNS(ctx context.Context, domain string, fresh bool) (v1.DNSResolveResponse, error) {
+	dom := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
+	if dom == "" || !netguard.IsValidDNSName(dom) {
+		return v1.DNSResolveResponse{}, v1.NewAPIError(v1.ErrCodeValidationFailed, fmt.Sprintf("invalid domain %q", domain), false, nil)
+	}
+	cas := d.currentResolver()
+	if cas == nil {
+		return v1.DNSResolveResponse{}, v1.NewAPIError(v1.ErrCodeInternalError, "DNS resolver is unavailable", false, nil)
+	}
+	start := time.Now()
+	var (
+		res resolver.Result
+		err error
+	)
+	if fresh {
+		res, err = cas.ResolveFresh(ctx, dom)
+	} else {
+		res, err = cas.Resolve(ctx, dom)
+	}
+	durMs := time.Since(start).Milliseconds()
+	if err != nil && len(res.Stats) == 0 {
+		return v1.DNSResolveResponse{}, v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), false, nil)
+	}
+	ips := res.IPs
+	if ips == nil {
+		ips = []string{}
+	}
+	return v1.DNSResolveResponse{
+		Domain:         dom,
+		IPs:            ips,
+		SystemFallback: res.SystemFallback,
+		Stats:          res.Stats,
+		DurationMs:     durMs,
+	}, nil
+}
+
+// ClearDNSCache purges cached positive and negative DNS entries from both resolver cascades.
+func (d *Daemon) ClearDNSCache() {
+	if cas := d.currentResolver(); cas != nil {
+		cas.ClearCache()
+	}
+	if directCas := d.currentDirectIPResolver(); directCas != nil {
+		directCas.ClearCache()
+	}
+	d.auditLog.Record("dns.cache_clear", "api", "ok", "cleared DNS resolver caches", nil)
+	d.logs.Info("dns", "Cleared DNS resolver cache", nil)
+}
+
+// MergeImportedPackPools merges optional cloudflareCustomIPs, cdnCustomIPs, and ipFeeds from an
+// imported rule pack into config.yaml (deduplicated) and refreshes the CDN pool accordingly.
+func (d *Daemon) MergeImportedPackPools(ctx context.Context, pack catalog.CloudPack) (customIPsAdded int, ipFeedsAdded int, warnings []string) {
+	if len(pack.CloudflareCustomIPs) == 0 && len(pack.CDNCustomIPs) == 0 && len(pack.IPFeeds) == 0 {
+		return 0, 0, nil
+	}
+	var changedProviders []string
+	_, _, err := d.cfgStore.Update(ctx, nil, func(c *v1.Config) error {
+		seenCF := make(map[string]bool, len(c.Probe.CloudflareCustomIPs))
+		for _, ip := range c.Probe.CloudflareCustomIPs {
+			seenCF[ip] = true
+		}
+		cfChanged := false
+		for _, ip := range pack.CloudflareCustomIPs {
+			if !seenCF[ip] {
+				seenCF[ip] = true
+				c.Probe.CloudflareCustomIPs = append(c.Probe.CloudflareCustomIPs, ip)
+				customIPsAdded++
+				cfChanged = true
+			}
+		}
+		if cfChanged {
+			changedProviders = append(changedProviders, netprobe.CDNProviderCloudflare)
+		}
+		if len(pack.CDNCustomIPs) > 0 {
+			if c.Probe.CDNCustomIPs == nil {
+				c.Probe.CDNCustomIPs = make(map[string][]string)
+			}
+			for rawPID, list := range pack.CDNCustomIPs {
+				pid, ok := netprobe.NormalizeCDNProviderID(rawPID)
+				if !ok {
+					warnings = append(warnings, fmt.Sprintf("ignored unsupported cdnCustomIPs provider %q", rawPID))
+					continue
+				}
+				seen := make(map[string]bool, len(c.Probe.CDNCustomIPs[pid]))
+				for _, ip := range c.Probe.CDNCustomIPs[pid] {
+					seen[ip] = true
+				}
+				provChanged := false
+				for _, ip := range list {
+					if !seen[ip] {
+						seen[ip] = true
+						c.Probe.CDNCustomIPs[pid] = append(c.Probe.CDNCustomIPs[pid], ip)
+						customIPsAdded++
+						provChanged = true
+					}
+				}
+				if provChanged {
+					changedProviders = append(changedProviders, pid)
+				}
+			}
+		}
+		if len(pack.IPFeeds) > 0 {
+			seenFeed := make(map[string]bool, len(c.IPAutoUpdate.CustomFeedURLs))
+			for _, u := range c.IPAutoUpdate.CustomFeedURLs {
+				seenFeed[u] = true
+			}
+			for _, u := range pack.IPFeeds {
+				if !seenFeed[u] {
+					seenFeed[u] = true
+					c.IPAutoUpdate.CustomFeedURLs = append(c.IPAutoUpdate.CustomFeedURLs, u)
+					ipFeedsAdded++
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		warnings = append(warnings, fmt.Sprintf("failed to persist imported IP pool hints: %v", err))
+		return 0, 0, warnings
+	}
+	if len(changedProviders) > 0 {
+		d.cfPool.InvalidateProviders(changedProviders...)
+	}
+	return customIPsAdded, ipFeedsAdded, warnings
+}
+
+// ResetState resets in-memory cached state and backs up/recreates state.json on disk.
+func (d *Daemon) ResetState(ctx context.Context) (v1.StateResetResponse, error) {
+	d.cancelStartupRestore()
+	d.stateSaveMu.Lock()
+	defer d.stateSaveMu.Unlock()
+
+	backupPath, err := d.stateStore.Reset(ctx)
+	if err != nil {
+		return v1.StateResetResponse{}, v1.NewAPIError(v1.ErrCodeInternalError, fmt.Sprintf("reset state.json: %v", err), false, nil)
+	}
+	d.snapMu.Lock()
+	d.lastResults = nil
+	d.activeEntries = nil
+	d.optimizedUpstreams = make(map[string][]string)
+	d.lastAppliedAt = time.Time{}
+	d.restoreOnStartup = false
+	d.snapMu.Unlock()
+	if d.proxySrv != nil {
+		d.proxySrv.CloseIdleUpstreams()
+	}
+	d.auditLog.Record("state.reset", "api", "ok", backupPath, nil)
+	d.logs.Info("state", "Reset persisted state.json", map[string]any{"backupPath": backupPath})
+	return v1.StateResetResponse{Reset: true, BackupPath: backupPath}, nil
+}
+
+// KickStartupRestore launches startup loopback hosts restoration if a restore is still pending
+// (e.g. after boot-time offline failure and subsequent network recovery).
+func (d *Daemon) KickStartupRestore() {
+	if !d.isRestoreOnStartup() {
+		return
+	}
+	cfg, _ := d.cfgStore.Snapshot()
+	if !cfg.Modes.SNIGuard || !d.proxySrv.Status().Running {
+		return
+	}
+	d.startupMu.Lock()
+	active := d.startupActive
+	d.startupMu.Unlock()
+	if active {
+		return
+	}
+	d.startStartupRestore()
+}
+
+var startupRestoreBackoffs = []time.Duration{
+	30 * time.Second,
+	60 * time.Second,
+	2 * time.Minute,
+	5 * time.Minute,
+	10 * time.Minute,
+}
+
 func (d *Daemon) startStartupRestore() {
-	sctx, cancel := context.WithTimeout(context.Background(), startupRestoreTimeout)
+	sctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	d.startupMu.Lock()
 	if d.startupCancel != nil {
@@ -418,31 +796,65 @@ func (d *Daemon) startStartupRestore() {
 	}
 	d.startupCancel = cancel
 	d.startupDone = done
+	d.startupActive = true
 	d.startupMu.Unlock()
 
 	go func() {
-		defer close(done)
-		defer cancel()
-		out, err := d.DirectApply(sctx, v1.ProbeJobRequest{Fresh: false, Source: "startup-restore"}, nil)
-		if err != nil {
+		defer func() {
+			d.startupMu.Lock()
+			if d.startupDone == done {
+				d.startupActive = false
+			}
+			d.startupMu.Unlock()
+			close(done)
+			cancel()
+		}()
+		attempt := 0
+		for {
+			if sctx.Err() != nil {
+				return
+			}
+			attemptCtx, attemptCancel := context.WithTimeout(sctx, startupRestoreTimeout)
+			out, err := d.DirectApply(attemptCtx, v1.ProbeJobRequest{Fresh: false, Source: "startup-restore"}, nil)
+			attemptCancel()
+			if err == nil {
+				d.logs.Info("daemon", fmt.Sprintf("Restored %d loopback hosts entries on startup", out.EntryCount), map[string]any{
+					"entries":            out.EntryCount,
+					"skippedNoCandidate": out.SkippedNoCandidate,
+					"attempt":            attempt + 1,
+				})
+				return
+			}
 			if sctx.Err() != nil {
 				d.logs.Debug("daemon", "Startup loopback hosts restore canceled", map[string]any{"error": err.Error()})
 				return
 			}
-			d.logs.Warn("daemon", fmt.Sprintf("Startup loopback hosts restore failed: %v", err), map[string]any{"error": err.Error()})
+			d.logs.Warn("daemon", fmt.Sprintf("Startup loopback hosts restore failed (attempt %d): %v", attempt+1, err), map[string]any{
+				"error":   err.Error(),
+				"attempt": attempt + 1,
+			})
 			var apiErr *v1.APIError
 			if errors.As(err, &apiErr) && apiErr.Code == v1.ErrCodeValidationFailed {
 				d.setRestoreOnStartup(false)
 				pCtx, pCancel := context.WithTimeout(sctx, 5*time.Second)
 				_ = d.persistState(pCtx, false, false, nil)
 				pCancel()
+				return
 			}
-			return
+			if attempt >= len(startupRestoreBackoffs) {
+				// Preserve restoreOnStartup=true so a later network-change event or restart can retry.
+				return
+			}
+			wait := startupRestoreBackoffs[attempt]
+			attempt++
+			timer := time.NewTimer(wait)
+			select {
+			case <-sctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
 		}
-		d.logs.Info("daemon", fmt.Sprintf("Restored %d loopback hosts entries on startup", out.EntryCount), map[string]any{
-			"entries":            out.EntryCount,
-			"skippedNoCandidate": out.SkippedNoCandidate,
-		})
 	}()
 }
 
@@ -554,9 +966,15 @@ func (d *Daemon) collectCandidatesForDomain(ctx context.Context, domain string, 
 	}
 
 	cas := d.currentResolver()
+	resolveOne := func(rctx context.Context, target string) (resolver.Result, error) {
+		if forceDNS {
+			return cas.ResolveFresh(rctx, target)
+		}
+		return cas.Resolve(rctx, target)
+	}
 	if cas != nil {
 		if len(resolveDoms) == 1 {
-			if res, err := cas.Resolve(ctx, resolveDoms[0]); err == nil {
+			if res, err := resolveOne(ctx, resolveDoms[0]); err == nil {
 				for _, ip := range res.IPs {
 					add(ip)
 				}
@@ -571,7 +989,7 @@ func (d *Daemon) collectCandidatesForDomain(ctx context.Context, domain string, 
 					if ctx.Err() != nil {
 						return
 					}
-					if res, err := cas.Resolve(ctx, target); err == nil {
+					if res, err := resolveOne(ctx, target); err == nil {
 						resolved[idx] = res.IPs
 					}
 				}(i, rd)
@@ -581,6 +999,39 @@ func (d *Daemon) collectCandidatesForDomain(ctx context.Context, domain string, 
 				for _, ip := range list {
 					add(ip)
 				}
+			}
+		}
+	}
+	if forceDNS && cfg.Probe.CloudflareOptimize && d.cfPool != nil {
+		// Append backup edge IPs from detected CDN provider pools (excluding Akamai unless custom/configured).
+		seenProv := map[string]bool{}
+		for _, ip := range ips {
+			if pid := d.cfPool.DetectCDNProvider(ip); pid != "" {
+				seenProv[pid] = true
+			}
+		}
+		for _, r := range rules {
+			if !r.Enabled || !r.ForceCloudflare {
+				continue
+			}
+			for _, dom := range r.Domains {
+				if strings.EqualFold(strings.TrimSuffix(strings.TrimSpace(dom), "."), domain) {
+					seenProv[netprobe.CDNProviderCloudflare] = true
+					break
+				}
+			}
+		}
+		for _, pid := range netprobe.CDNProviderOrder() {
+			if !seenProv[pid] {
+				continue
+			}
+			if pid == netprobe.CDNProviderAkamai &&
+				len(netprobe.CDNProviderCustomIPs(cfg.Probe, pid)) == 0 &&
+				netprobe.EffectiveProviderSource(pid, cfg.Probe) == "" {
+				continue
+			}
+			for _, cip := range d.cfPool.CandidatesForProvider(ctx, pid, cfg.Probe, false) {
+				add(cip)
 			}
 		}
 	}
@@ -627,6 +1078,7 @@ func cloneUpstreamsMap(in map[string][]string) map[string][]string {
 
 func dnsConfigChanged(a, b v1.Config) bool {
 	if a.FallbackToSystem != b.FallbackToSystem ||
+		a.Probe.PreferFamily != b.Probe.PreferFamily ||
 		a.Probe.ResolveConcurrency != b.Probe.ResolveConcurrency ||
 		a.Probe.ResolveTimeoutMs != b.Probe.ResolveTimeoutMs ||
 		a.Probe.ResolveEarlyExitMs != b.Probe.ResolveEarlyExitMs ||
@@ -651,6 +1103,7 @@ func (d *Daemon) buildDNSResolvers(cfg v1.Config) (*resolver.Cascade, *resolver.
 	cas := resolver.NewCascade(resolver.Options{
 		Resolvers:        cfg.Resolvers,
 		FallbackToSystem: cfg.FallbackToSystem,
+		PreferFamily:     cfg.Probe.PreferFamily,
 		Concurrency:      cfg.Probe.ResolveConcurrency,
 		NodeTimeout:      time.Duration(cfg.Probe.ResolveTimeoutMs) * time.Millisecond,
 		EarlyExit:        time.Duration(cfg.Probe.ResolveEarlyExitMs) * time.Millisecond,
@@ -887,7 +1340,6 @@ func (d *Daemon) Snapshot(ctx context.Context) v1.Snapshot {
 	d.snapMu.RUnlock()
 
 	hostsStatus := d.hostsMgr.Inspect(cfg.Hosts)
-	caDir, proxyCfg := resolveEffectiveCA(d.mode, d.dataDir, cfg)
 	return v1.Snapshot{
 		Info:              d.infoWithHostsWritable(cfg, hostsStatus.Writable),
 		ActiveLocale:      string(i18n.Resolve(cfg.Language, "", "")),
@@ -900,7 +1352,8 @@ func (d *Daemon) Snapshot(ctx context.Context) v1.Snapshot {
 		Groups:            groups,
 		Hosts:             hostsStatus,
 		Proxy:             d.proxySrv.Status(),
-		CA:                proxy.InspectCA(ctx, caDir, proxyCfg),
+		DNSServer:         d.dnsSrv.Status(cfg.DNSServer),
+		CA:                d.CAStatus(ctx),
 		Redirect:          d.checkRedirectStatus(ctx, cfg),
 		Scheduler:         d.scheduler.Status(),
 		IPAutoUpdate:      d.ipUpdater.Status(),
@@ -921,7 +1374,14 @@ func (d *Daemon) Snapshot(ctx context.Context) v1.Snapshot {
 // rollback mutations, or config.updated SSE notifications.
 func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v1.ConfigResponse, error) {
 	d.configPatchMu.Lock()
-	defer d.configPatchMu.Unlock()
+	locked := true
+	unlock := func() {
+		if locked {
+			locked = false
+			d.configPatchMu.Unlock()
+		}
+	}
+	defer unlock()
 
 	var before v1.Config
 	updated, ver, err := d.cfgStore.Update(ctx, req.ExpectedVersion, func(c *v1.Config) error {
@@ -1110,6 +1570,9 @@ func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v
 				c.SpeedTestSchedule.Enabled = *sp.Enabled
 			}
 			if sp.IntervalSec != nil {
+				if *sp.IntervalSec != 0 && (*sp.IntervalSec < 60 || *sp.IntervalSec > 86400) {
+					return fmt.Errorf("speedTestSchedule.intervalSec must be 0 or between 60 and 86400 seconds")
+				}
 				c.SpeedTestSchedule.IntervalSec = *sp.IntervalSec
 			}
 			if sp.ApplyOnSuccess != nil {
@@ -1127,10 +1590,144 @@ func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v
 			c.Logging.FileEnabled = *req.LogFileEnabled
 		}
 		if req.LogMaxFileMB != nil {
+			if *req.LogMaxFileMB != 0 && (*req.LogMaxFileMB < 1 || *req.LogMaxFileMB > 100) {
+				return fmt.Errorf("logMaxFileMB must be 0 (default 10) or between 1 and 100")
+			}
 			c.Logging.MaxFileMB = *req.LogMaxFileMB
 		}
 		if req.LogMaxBackups != nil {
+			if *req.LogMaxBackups != 0 && (*req.LogMaxBackups < 1 || *req.LogMaxBackups > 20) {
+				return fmt.Errorf("logMaxBackups must be 0 (default 5) or between 1 and 20")
+			}
 			c.Logging.MaxBackups = *req.LogMaxBackups
+		}
+		if req.Resolvers != nil {
+			c.Resolvers = append([]v1.ResolverConfig(nil), (*req.Resolvers)...)
+		}
+		if req.FallbackToSystem != nil {
+			c.FallbackToSystem = *req.FallbackToSystem
+		}
+		if req.Probe != nil {
+			pp := req.Probe
+			if pp.TimeoutMs != nil {
+				c.Probe.TimeoutMs = *pp.TimeoutMs
+			}
+			if pp.Concurrency != nil {
+				c.Probe.Concurrency = *pp.Concurrency
+			}
+			if pp.Samples != nil {
+				c.Probe.Samples = *pp.Samples
+			}
+			if pp.Rounds != nil {
+				c.Probe.Rounds = *pp.Rounds
+			}
+			if pp.ResolveConcurrency != nil {
+				c.Probe.ResolveConcurrency = *pp.ResolveConcurrency
+			}
+			if pp.ResolveTimeoutMs != nil {
+				c.Probe.ResolveTimeoutMs = *pp.ResolveTimeoutMs
+			}
+			if pp.ResolveEarlyExitMs != nil {
+				c.Probe.ResolveEarlyExitMs = *pp.ResolveEarlyExitMs
+			}
+			if pp.ICMP != nil {
+				c.Probe.ICMP = *pp.ICMP
+			}
+			if pp.ICMPTimeoutMs != nil {
+				c.Probe.ICMPTimeoutMs = *pp.ICMPTimeoutMs
+			}
+			if pp.TLSCheck != nil {
+				c.Probe.TLSCheck = *pp.TLSCheck
+			}
+			if pp.MaxCandidatesPerRule != nil {
+				c.Probe.MaxCandidatesPerRule = *pp.MaxCandidatesPerRule
+			}
+			if pp.MaxTLSProbes != nil {
+				c.Probe.MaxTLSProbes = *pp.MaxTLSProbes
+			}
+			if pp.SNIRescue != nil {
+				c.Probe.SNIRescue = *pp.SNIRescue
+			}
+			if pp.MaxRescueTLSProbes != nil {
+				c.Probe.MaxRescueTLSProbes = *pp.MaxRescueTLSProbes
+			}
+			if pp.PreferFamily != nil {
+				c.Probe.PreferFamily = *pp.PreferFamily
+			}
+			if pp.ReuseWithinMinutes != nil {
+				c.Probe.ReuseWithinMinutes = *pp.ReuseWithinMinutes
+			}
+			if pp.CloudflareOptimize != nil {
+				c.Probe.CloudflareOptimize = *pp.CloudflareOptimize
+			}
+			if pp.CloudflareSource != nil {
+				c.Probe.CloudflareSource = *pp.CloudflareSource
+			}
+			if pp.CloudflareCacheDays != nil {
+				c.Probe.CloudflareCacheDays = *pp.CloudflareCacheDays
+			}
+		}
+		if req.Speed != nil {
+			if req.Speed.Enabled != nil {
+				c.Speed.Enabled = *req.Speed.Enabled
+			}
+			if req.Speed.Seconds != nil {
+				c.Speed.Seconds = *req.Speed.Seconds
+			}
+			if req.Speed.MaxBytes != nil {
+				c.Speed.MaxBytes = *req.Speed.MaxBytes
+			}
+			if req.Speed.ProbeURL != nil {
+				c.Speed.ProbeURL = *req.Speed.ProbeURL
+			}
+		}
+		if req.Score != nil {
+			if req.Score.LatencyWeight != nil {
+				c.Score.LatencyWeight = *req.Score.LatencyWeight
+			}
+			if req.Score.SpeedWeight != nil {
+				c.Score.SpeedWeight = *req.Score.SpeedWeight
+			}
+		}
+		if req.Hosts != nil {
+			if req.Hosts.LoopbackIP != nil {
+				c.Hosts.LoopbackIP = *req.Hosts.LoopbackIP
+			}
+			if req.Hosts.Tag != nil {
+				c.Hosts.Tag = *req.Hosts.Tag
+			}
+			if req.Hosts.FlushDNS != nil {
+				c.Hosts.FlushDNS = *req.Hosts.FlushDNS
+			}
+			if req.Hosts.FlushTimes != nil {
+				c.Hosts.FlushTimes = *req.Hosts.FlushTimes
+			}
+			if req.Hosts.Backup != nil {
+				c.Hosts.Backup = *req.Hosts.Backup
+			}
+		}
+		if req.ProxyIdleTimeoutSec != nil {
+			c.Proxy.IdleTimeoutSec = *req.ProxyIdleTimeoutSec
+		}
+		if req.ProxyMaxConnections != nil {
+			c.Proxy.MaxConnections = *req.ProxyMaxConnections
+		}
+		if req.ProxyResponseHeaderTimeoutSec != nil {
+			if *req.ProxyResponseHeaderTimeoutSec < 0 || *req.ProxyResponseHeaderTimeoutSec > 3600 {
+				return fmt.Errorf("proxyResponseHeaderTimeoutSec must be between 0 (unlimited) and 3600 seconds")
+			}
+			c.Proxy.ResponseHeaderTimeoutSec = *req.ProxyResponseHeaderTimeoutSec
+		}
+		if req.DNSServer != nil {
+			if req.DNSServer.Enabled != nil {
+				c.DNSServer.Enabled = *req.DNSServer.Enabled
+			}
+			if req.DNSServer.Listen != nil {
+				c.DNSServer.Listen = *req.DNSServer.Listen
+			}
+		}
+		if before.Modes.SNIGuard && req.SNIGuard == nil && req.HostsMode == nil && req.ProxyEnabled != nil && !*req.ProxyEnabled {
+			return fmt.Errorf("proxyEnabled cannot be set to false while sniGuard mode is active")
 		}
 		if c.Modes.SNIGuard {
 			c.Proxy.Enabled = true
@@ -1164,9 +1761,6 @@ func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v
 		if netprobe.EffectiveProviderSource(pid, before.Probe) != netprobe.EffectiveProviderSource(pid, updated.Probe) {
 			changedCDNProviders = append(changedCDNProviders, pid)
 		}
-	}
-	if len(changedCDNProviders) > 0 {
-		d.cfPool.InvalidateProviders(changedCDNProviders...)
 	}
 	if updated.Modes.SNIGuard {
 		proxyTriggered := !before.Modes.SNIGuard || proxyConfigChanged(before.Proxy, updated.Proxy)
@@ -1228,19 +1822,29 @@ func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v
 				d.proxySrv.MarkRestartRequired()
 			}
 		}
+	} else if before.Modes.SNIGuard && !updated.Modes.SNIGuard && !d.proxySrv.Status().Running && d.hasLoopbackHostsEntries(updated) {
+		if _, rerr := d.RestoreHosts(ctx, false); rerr != nil {
+			d.logs.Warn("proxy", fmt.Sprintf("Failed to restore leftover loopback hosts after disabling SNI Guard: %v", rerr), map[string]any{
+				"error": rerr.Error(),
+			})
+		}
 	} else if proxyConfigChanged(before.Proxy, updated.Proxy) || before.Modes.SNIGuard != updated.Modes.SNIGuard {
 		d.proxySrv.MarkRestartRequired()
 	}
+	if len(changedCDNProviders) > 0 {
+		d.cfPool.InvalidateProviders(changedCDNProviders...)
+	}
+	if before.Proxy.CADir != updated.Proxy.CADir || before.Proxy.NSSUser != updated.Proxy.NSSUser || before.Proxy.NSSDataHome != updated.Proxy.NSSDataHome {
+		d.invalidateCACache()
+	}
 	d.SyncProxyAllowlist()
-	if ipAutoUpdateConfigChanged(before.IPAutoUpdate, updated.IPAutoUpdate) {
-		d.ipUpdater.Reconfigure(updated.IPAutoUpdate)
-	}
-	if before.SpeedTestSchedule != updated.SpeedTestSchedule {
-		d.speedSched.Reconfigure(updated.SpeedTestSchedule)
-	}
 	if before.Logging != updated.Logging {
 		d.logs.Configure(updated.Logging)
 	}
+	schedChanged := before.Scheduler != updated.Scheduler
+	ipChanged := ipAutoUpdateConfigChanged(before.IPAutoUpdate, updated.IPAutoUpdate)
+	speedChanged := before.SpeedTestSchedule != updated.SpeedTestSchedule
+	dnsSrvChanged := before.DNSServer != updated.DNSServer
 	updated.Control.SecretConfigured = d.isSecretConfigured() || strings.TrimSpace(updated.Control.Secret) != ""
 	resp := v1.ConfigResponse{Version: ver, Config: updated}
 	d.auditLog.Record("config.patch", "api", "ok", fmt.Sprintf("version=%d mode=%s", ver, config.EffectiveMode(updated.Modes)), nil)
@@ -1253,6 +1857,22 @@ func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v
 		"maxFileMB":   updated.Logging.MaxFileMB,
 		"maxBackups":  updated.Logging.MaxBackups,
 	})
+	// Release configPatchMu before reconfiguring background loops so slow draining loops cannot stall other config patches.
+	unlock()
+	if schedChanged {
+		d.scheduler.Reconfigure(updated.Scheduler)
+	}
+	if ipChanged {
+		d.ipUpdater.Reconfigure(updated.IPAutoUpdate)
+	}
+	if speedChanged {
+		d.speedSched.Reconfigure(updated.SpeedTestSchedule)
+	}
+	if dnsSrvChanged {
+		if derr := d.dnsSrv.Reconfigure(updated.DNSServer); derr != nil {
+			d.logs.Warn("localdns", fmt.Sprintf("Failed to reconfigure local DNS forwarder: %v", derr), map[string]any{"listen": updated.DNSServer.Listen, "error": derr.Error()})
+		}
+	}
 	return resp, nil
 }
 
@@ -1389,7 +2009,8 @@ func proxyConfigChanged(a, b v1.ProxyConfig) bool {
 	// AllowAll and AllowedDomains are hot-reloaded live via SyncProxyAllowlist and do not require restart.
 	return a.Enabled != b.Enabled || a.Listen != b.Listen || a.HTTPListen != b.HTTPListen || a.CADir != b.CADir ||
 		a.SNIMode != b.SNIMode || a.InsecureUpstream != b.InsecureUpstream ||
-		a.IdleTimeoutSec != b.IdleTimeoutSec || a.MaxConnections != b.MaxConnections
+		a.IdleTimeoutSec != b.IdleTimeoutSec || a.MaxConnections != b.MaxConnections ||
+		a.ResponseHeaderTimeoutSec != b.ResponseHeaderTimeoutSec
 }
 
 func ipAutoUpdateConfigChanged(a, b v1.IPAutoUpdateConfig) bool {

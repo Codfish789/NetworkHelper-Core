@@ -172,7 +172,7 @@ func (s *Server) logAPIRequest(r *http.Request, status int, dur time.Duration, t
 		s.daemon.Logs().Warn("control", fmt.Sprintf("%s %s -> %d", method, path, status), fields)
 		return
 	}
-	if r.URL.Path == "/api/v1/logs" || r.URL.Path == "/api/v1/healthz" {
+	if r.URL.Path == "/api/v1/logs" || r.URL.Path == "/api/v1/logs/stream" || r.URL.Path == "/api/v1/healthz" {
 		return
 	}
 	s.daemon.Logs().Debug("control", fmt.Sprintf("%s %s -> %d", method, path, status), fields)
@@ -408,7 +408,7 @@ func (s *Server) validAuth(r *http.Request) bool {
 	}
 	// For browser EventSource SSE streams, accept ONLY short-lived single-use tickets (?ticket=),
 	// never long-lived bearer secrets in URL query parameters.
-	if r.URL.Path == "/api/v1/events" && r.Method == http.MethodGet {
+	if (r.URL.Path == "/api/v1/events" || r.URL.Path == "/api/v1/logs/stream") && r.Method == http.MethodGet {
 		if ticket := strings.TrimSpace(r.URL.Query().Get("ticket")); ticket != "" {
 			return s.consumeSSETicket(ticket)
 		}
@@ -597,8 +597,13 @@ func ServeListeners(ctx context.Context, tcpLn, ipcLn net.Listener, srv *Server)
 	shutdownAll := func(timeout time.Duration) {
 		// Terminate open SSE streams and request contexts immediately before Shutdown waits on handlers.
 		baseCancel()
-		if srv != nil && srv.daemon != nil && srv.daemon.Bus() != nil {
-			srv.daemon.Bus().Close()
+		if srv != nil && srv.daemon != nil {
+			if srv.daemon.Bus() != nil {
+				srv.daemon.Bus().Close()
+			}
+			if srv.daemon.Logs() != nil && srv.daemon.Logs().LogBus() != nil {
+				srv.daemon.Logs().LogBus().Close()
+			}
 		}
 		shutCtx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()

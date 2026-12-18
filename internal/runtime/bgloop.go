@@ -6,7 +6,10 @@ import (
 	"time"
 )
 
-const defaultLoopStopTimeout = 3 * time.Second
+const (
+	defaultLoopStopTimeout       = 3 * time.Second
+	defaultLoopStartDrainTimeout = 5 * time.Second
+)
 
 // bgLoop coordinates single-instance background goroutine lifecycles across Scheduler,
 // IPUpdater, and SubscriptionManager so Stop()+Start()/Reconfigure() can NEVER spawn
@@ -21,8 +24,12 @@ type bgLoop struct {
 
 // start ensures any previously canceled draining goroutine has completely exited before launching fn.
 // Callers MUST hold their own opMu around start/stop transitions.
-// Returns (started=false) if the loop is already running.
+// Returns (started=false) if the loop is already running or a draining goroutine fails to stop in time.
 func (l *bgLoop) start(beforeLaunch func(), fn func(ctx context.Context)) bool {
+	return l.startWithTimeout(defaultLoopStartDrainTimeout, beforeLaunch, fn)
+}
+
+func (l *bgLoop) startWithTimeout(drainTimeout time.Duration, beforeLaunch func(), fn func(ctx context.Context)) bool {
 	l.mu.Lock()
 	if l.running {
 		l.mu.Unlock()
@@ -31,9 +38,18 @@ func (l *bgLoop) start(beforeLaunch func(), fn func(ctx context.Context)) bool {
 	prevDraining := l.draining
 	l.mu.Unlock()
 
-	// Wait for any previously canceled goroutine to fully terminate so two loops never overlap.
+	// Wait up to drainTimeout for any previously canceled goroutine to terminate so two loops never overlap.
 	if prevDraining != nil {
-		<-prevDraining
+		if drainTimeout <= 0 {
+			drainTimeout = defaultLoopStartDrainTimeout
+		}
+		timer := time.NewTimer(drainTimeout)
+		select {
+		case <-prevDraining:
+			timer.Stop()
+		case <-timer.C:
+			return false
+		}
 	}
 
 	l.mu.Lock()

@@ -245,7 +245,7 @@ components:
         proxyEnabled: { type: boolean }
         proxyListen: { type: string }
         proxyHttpListen: { type: string }
-        proxySniMode: { type: string, enum: [auto, real, random, empty] }
+        proxySniMode: { type: string, enum: [auto, real, random, empty, fragment] }
         proxyAllowAll: { type: boolean }
         proxyAllowedDomains: { type: array, items: { type: string } }
         controlAllowedOrigins: { type: array, items: { type: string } }
@@ -263,13 +263,28 @@ components:
             type: string
             format: uri
         speedEnabled: { type: boolean }
-        preferFamily: { type: string, enum: [dual, ipv4, ipv6] }
+        preferFamily: { type: string, enum: [dual, ipv4, ipv6, ipv4_only, ipv6_only] }
         ipAutoUpdate: { $ref: "#/components/schemas/IPAutoUpdatePatch" }
         speedTestSchedule: { $ref: "#/components/schemas/SpeedTestSchedulePatch" }
         logLevel: { type: string, enum: [debug, info, warn, error] }
         logFileEnabled: { type: boolean }
         logMaxFileMB: { type: integer, minimum: 1, maximum: 100 }
         logMaxBackups: { type: integer, minimum: 1, maximum: 20 }
+        resolvers: { type: array, items: { type: object, additionalProperties: true } }
+        fallbackToSystem: { type: boolean }
+        probe: { type: object, additionalProperties: true }
+        speed: { type: object, additionalProperties: true }
+        score: { type: object, additionalProperties: true }
+        hosts: { type: object, additionalProperties: true }
+        proxyIdleTimeoutSec: { type: integer, minimum: 1 }
+        proxyMaxConnections: { type: integer, minimum: 1 }
+        proxyResponseHeaderTimeoutSec: { type: integer, minimum: 0 }
+        dnsServer:
+          type: object
+          additionalProperties: false
+          properties:
+            enabled: { type: boolean }
+            listen: { type: string }
     CDNProviderStatus:
       type: object
       required: [id, name, poolSize]
@@ -381,10 +396,26 @@ paths:
         - name: ticket
           in: query
           schema: { type: string }
+        - name: includeLogs
+          in: query
+          schema: { type: boolean, default: true }
       responses:
         "200": { description: text/event-stream }
         "409": { description: Maximum concurrent SSE subscribers reached (JOB_BUSY) }
         "429": { description: Too many failed authentication attempts (RATE_LIMITED) }
+  /api/v1/logs/stream:
+    get:
+      summary: Dedicated log-only Server-Sent Events stream (Bearer header or single-use ?ticket=)
+      parameters:
+        - name: cursor
+          in: query
+          schema: { type: integer, format: int64, minimum: 0 }
+        - name: ticket
+          in: query
+          schema: { type: string }
+      responses:
+        "200": { description: text/event-stream }
+        "409": { description: Maximum concurrent SSE subscribers reached (JOB_BUSY) }
   /api/v1/config:
     get:
       summary: Get current versioned config (control.secret redacted)
@@ -432,6 +463,24 @@ paths:
           schema: { type: string }
       responses:
         "200": { description: RulesResponse }
+        "429": { description: Rate limited }
+  /api/v1/rules/reset-builtins:
+    post:
+      summary: Reset all built-in rule overlays and tombstones to defaults
+      responses:
+        "200": { description: RulesResponse }
+        "429": { description: Rate limited }
+  /api/v1/rules/{id}/reset:
+    post:
+      summary: Reset a single built-in rule overlay or tombstone to its default definition
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: RulesResponse }
+        "404": { description: Rule not found }
         "429": { description: Rate limited }
   /api/v1/rules/group-toggle:
     post:
@@ -515,15 +564,24 @@ paths:
           in: path
           required: true
           schema: { type: string }
+        - name: async
+          in: query
+          schema: { type: boolean, default: false }
       responses:
         "200": { description: SubscriptionSyncResult }
+        "202": { description: JobSnapshot when async=true }
         "409": { description: Subscription sync or mutation already in progress (JOB_BUSY) }
         "429": { description: Rate limited }
   /api/v1/subscriptions/sync-all:
     post:
-      summary: Synchronize all enabled cloud subscriptions sequentially
+      summary: Synchronize all enabled cloud subscriptions sequentially (coalescing auto-apply)
+      parameters:
+        - name: async
+          in: query
+          schema: { type: boolean, default: false }
       responses:
         "200": { description: Array of SubscriptionSyncResult }
+        "202": { description: JobSnapshot when async=true }
         "429": { description: Rate limited }
   /api/v1/jobs:
     get:
@@ -599,8 +657,8 @@ paths:
           schema: { type: string }
       responses:
         "200": { description: ApplyOutcome }
-        "409": { description: Plan conflict, version drift, or proxy not ready }
-        "410": { description: Preview plan expired or already consumed }
+        "409": { description: Plan conflict (including already consumed), version drift, or proxy not ready }
+        "410": { description: Preview plan expired }
         "429": { description: Rate limited }
   /api/v1/hosts/apply:
     post:
@@ -637,6 +695,23 @@ paths:
       summary: List timestamped hosts backups available for point-in-time rollback
       responses:
         "200": { description: Array of HostsBackupInfo }
+  /api/v1/hosts/backups/{backupId}:
+    get:
+      summary: Read raw content of a specific retained hosts backup snapshot
+      parameters:
+        - name: backupId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: HostsBackupDocument }
+        "404": { description: Backup not found }
+  /api/v1/hosts/flush:
+    post:
+      summary: Flush the OS DNS resolver cache immediately
+      responses:
+        "200": { description: FlushResult }
+        "429": { description: Rate limited }
   /api/v1/hosts/restore:
     post:
       summary: Remove managed block or restore latest hosts backup
@@ -659,6 +734,16 @@ paths:
       summary: Inspect local anti-SNI reverse proxy status
       responses:
         "200": { description: ProxyStatus }
+  /api/v1/proxy/upstreams:
+    get:
+      summary: Inspect active domain-to-upstream-IP routing map
+      responses:
+        "200": { description: ProxyUpstreamsResponse }
+  /api/v1/proxy/sni-cache:
+    get:
+      summary: Inspect non-expired cached SNI evasion strategy decisions
+      responses:
+        "200": { description: ProxySNICacheResponse }
   /api/v1/proxy/start:
     post:
       summary: Start local anti-SNI reverse proxy
@@ -683,6 +768,16 @@ paths:
       summary: Inspect local Root CA and OS trust status
       responses:
         "200": { description: CAStatus }
+  /api/v1/ca/cert:
+    get:
+      summary: Download local Root CA public certificate in PEM format
+      responses:
+        "200":
+          description: PEM-encoded X.509 Root CA certificate
+          content:
+            application/x-pem-file:
+              schema: { type: string }
+        "404": { description: CA not initialized }
   /api/v1/ca/init:
     post:
       summary: Generate local Root CA keypair inside dataDir/ca
@@ -796,8 +891,13 @@ paths:
   /api/v1/ip-update/run:
     post:
       summary: Trigger one immediate IP-list update/probe attempt
+      parameters:
+        - name: async
+          in: query
+          schema: { type: boolean, default: false }
       responses:
         "200": { description: IPAutoUpdateStatus }
+        "202": { description: JobSnapshot when async=true }
         "409": { description: IP auto-update attempt already in progress (JOB_BUSY) }
         "429": { description: Rate limited }
   /api/v1/speed-test/status:
@@ -893,6 +993,26 @@ paths:
                 properties:
                   cleared: { type: boolean }
         "429": { description: Rate limited }
+  /api/v1/dns/resolve:
+    get:
+      summary: Resolve a domain through Core's DNS cascade
+      parameters:
+        - name: domain
+          in: query
+          required: true
+          schema: { type: string }
+        - name: fresh
+          in: query
+          schema: { type: boolean, default: false }
+      responses:
+        "200": { description: DNSResolveResponse }
+        "400": { description: Invalid domain }
+  /api/v1/dns/cache/clear:
+    post:
+      summary: Clear cached DNS positive and negative entries
+      responses:
+        "200": { description: Cache cleared }
+        "429": { description: Rate limited }
   /api/v1/audit:
     get:
       summary: Query recent structured privileged audit log entries
@@ -902,6 +1022,26 @@ paths:
           schema: { type: integer, minimum: 0 }
       responses:
         "200": { description: Array of AuditEntry }
+  /api/v1/logs/download:
+    get:
+      summary: Download active or rotated daemon log file
+      parameters:
+        - name: file
+          in: query
+          schema: { type: string, default: core.log }
+      responses:
+        "200":
+          description: Plain-text daemon log file
+          content:
+            text/plain; charset=utf-8:
+              schema: { type: string }
+        "404": { description: Log file not found }
+  /api/v1/state/reset:
+    post:
+      summary: Back up and reset persisted state.json and clear in-memory probe/upstream state
+      responses:
+        "200": { description: StateResetResponse }
+        "429": { description: Rate limited }
   /api/v1/support-bundle:
     get:
       summary: Export secret-redacted diagnostic support bundle

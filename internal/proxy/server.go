@@ -26,6 +26,12 @@ type FreshUpstreamResolver interface {
 	FreshCandidatesForDomain(ctx context.Context, domain string) ([]string, error)
 }
 
+// UpstreamPortResolver is an optional extension of UpstreamResolver supplying per-domain
+// target HTTPS/TLS port overrides (e.g. from rule.Port). Return <= 0 to use default 443.
+type UpstreamPortResolver interface {
+	UpstreamPortForDomain(domain string) int
+}
+
 const (
 	maxTransportCache     = 128
 	maxLastHostIPEntries  = maxTransportCache * 4
@@ -41,24 +47,25 @@ type LogFunc func(level, msg string, fields map[string]any)
 // proxyGeneration encapsulates all per-Start runtime state so Stop()+Start() restarts
 // never reuse a sync.WaitGroup or cross-contaminate connSem/transports across generations.
 type proxyGeneration struct {
-	ctx          context.Context
-	cancel       context.CancelFunc
-	httpsLn      net.Listener
-	httpLn       net.Listener
-	connSem      chan struct{}
-	wg           sync.WaitGroup
-	conns        sync.Map // net.Conn -> struct{}
-	lastHostIPMu sync.RWMutex
-	lastHostIP   map[string]string // host string -> last upstream IP string (bounded)
-	unhealthyMu  sync.Mutex
-	unhealthyIPs map[string]time.Time // ip -> cooldown expiry (bounded)
-	sniMode      string
-	sniStrategy  *SNIStrategy
-	leafCache    *LeafCertCache
-	idle         time.Duration
-	transportMu  sync.Mutex
-	transports   map[string]*list.Element
-	transportLRU *list.List
+	ctx                   context.Context
+	cancel                context.CancelFunc
+	httpsLn               net.Listener
+	httpLn                net.Listener
+	connSem               chan struct{}
+	wg                    sync.WaitGroup
+	conns                 sync.Map // net.Conn -> struct{}
+	lastHostIPMu          sync.RWMutex
+	lastHostIP            map[string]string // host string -> last upstream IP string (bounded)
+	unhealthyMu           sync.Mutex
+	unhealthyIPs          map[string]time.Time // ip -> cooldown expiry (bounded)
+	sniMode               string
+	sniStrategy           *SNIStrategy
+	leafCache             *LeafCertCache
+	idle                  time.Duration
+	responseHeaderTimeout time.Duration
+	transportMu           sync.Mutex
+	transports            map[string]*list.Element
+	transportLRU          *list.List
 }
 
 func (g *proxyGeneration) setLastHostIP(host, ip string) {
@@ -149,6 +156,7 @@ type Server struct {
 
 	startedAt       time.Time
 	restartRequired bool
+	httpListenErr   string
 	activeConns     atomic.Int64
 	httpsRequests   atomic.Int64
 	httpRequests    atomic.Int64
@@ -249,13 +257,17 @@ func (s *Server) Start(cfg v1.ProxyConfig, caDir string, effectiveAllowed []stri
 	}
 
 	var httpLn net.Listener
+	var httpListenErr string
 	if cfg.HTTPListen != "" && cfg.HTTPListen != proxyHTTPOff {
 		httpLn, err = net.Listen("tcp", cfg.HTTPListen)
 		if err != nil {
-			_ = httpsLn.Close()
-			startErr := fmt.Errorf("listen HTTP proxy on %s: %w", cfg.HTTPListen, err)
-			s.setLastError(startErr.Error())
-			return startErr
+			// Degrade plain HTTP listener failure to a warning so HTTPS proxy remains operational
+			// (e.g. when Windows HTTP.sys reserves port 80).
+			httpListenErr = fmt.Sprintf("listen HTTP proxy on %s: %v", cfg.HTTPListen, err)
+			s.emitLog("warn", "HTTP proxy listener unavailable; continuing with HTTPS only", map[string]any{
+				"httpListen": cfg.HTTPListen,
+				"error":      err.Error(),
+			})
 		}
 	}
 
@@ -268,28 +280,36 @@ func (s *Server) Start(cfg v1.ProxyConfig, caDir string, effectiveAllowed []stri
 	if idle <= 0 {
 		idle = 120 * time.Second
 	}
+	var respHeaderTimeout time.Duration
+	if cfg.ResponseHeaderTimeoutSec > 0 {
+		respHeaderTimeout = time.Duration(cfg.ResponseHeaderTimeoutSec) * time.Second
+	}
 
 	gen := &proxyGeneration{
-		ctx:          ctx,
-		cancel:       cancel,
-		httpsLn:      httpsLn,
-		httpLn:       httpLn,
-		connSem:      make(chan struct{}, maxConns),
-		lastHostIP:   make(map[string]string),
-		unhealthyIPs: make(map[string]time.Time),
-		sniMode:      cfg.SNIMode,
-		sniStrategy:  NewSNIStrategy(cfg.SNIMode, cfg.InsecureUpstream, s.upstreamRootCAs),
-		leafCache:    NewLeafCertCache(caPair, maxLeafCache),
-		idle:         idle,
-		transports:   make(map[string]*list.Element),
-		transportLRU: list.New(),
+		ctx:                   ctx,
+		cancel:                cancel,
+		httpsLn:               httpsLn,
+		httpLn:                httpLn,
+		connSem:               make(chan struct{}, maxConns),
+		lastHostIP:            make(map[string]string),
+		unhealthyIPs:          make(map[string]time.Time),
+		sniMode:               cfg.SNIMode,
+		sniStrategy:           NewSNIStrategy(cfg.SNIMode, cfg.InsecureUpstream, s.upstreamRootCAs),
+		leafCache:             NewLeafCertCache(caPair, maxLeafCache),
+		idle:                  idle,
+		responseHeaderTimeout: respHeaderTimeout,
+		transports:            make(map[string]*list.Element),
+		transportLRU:          list.New(),
 	}
 
 	s.cfg = cfg
 	s.cfg.Listen = httpsLn.Addr().String()
 	if httpLn != nil {
 		s.cfg.HTTPListen = httpLn.Addr().String()
+	} else if httpListenErr != "" {
+		s.cfg.HTTPListen = ""
 	}
+	s.httpListenErr = httpListenErr
 	s.caDir = caDir
 	s.allowlistPtr.Store(NewAllowlist(cfg.AllowAll, effectiveAllowed))
 	s.gen = gen
@@ -317,6 +337,7 @@ func (s *Server) Stop() error {
 	}
 	s.running = false
 	s.restartRequired = false
+	s.httpListenErr = ""
 	gen := s.gen
 	s.gen = nil
 	s.mu.Unlock()
@@ -391,7 +412,50 @@ func (s *Server) CloseIdleUpstreams() {
 		gen.transportLRU.Init()
 	}
 	gen.transportMu.Unlock()
+	gen.lastHostIPMu.Lock()
+	clear(gen.lastHostIP)
+	gen.lastHostIPMu.Unlock()
+	gen.sniStrategy.Clear()
 	gen.clearUnhealthyIPs()
+}
+
+// ReloadCA hot-reloads the signing Root CA pair inside the active proxy generation without
+// dropping existing listeners or connections.
+func (s *Server) ReloadCA(caDir string) error {
+	pair, err := LoadCA(caDir)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	gen := s.gen
+	running := s.running
+	if running && gen != nil && gen.leafCache != nil {
+		gen.leafCache.ReloadCA(pair)
+		s.restartRequired = false
+	}
+	s.mu.Unlock()
+	return nil
+}
+
+// SNICache returns a snapshot of non-expired cached SNI strategy entries from the active generation.
+func (s *Server) SNICache() []v1.ProxySNICacheEntry {
+	gen := s.activeGeneration()
+	if gen == nil || gen.sniStrategy == nil {
+		return []v1.ProxySNICacheEntry{}
+	}
+	return gen.sniStrategy.Snapshot()
+}
+
+func (s *Server) targetHTTPSPort(domain string) int {
+	if s.upstreamPort > 0 && s.upstreamPort != 443 {
+		return s.upstreamPort
+	}
+	if pr, ok := s.upstreamResolver.(UpstreamPortResolver); ok {
+		if p := pr.UpstreamPortForDomain(domain); p > 0 {
+			return p
+		}
+	}
+	return 443
 }
 
 func (s *Server) activeGeneration() *proxyGeneration {
@@ -430,6 +494,7 @@ func (s *Server) Status() v1.ProxyStatus {
 	cfg := s.cfg
 	started := s.startedAt
 	restartReq := s.restartRequired
+	httpErr := s.httpListenErr
 	allowCount := 0
 	if al := s.allowlistPtr.Load(); al != nil {
 		allowCount = al.Count()
@@ -447,6 +512,7 @@ func (s *Server) Status() v1.ProxyStatus {
 		Running:         running,
 		Listen:          cfg.Listen,
 		HTTPListen:      cfg.HTTPListen,
+		HTTPListenError: httpErr,
 		SNIMode:         cfg.SNIMode,
 		AllowAll:        cfg.AllowAll,
 		AllowedCount:    allowCount,

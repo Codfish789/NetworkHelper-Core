@@ -35,7 +35,7 @@ func TestOptimizedUpstreamsRetainsUpToFourVerifiedCandidates(t *testing.T) {
 		},
 	}
 
-	got := optimizedUpstreamsFromResults(results)["checkout.steampowered.com"]
+	got := optimizedUpstreamsFromResults(results, true, nil)["checkout.steampowered.com"]
 	want := []string{"23.1.1.1", "23.1.1.3", "23.1.1.4", "23.1.1.2"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("optimizedUpstreamsFromResults = %v, want %v", got, want)

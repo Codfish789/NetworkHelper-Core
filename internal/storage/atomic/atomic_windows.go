@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -630,12 +631,23 @@ func verifyPrivateSecurityDescriptor(path string, sd *windows.SECURITY_DESCRIPTO
 	return nil
 }
 
+var hardenedPrivateDirs sync.Map // lowercased cleaned dir -> expected SDDL
+
 func ensurePrivateDirPlatform(dir string) error {
 	p, err := windows.UTF16PtrFromString(dir)
 	if err != nil {
 		return err
 	}
 	sddl := buildPrivateDirSDDL(dir, currentProcessUserSID(), resolveWindowsProgramData())
+	cacheKey := strings.ToLower(filepath.Clean(dir))
+	if cachedSDDL, ok := hardenedPrivateDirs.Load(cacheKey); ok && cachedSDDL == sddl {
+		if info, lerr := os.Lstat(dir); lerr == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+			if attrs, aerr := windows.GetFileAttributes(p); aerr == nil && attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT == 0 && attrs&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
+				return nil
+			}
+		}
+		hardenedPrivateDirs.Delete(cacheKey)
+	}
 	sd, serr := windows.SecurityDescriptorFromString(sddl)
 	if serr != nil {
 		return fmt.Errorf("build private dir SDDL: %w", serr)
@@ -729,6 +741,7 @@ func ensurePrivateDirPlatform(dir string) error {
 		return fmt.Errorf("enforce private DACL on directory %s: %w", dir, setErr)
 	}
 	runtime.KeepAlive(sd)
+	hardenedPrivateDirs.Store(cacheKey, sddl)
 	return nil
 }
 

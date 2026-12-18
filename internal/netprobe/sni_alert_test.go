@@ -100,8 +100,8 @@ func TestClassifyTLSErrorStrictSNIAlertsAndFastPathPromotion(t *testing.T) {
 	mu.Lock()
 	gotSNIs := append([]string(nil), seenSNIs...)
 	mu.Unlock()
-	if len(gotSNIs) != 2 || gotSNIs[0] != "edge-probe.invalid" || gotSNIs[1] != "checkout.steampowered.test" {
-		t.Fatalf("expected [edge-probe.invalid, realDomain] order skipping empty SNI, got %v", gotSNIs)
+	if len(gotSNIs) != 2 || !isRandomDecoySNI(gotSNIs[0]) || gotSNIs[1] != "checkout.steampowered.test" {
+		t.Fatalf("expected [edge-*.invalid, realDomain] order skipping empty SNI, got %v", gotSNIs)
 	}
 }
 
@@ -156,7 +156,7 @@ func TestMeasureThroughputWithSNIPromotesRealOnStrictSNIAlert(t *testing.T) {
 	mu.Lock()
 	gotSNIs := append([]string(nil), seenSNIs...)
 	mu.Unlock()
-	if len(gotSNIs) != 2 || gotSNIs[0] != "edge-probe.invalid" || gotSNIs[1] != "help.steampowered.test" {
+	if len(gotSNIs) != 2 || !isRandomDecoySNI(gotSNIs[0]) || gotSNIs[1] != "help.steampowered.test" {
 		t.Fatalf("expected throughput probe to promote real SNI directly after decoy alert, got %v", gotSNIs)
 	}
 }

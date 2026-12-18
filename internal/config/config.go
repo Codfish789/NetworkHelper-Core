@@ -33,6 +33,7 @@ const (
 	DefaultLoopbackIP       = "127.0.0.1"
 	DefaultProxyListen      = "127.0.0.1:443"
 	DefaultProxyHTTPListen  = "127.0.0.1:80"
+	DefaultDNSServerListen  = "127.0.0.1:53"
 	ProxyHTTPOff            = "off"
 	MinLocalSecretLen       = 16
 	MinExternalSecretLen    = 32
@@ -206,27 +207,32 @@ func Default() v1.Config {
 			LoopbackIP: DefaultLoopbackIP,
 			Tag:        DefaultHostsTag,
 			FlushDNS:   true,
-			FlushTimes: 3,
+			FlushTimes: 1,
 			Backup:     true,
 		},
 		Proxy: v1.ProxyConfig{
-			Enabled:        false,
-			Listen:         DefaultProxyListen,
-			HTTPListen:     DefaultProxyHTTPListen,
-			SNIMode:        "auto",
-			IdleTimeoutSec: 120,
-			MaxConnections: 256,
+			Enabled:                  false,
+			Listen:                   DefaultProxyListen,
+			HTTPListen:               DefaultProxyHTTPListen,
+			SNIMode:                  "auto",
+			IdleTimeoutSec:           120,
+			MaxConnections:           256,
+			ResponseHeaderTimeoutSec: 120,
+		},
+		DNSServer: v1.DNSServerConfig{
+			Enabled: false,
+			Listen:  DefaultDNSServerListen,
 		},
 		Scheduler: v1.SchedulerConfig{
 			RefreshIntervalSec: 1800,
-			HealthCheckSec:     120,
+			HealthCheckSec:     300,
 			RefreshOnStartup:   false,
 			AutoStart:          false,
 		},
 		IPAutoUpdate: v1.IPAutoUpdateConfig{
 			Enabled:               true,
-			IntervalSec:           3600,
-			AttemptsPerInterval:   3,
+			IntervalSec:           21600,
+			AttemptsPerInterval:   1,
 			RetryBackoffSec:       30,
 			RefreshCloudflarePool: true,
 			ProbeOnUpdate:         true,
@@ -393,7 +399,7 @@ func validateRaw(c v1.Config) error {
 		return fmt.Errorf("probe.reuseWithinMinutes must be between 0 and 10080")
 	}
 	if c.Probe.CloudflareCacheDays < 0 || c.Probe.CloudflareCacheDays > 365 {
-		return fmt.Errorf("probe.cloudflareCacheDays must be between 1 and 365")
+		return fmt.Errorf("probe.cloudflareCacheDays must be 0 (default 7) or between 1 and 365")
 	}
 	if err := ValidateSchedulerConfig(c.Scheduler, false); err != nil {
 		return err
@@ -433,7 +439,7 @@ func validateRaw(c v1.Config) error {
 		if o == "" {
 			continue
 		}
-		if o == "tauri://localhost" || o == "https://tauri.localhost" {
+		if o == "tauri://localhost" || o == "https://tauri.localhost" || o == "http://tauri.localhost" {
 			continue
 		}
 		if strings.ContainsAny(o, "* \t\r\n\x00") {
@@ -459,7 +465,7 @@ func validateRaw(c v1.Config) error {
 		if strings.ContainsAny(nss, "\r\n\x00") {
 			return fmt.Errorf("proxy.nssDataHome must not contain control characters")
 		}
-		if !filepath.IsAbs(nss) || strings.Contains(nss, "..") {
+		if !filepath.IsAbs(nss) || hasParentPathSegment(nss) {
 			return fmt.Errorf("proxy.nssDataHome %q must be an absolute path without parent traversal", nss)
 		}
 	}
@@ -552,7 +558,7 @@ func normalize(c *v1.Config) {
 	}
 	c.Proxy.SNIMode = strings.ToLower(strings.TrimSpace(c.Proxy.SNIMode))
 	switch c.Proxy.SNIMode {
-	case "auto", "real", "random", "empty":
+	case "auto", "real", "random", "empty", "fragment":
 	default:
 		c.Proxy.SNIMode = "auto"
 	}
@@ -568,6 +574,15 @@ func normalize(c *v1.Config) {
 		c.Proxy.MaxConnections = d.Proxy.MaxConnections
 	} else if c.Proxy.MaxConnections > 4096 {
 		c.Proxy.MaxConnections = 4096
+	}
+	if c.Proxy.ResponseHeaderTimeoutSec < 0 {
+		c.Proxy.ResponseHeaderTimeoutSec = d.Proxy.ResponseHeaderTimeoutSec
+	} else if c.Proxy.ResponseHeaderTimeoutSec > 3600 {
+		c.Proxy.ResponseHeaderTimeoutSec = 3600
+	}
+	c.DNSServer.Listen = strings.TrimSpace(c.DNSServer.Listen)
+	if c.DNSServer.Listen == "" {
+		c.DNSServer.Listen = d.DNSServer.Listen
 	}
 
 	seen := map[string]bool{}
@@ -692,6 +707,10 @@ func normalize(c *v1.Config) {
 		p.PreferFamily = "ipv4"
 	case "ipv6", "v6":
 		p.PreferFamily = "ipv6"
+	case "ipv4_only", "v4_only":
+		p.PreferFamily = "ipv4_only"
+	case "ipv6_only", "v6_only":
+		p.PreferFamily = "ipv6_only"
 	default:
 		p.PreferFamily = "dual"
 	}
@@ -937,6 +956,27 @@ func validateNormalized(c v1.Config) error {
 		}
 	}
 
+	// Validate optional loopback DNS server listen address
+	if c.DNSServer.Listen != "" {
+		dHost, dPortStr, derr := net.SplitHostPort(c.DNSServer.Listen)
+		if derr != nil {
+			return fmt.Errorf("invalid dnsServer.listen %q: %w", c.DNSServer.Listen, derr)
+		}
+		if _, derr := netguard.ParseValidPort(dPortStr, true); derr != nil {
+			return fmt.Errorf("invalid dnsServer.listen %q: %w", c.DNSServer.Listen, derr)
+		}
+		if !netguard.IsLoopbackHost(dHost) {
+			return fmt.Errorf("dnsServer.listen %q must bind a loopback address", c.DNSServer.Listen)
+		}
+		if c.DNSServer.Enabled {
+			if netguard.ListenAddrsCollide(c.DNSServer.Listen, c.Proxy.Listen) ||
+				(c.Proxy.HTTPListen != ProxyHTTPOff && netguard.ListenAddrsCollide(c.DNSServer.Listen, c.Proxy.HTTPListen)) ||
+				(c.Control.Listen != "" && c.Control.Listen != "off" && netguard.ListenAddrsCollide(c.DNSServer.Listen, c.Control.Listen)) {
+				return fmt.Errorf("dnsServer.listen %q collides with another configured listener", c.DNSServer.Listen)
+			}
+		}
+	}
+
 	// Validate control listen
 	if err := ValidateControlListen(c.Control.Listen, c.Control.AllowExternal, c.Proxy.Listen, c.Proxy.HTTPListen); err != nil {
 		return err
@@ -954,6 +994,15 @@ func stringSlicesEqual(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+func hasParentPathSegment(p string) bool {
+	for _, seg := range strings.FieldsFunc(p, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 func hasWindowsDrivePrefix(p string) bool {

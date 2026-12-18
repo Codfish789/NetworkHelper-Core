@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -13,11 +14,13 @@ import (
 )
 
 const (
-	maxSchedulerEvents      = 50
-	minSchedulerInterval    = config.MinSchedulerIntervalSec
-	maxSchedulerInterval    = config.MaxSchedulerIntervalSec
-	initialRecoveryCooldown = 5 * time.Minute
-	maxRecoveryCooldown     = 2 * time.Hour
+	maxSchedulerEvents            = 50
+	minSchedulerInterval          = config.MinSchedulerIntervalSec
+	maxSchedulerInterval          = config.MaxSchedulerIntervalSec
+	initialRecoveryCooldown       = 5 * time.Minute
+	maxRecoveryCooldown           = 2 * time.Hour
+	defaultHealthFailureThreshold = 2
+	backfillEveryHealthChecks     = 6
 )
 
 type recoveryBackoffState struct {
@@ -29,20 +32,21 @@ type recoveryBackoffState struct {
 type Scheduler struct {
 	daemon *Daemon
 
-	opMu             sync.Mutex
-	bg               bgLoop
-	mu               sync.Mutex
-	refreshSec       int
-	healthSec        int
-	refreshOnStartup bool
-	runCount         int64
-	healthCount      int64
-	lastRefreshAt    time.Time
-	nextRefreshAt    time.Time
-	lastHealthAt     time.Time
-	lastError        string
-	events           []v1.SchedulerEvent
-	recoveryBackoff  map[string]recoveryBackoffState
+	opMu                sync.Mutex
+	bg                  bgLoop
+	mu                  sync.Mutex
+	refreshSec          int
+	healthSec           int
+	refreshOnStartup    bool
+	runCount            int64
+	healthCount         int64
+	lastRefreshAt       time.Time
+	nextRefreshAt       time.Time
+	lastHealthAt        time.Time
+	lastError           string
+	events              []v1.SchedulerEvent
+	recoveryBackoff     map[string]recoveryBackoffState
+	consecutiveFailures map[string]int
 
 	// Injectable hooks for deterministic unit tests (nil in production).
 	tickIntervalFn            func(sec int) time.Duration
@@ -52,13 +56,17 @@ type Scheduler struct {
 	nowFn                     func() time.Time
 	recoveryBaseCooldown      time.Duration
 	recoveryMaxCooldown       time.Duration
+	healthFailureThreshold    int
 	beforeNextRefreshUpdateFn func()
 	onLoopLifecycleFn         func() func()
 }
 
 // NewScheduler constructs a stopped Scheduler attached to daemon.
 func NewScheduler(d *Daemon) *Scheduler {
-	return &Scheduler{daemon: d}
+	return &Scheduler{
+		daemon:                 d,
+		healthFailureThreshold: defaultHealthFailureThreshold,
+	}
 }
 
 // Start begins dual-cycle background scheduling using cfg (with optional overrides).
@@ -90,6 +98,20 @@ func (s *Scheduler) Start(req v1.SchedulerStartRequest) (v1.SchedulerStatus, err
 		return s.Status(), v1.NewAPIError(v1.ErrCodeValidationFailed, err.Error(), false, nil)
 	}
 
+	if s.bg.isRunning() {
+		s.mu.Lock()
+		same := s.refreshSec == refreshSec && s.healthSec == healthSec && s.refreshOnStartup == onStartup
+		s.mu.Unlock()
+		hasOverride := req.RefreshIntervalSec != nil || req.HealthCheckSec != nil || req.RefreshOnStartup != nil
+		if !hasOverride || same {
+			return s.Status(), nil
+		}
+		s.stopLocked()
+	}
+	return s.startLocked(refreshSec, healthSec, onStartup, onStartup), nil
+}
+
+func (s *Scheduler) startLocked(refreshSec, healthSec int, onStartup, runStartupNow bool) v1.SchedulerStatus {
 	var st v1.SchedulerStatus
 	started := s.bg.start(func() {
 		s.mu.Lock()
@@ -97,8 +119,9 @@ func (s *Scheduler) Start(req v1.SchedulerStartRequest) (v1.SchedulerStatus, err
 		s.healthSec = healthSec
 		s.refreshOnStartup = onStartup
 		s.recoveryBackoff = nil
+		s.consecutiveFailures = nil
 		if refreshSec > 0 {
-			s.nextRefreshAt = time.Now().UTC().Add(time.Duration(refreshSec) * time.Second)
+			s.nextRefreshAt = s.nowUTC().Add(time.Duration(refreshSec) * time.Second)
 		} else {
 			s.nextRefreshAt = time.Time{}
 		}
@@ -106,10 +129,10 @@ func (s *Scheduler) Start(req v1.SchedulerStartRequest) (v1.SchedulerStatus, err
 		st = s.statusLocked(true)
 		s.mu.Unlock()
 	}, func(ctx context.Context) {
-		s.runLoop(ctx, refreshSec, healthSec, onStartup)
+		s.runLoop(ctx, refreshSec, healthSec, runStartupNow)
 	})
 	if !started {
-		return s.Status(), nil
+		return s.Status()
 	}
 
 	s.daemon.bus.Publish("scheduler.started", "", st)
@@ -118,14 +141,44 @@ func (s *Scheduler) Start(req v1.SchedulerStartRequest) (v1.SchedulerStatus, err
 		"healthCheckSec":     st.HealthCheckSec,
 		"refreshOnStartup":   st.RefreshOnStartup,
 	})
-	return st, nil
+	return st
+}
+
+// Reconfigure applies updated SchedulerConfig live without triggering an extra startup refresh.
+func (s *Scheduler) Reconfigure(sc v1.SchedulerConfig) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	wasRunning := s.bg.isRunning()
+	canRun := sc.RefreshIntervalSec > 0 || sc.HealthCheckSec > 0
+	if !wasRunning {
+		if sc.AutoStart && canRun {
+			s.startLocked(sc.RefreshIntervalSec, sc.HealthCheckSec, sc.RefreshOnStartup, false)
+		}
+		return
+	}
+	if !canRun {
+		s.stopLocked()
+		return
+	}
+	s.mu.Lock()
+	changed := s.refreshSec != sc.RefreshIntervalSec || s.healthSec != sc.HealthCheckSec || s.refreshOnStartup != sc.RefreshOnStartup
+	s.mu.Unlock()
+	if !changed {
+		return
+	}
+	s.stopLocked()
+	s.startLocked(sc.RefreshIntervalSec, sc.HealthCheckSec, sc.RefreshOnStartup, false)
 }
 
 // Stop halts the background scheduler cleanly without permitting overlapping restarts.
 func (s *Scheduler) Stop() v1.SchedulerStatus {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+	return s.stopLocked()
+}
 
+func (s *Scheduler) stopLocked() v1.SchedulerStatus {
 	var st v1.SchedulerStatus
 	stopped := s.bg.stop(defaultLoopStopTimeout, func() {
 		s.mu.Lock()
@@ -179,7 +232,7 @@ func (s *Scheduler) statusLocked(running bool) v1.SchedulerStatus {
 }
 
 func (s *Scheduler) recordLocked(kind, msg string) {
-	ev := v1.SchedulerEvent{Timestamp: time.Now().UTC(), Kind: kind, Message: msg}
+	ev := v1.SchedulerEvent{Timestamp: s.nowUTC(), Kind: kind, Message: msg}
 	s.events = append(s.events, ev)
 	if len(s.events) > maxSchedulerEvents {
 		s.events = s.events[len(s.events)-maxSchedulerEvents:]
@@ -246,12 +299,13 @@ func (s *Scheduler) runLoop(ctx context.Context, refreshSec, healthSec int, onSt
 			}
 			s.executeRefresh(ctx, "scheduled refresh", nil)
 			if refreshTicker != nil && refreshDur > 0 && ctx.Err() == nil && s.bg.isRunning() {
+				refreshTicker.Reset(refreshDur)
 				s.mu.Lock()
 				if s.beforeNextRefreshUpdateFn != nil {
 					s.beforeNextRefreshUpdateFn()
 				}
 				if ctx.Err() == nil && s.bg.isRunning() {
-					s.nextRefreshAt = time.Now().UTC().Add(refreshDur)
+					s.nextRefreshAt = s.nowUTC().Add(refreshDur)
 				}
 				s.mu.Unlock()
 			}
@@ -260,6 +314,9 @@ func (s *Scheduler) runLoop(ctx context.Context, refreshSec, healthSec int, onSt
 				return
 			}
 			s.executeHealth(ctx, refreshDur, refreshTicker)
+			if healthTicker != nil && healthDur > 0 && ctx.Err() == nil && s.bg.isRunning() {
+				healthTicker.Reset(healthDur)
+			}
 		}
 	}
 }
@@ -329,6 +386,10 @@ func (s *Scheduler) domainRuleMap() map[string]string {
 }
 
 func (s *Scheduler) executeRefresh(ctx context.Context, reason string, ruleIDs []string) {
+	s.executeRefreshWithOptions(ctx, reason, ruleIDs, nil)
+}
+
+func (s *Scheduler) executeRefreshWithOptions(ctx context.Context, reason string, ruleIDs []string, unhealthyDomains map[string]bool) {
 	start := time.Now()
 	var (
 		outcome v1.ApplyOutcome
@@ -339,11 +400,26 @@ func (s *Scheduler) executeRefresh(ctx context.Context, reason string, ruleIDs [
 	} else if s.refreshFn != nil {
 		outcome, err = s.refreshFn(ctx, reason)
 	} else {
-		outcome, err = s.daemon.DirectApply(ctx, v1.ProbeJobRequest{
+		fresh := true
+		if reason == "startup refresh" && s.daemon.isRestoreOnStartup() {
+			fresh = false
+		}
+		opts := applyOptions{
+			background:       true,
+			preserveHealthy:  reason == "health recovery" || reason == "missing-rule backfill",
+			unhealthyDomains: unhealthyDomains,
+		}
+		if reason == "missing-rule backfill" {
+			fresh = false
+		}
+		outcome, err = s.daemon.directApplyWithOptions(ctx, v1.ProbeJobRequest{
 			RuleIDs: append([]string(nil), ruleIDs...),
-			Fresh:   true,
+			Fresh:   fresh,
 			Source:  "scheduler",
-		}, nil)
+		}, opts, nil)
+	}
+	if err != nil && errors.Is(err, context.Canceled) && ctx.Err() != nil {
+		return
 	}
 	label := reason
 	if len(ruleIDs) > 0 {
@@ -361,6 +437,7 @@ func (s *Scheduler) executeRefresh(ctx context.Context, reason string, ruleIDs [
 		s.lastError = ""
 		if len(ruleIDs) == 0 && outcome.Success && reason != "health recovery" {
 			s.recoveryBackoff = nil
+			s.consecutiveFailures = nil
 		}
 		s.recordLocked("refresh", fmt.Sprintf("%s applied %d entries (flush=%s)", label, outcome.EntryCount, outcome.Flush.Status))
 	}
@@ -398,6 +475,9 @@ func (s *Scheduler) executeHealth(ctx context.Context, refreshDur time.Duration,
 		rep, err = s.daemon.RunHealthCheck(ctx, nil)
 	}
 	if err != nil {
+		if errors.Is(err, context.Canceled) && ctx.Err() != nil {
+			return
+		}
 		running := s.bg.isRunning()
 		s.mu.Lock()
 		s.lastHealthAt = s.nowUTC()
@@ -414,11 +494,14 @@ func (s *Scheduler) executeHealth(ctx context.Context, refreshDur time.Duration,
 		s.mu.Lock()
 		s.lastHealthAt = s.nowUTC()
 		s.healthCount++
+		hCount := s.healthCount
 		s.recoveryBackoff = nil
+		s.consecutiveFailures = nil
 		s.recordLocked("healthy", fmt.Sprintf("health check ok (%d/%d healthy)", rep.Healthy, rep.Total))
 		st := s.statusLocked(running)
 		s.mu.Unlock()
 		s.daemon.bus.Publish("scheduler.event", "", st)
+		s.maybeBackfillMissingRules(ctx, hCount)
 		return
 	}
 
@@ -437,6 +520,8 @@ func (s *Scheduler) executeHealth(ctx context.Context, refreshDur time.Duration,
 
 	healthyKeys := map[string]bool{}
 	unhealthyKeys := map[string]bool{}
+	unhealthyDomsByKey := map[string][]string{}
+	ignoredAllowlist := 0
 	var failSummaries []string
 	for _, it := range rep.Items {
 		rid := strings.TrimSpace(it.RuleID)
@@ -452,7 +537,14 @@ func (s *Scheduler) executeHealth(ctx context.Context, refreshDur time.Duration,
 			healthyKeys[key] = true
 			continue
 		}
+		if strings.TrimSpace(it.Error) == "domain not in active proxy allowlist" {
+			ignoredAllowlist++
+			continue
+		}
 		unhealthyKeys[key] = true
+		if normDom != "" {
+			unhealthyDomsByKey[key] = append(unhealthyDomsByKey[key], normDom)
+		}
 		if len(failSummaries) < 5 {
 			errMsg := strings.TrimSpace(it.Error)
 			if errMsg == "" {
@@ -462,8 +554,25 @@ func (s *Scheduler) executeHealth(ctx context.Context, refreshDur time.Duration,
 		}
 	}
 	// If rep.Unhealthy > 0 with an empty Items slice (synthetic report), treat as unmapped full recovery.
-	if len(unhealthyKeys) == 0 {
+	if len(unhealthyKeys) == 0 && len(rep.Items) == 0 {
 		unhealthyKeys["dom:*"] = true
+	}
+	if len(unhealthyKeys) == 0 {
+		running := s.bg.isRunning()
+		s.mu.Lock()
+		s.lastHealthAt = s.nowUTC()
+		s.healthCount++
+		hCount := s.healthCount
+		for k := range healthyKeys {
+			delete(s.recoveryBackoff, k)
+			delete(s.consecutiveFailures, k)
+		}
+		s.recordLocked("healthy", fmt.Sprintf("health check ok (%d/%d healthy, %d outside allowlist)", rep.Healthy, rep.Total, ignoredAllowlist))
+		st := s.statusLocked(running)
+		s.mu.Unlock()
+		s.daemon.bus.Publish("scheduler.event", "", st)
+		s.maybeBackfillMissingRules(ctx, hCount)
+		return
 	}
 
 	sortedUnhealthy := make([]string, 0, len(unhealthyKeys))
@@ -477,10 +586,19 @@ func (s *Scheduler) executeHealth(ctx context.Context, refreshDur time.Duration,
 	now := s.nowUTC()
 	s.lastHealthAt = now
 	s.healthCount++
+	hCount := s.healthCount
 	for k := range healthyKeys {
 		if !unhealthyKeys[k] {
 			delete(s.recoveryBackoff, k)
+			delete(s.consecutiveFailures, k)
 		}
+	}
+	if s.consecutiveFailures == nil {
+		s.consecutiveFailures = make(map[string]int, len(sortedUnhealthy))
+	}
+	threshold := s.healthFailureThreshold
+	if threshold <= 0 {
+		threshold = defaultHealthFailureThreshold
 	}
 
 	var (
@@ -488,12 +606,19 @@ func (s *Scheduler) executeHealth(ctx context.Context, refreshDur time.Duration,
 		dueRuleIDs     []string
 		dueHasUnmapped bool
 		cooledDown     int
+		belowThreshold int
 	)
 	for _, k := range sortedUnhealthy {
 		if st, ok := s.recoveryBackoff[k]; ok && now.Before(st.nextAfter) {
 			cooledDown++
 			continue
 		}
+		s.consecutiveFailures[k]++
+		if s.consecutiveFailures[k] < threshold {
+			belowThreshold++
+			continue
+		}
+		s.consecutiveFailures[k] = 0
 		dueKeys = append(dueKeys, k)
 		if strings.HasPrefix(k, "dom:") {
 			dueHasUnmapped = true
@@ -503,18 +628,27 @@ func (s *Scheduler) executeHealth(ctx context.Context, refreshDur time.Duration,
 	}
 
 	if len(dueKeys) == 0 {
-		cooldownMsg := fmt.Sprintf("health check detected %d/%d unhealthy entries (all %d in recovery cooldown; skipping)", rep.Unhealthy, rep.Total, cooledDown)
-		if len(s.events) == 0 || s.events[len(s.events)-1].Message != cooldownMsg {
-			s.recordLocked("unhealthy", cooldownMsg)
+		var skipMsg string
+		if belowThreshold > 0 && cooledDown == 0 {
+			skipMsg = fmt.Sprintf("health check detected %d/%d unhealthy entries (%d awaiting consecutive-failure threshold=%d; deferring recovery)", rep.Unhealthy, rep.Total, belowThreshold, threshold)
+		} else if belowThreshold > 0 {
+			skipMsg = fmt.Sprintf("health check detected %d/%d unhealthy entries (%d in recovery cooldown, %d awaiting threshold=%d; skipping)", rep.Unhealthy, rep.Total, cooledDown, belowThreshold, threshold)
+		} else {
+			skipMsg = fmt.Sprintf("health check detected %d/%d unhealthy entries (all %d in recovery cooldown; skipping)", rep.Unhealthy, rep.Total, cooledDown)
+		}
+		if len(s.events) == 0 || s.events[len(s.events)-1].Message != skipMsg {
+			s.recordLocked("unhealthy", skipMsg)
 		}
 		st := s.statusLocked(running)
 		s.mu.Unlock()
 		s.daemon.bus.Publish("scheduler.event", "", st)
-		s.daemon.logs.Debug("scheduler", cooldownMsg, map[string]any{
-			"unhealthy":  rep.Unhealthy,
-			"total":      rep.Total,
-			"cooledDown": cooledDown,
+		s.daemon.logs.Debug("scheduler", skipMsg, map[string]any{
+			"unhealthy":      rep.Unhealthy,
+			"total":          rep.Total,
+			"cooledDown":     cooledDown,
+			"belowThreshold": belowThreshold,
 		})
+		s.maybeBackfillMissingRules(ctx, hCount)
 		return
 	}
 
@@ -561,7 +695,13 @@ func (s *Scheduler) executeHealth(ctx context.Context, refreshDur time.Duration,
 	}
 	s.daemon.logs.Warn("scheduler", fmt.Sprintf("Health check %s", triggerMsg), warnFields)
 
-	s.executeRefresh(ctx, "health recovery", targetRuleIDs)
+	dueUnhealthyDomains := make(map[string]bool)
+	for _, k := range dueKeys {
+		for _, dom := range unhealthyDomsByKey[k] {
+			dueUnhealthyDomains[dom] = true
+		}
+	}
+	s.executeRefreshWithOptions(ctx, "health recovery", targetRuleIDs, dueUnhealthyDomains)
 	// Only reset the full periodic refresh schedule when a full recovery ran; targeted subset
 	// recoveries must not indefinitely postpone daily full re-probing of remaining/no_candidate rules.
 	if len(targetRuleIDs) == 0 && refreshTicker != nil && refreshDur > 0 && ctx.Err() == nil && s.bg.isRunning() {
@@ -575,4 +715,69 @@ func (s *Scheduler) executeHealth(ctx context.Context, refreshDur time.Duration,
 		}
 		s.mu.Unlock()
 	}
+	s.maybeBackfillMissingRules(ctx, hCount)
+}
+
+func (s *Scheduler) maybeBackfillMissingRules(ctx context.Context, healthCount int64) {
+	if healthCount <= 0 || healthCount%backfillEveryHealthChecks != 0 || ctx.Err() != nil {
+		return
+	}
+	if s.healthFn != nil || s.refreshFn != nil || s.refreshRulesFn != nil || s.daemon == nil {
+		return
+	}
+	cfg, _ := s.daemon.cfgStore.Snapshot()
+	mode := config.EffectiveMode(cfg.Modes)
+	if mode == "disabled" {
+		return
+	}
+	if cfg.Modes.SNIGuard && !s.daemon.proxySrv.Status().Running {
+		return
+	}
+	hs := s.daemon.hostsMgr.Inspect(cfg.Hosts)
+	if hs.EntryCount == 0 {
+		return
+	}
+	activeDomains := make(map[string]bool, len(hs.Entries))
+	for _, e := range hs.Entries {
+		activeDomains[strings.ToLower(strings.TrimSpace(e.Domain))] = true
+	}
+	allRules, _, _ := s.daemon.ruleStore.Snapshot()
+	cached := s.daemon.cachedResultsByRuleID()
+	now := s.nowUTC()
+	var missingIDs []string
+	s.mu.Lock()
+	for _, r := range allRules {
+		if !r.Enabled {
+			continue
+		}
+		if st, ok := s.recoveryBackoff[r.ID]; ok && now.Before(st.nextAfter) {
+			continue
+		}
+		prev, hasPrev := cached[r.ID]
+		if !hasPrev || (prev.Status != "ok" && prev.Status != "reused") || prev.SNIBlocked {
+			continue
+		}
+		hasMissing := false
+		for _, sel := range prev.Selections {
+			if sel.IPv4 == "" && sel.IPv6 == "" {
+				continue
+			}
+			if !activeDomains[strings.ToLower(strings.TrimSpace(sel.Domain))] {
+				hasMissing = true
+				break
+			}
+		}
+		if hasMissing {
+			missingIDs = append(missingIDs, r.ID)
+		}
+	}
+	s.mu.Unlock()
+	if len(missingIDs) == 0 {
+		return
+	}
+	sort.Strings(missingIDs)
+	s.daemon.logs.Info("scheduler", fmt.Sprintf("Backfilling %d enabled rule(s) missing from active hosts", len(missingIDs)), map[string]any{
+		"ruleIds": strings.Join(missingIDs, ","),
+	})
+	s.executeRefreshWithOptions(ctx, "missing-rule backfill", missingIDs, nil)
 }

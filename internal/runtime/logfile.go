@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -271,6 +272,48 @@ func (r *rotatingLogFile) Status() (path string, size int64, lastErr string) {
 		}
 	}
 	return r.path, size, r.lastError
+}
+
+const maxLogDownloadBytes int64 = 16 << 20
+
+func isValidLogFileName(name string) bool {
+	if name == defaultLogFileName {
+		return true
+	}
+	prefix := defaultLogFileName + "."
+	if !strings.HasPrefix(name, prefix) {
+		return false
+	}
+	suffix := strings.TrimPrefix(name, prefix)
+	if suffix == "" || strings.ContainsAny(suffix, "+- ") {
+		return false
+	}
+	n, err := strconv.Atoi(suffix)
+	return err == nil && n >= 1 && n <= maxRotatingBackupsHardCap && strconv.Itoa(n) == suffix
+}
+
+func (r *rotatingLogFile) ReadFile(name string) (string, []byte, error) {
+	if r == nil || r.dir == "" {
+		return "", nil, os.ErrNotExist
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = defaultLogFileName
+	}
+	if !isValidLogFileName(name) {
+		return "", nil, fmt.Errorf("invalid log file name %q", name)
+	}
+	r.mu.Lock()
+	target := filepath.Join(r.dir, name)
+	if r.file != nil && name == defaultLogFileName {
+		_ = r.file.Sync()
+	}
+	r.mu.Unlock()
+	raw, err := atomicfs.ReadBoundedRegularFile(target, maxLogDownloadBytes)
+	if err != nil {
+		return "", nil, err
+	}
+	return name, raw, nil
 }
 
 func (r *rotatingLogFile) Close() error {

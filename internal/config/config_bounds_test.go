@@ -79,16 +79,16 @@ func TestIntervalAndProbeBounds(t *testing.T) {
 		}
 	}
 
-	// IPAutoUpdate.IntervalSec: 0 (defaults to 3600) or [60, 604800].
-	for _, valid := range []int{0, 60, 3600, 604800} {
+	// IPAutoUpdate.IntervalSec: 0 (defaults to 21600) or [60, 604800].
+	for _, valid := range []int{0, 60, 3600, 21600, 604800} {
 		cfg := Default()
 		cfg.IPAutoUpdate.IntervalSec = valid
 		p, err := Prepare(cfg)
 		if err != nil {
 			t.Fatalf("expected ipAutoUpdate.intervalSec=%d to be valid, got %v", valid, err)
 		}
-		if valid == 0 && p.IPAutoUpdate.IntervalSec != 3600 {
-			t.Fatalf("expected intervalSec=0 to normalize to 3600, got %d", p.IPAutoUpdate.IntervalSec)
+		if valid == 0 && p.IPAutoUpdate.IntervalSec != 21600 {
+			t.Fatalf("expected intervalSec=0 to normalize to 21600, got %d", p.IPAutoUpdate.IntervalSec)
 		}
 	}
 	for _, invalid := range []int{-1, 1, 59, 604801, overflowSec} {

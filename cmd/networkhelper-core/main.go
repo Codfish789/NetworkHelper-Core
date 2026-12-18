@@ -73,7 +73,23 @@ func defaultDataDir() string {
 	return filepath.Join(".", "data")
 }
 
+func closeDaemonBounded(d *coreruntime.Daemon) {
+	if d == nil {
+		return
+	}
+	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = d.Close(shutCtx)
+}
+
 func runServe(args []string) int {
+	if handled, code := maybeRunWindowsService(args); handled {
+		return code
+	}
+	return runServeWithContext(context.Background(), args)
+}
+
+func runServeWithContext(parentCtx context.Context, args []string) int {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	dataDir := fs.String("data-dir", defaultDataDir(), "runtime data directory")
 	ctrlListen := fs.String("control-listen", "", "control HTTP listen address")
@@ -148,6 +164,14 @@ func runServe(args []string) int {
 	if preListen == "" {
 		preListen = preCfg.Control.Listen
 	}
+	preIPC := strings.TrimSpace(*ctrlIPC)
+	if preIPC == "" {
+		preIPC = strings.TrimSpace(preCfg.Control.IPCPath)
+	}
+	if (preListen == "" || preListen == "off") && preIPC == "" {
+		fmt.Fprintln(os.Stderr, "at least one control listener (--control-listen or --control-ipc) must be enabled")
+		return 2
+	}
 	if err := config.ValidateControlListen(preListen, preCfg.Control.AllowExternal, preCfg.Proxy.Listen, preCfg.Proxy.HTTPListen); err != nil {
 		fmt.Fprintf(os.Stderr, "invalid control listener configuration: %v\n", err)
 		return 2
@@ -165,7 +189,7 @@ func runServe(args []string) int {
 	}
 	defer guard.Release()
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(parentCtx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	ipcAddr := strings.TrimSpace(*ctrlIPC)
@@ -197,7 +221,7 @@ func runServe(args []string) int {
 	// Validate final effective control listen address (including --control-listen overrides).
 	if err := config.ValidateControlListen(listenAddr, cfg.Control.AllowExternal, cfg.Proxy.Listen, cfg.Proxy.HTTPListen); err != nil {
 		fmt.Fprintf(os.Stderr, "invalid control listener configuration: %v\n", err)
-		_ = d.Close(context.Background())
+		closeDaemonBounded(d)
 		return 2
 	}
 
@@ -205,7 +229,7 @@ func runServe(args []string) int {
 	secret, secretSource, serr := resolveSecret(fileSecret, os.Getenv("NETWORKHELPER_SECRET"), cfg.Control.Secret, *noSecret, isExternalBind)
 	if serr != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", serr)
-		_ = d.Close(context.Background())
+		closeDaemonBounded(d)
 		return 2
 	}
 	var ephemeralSecretPath string
@@ -215,7 +239,7 @@ func runServe(args []string) int {
 		ephemeralSecretPath = filepath.Join(absDir, "control.secret")
 		if werr := atomic.WritePrivateFile(ephemeralSecretPath, []byte(secret+"\n")); werr != nil {
 			fmt.Fprintf(os.Stderr, "write control.secret: %v\n", werr)
-			_ = d.Close(context.Background())
+			closeDaemonBounded(d)
 			return 1
 		}
 		defer os.Remove(ephemeralSecretPath)
@@ -227,7 +251,7 @@ func runServe(args []string) int {
 		tcpLn, err = net.Listen("tcp", listenAddr)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "listen control HTTP %s: %v\n", listenAddr, err)
-			_ = d.Close(context.Background())
+			closeDaemonBounded(d)
 			return 1
 		}
 		defer tcpLn.Close()
@@ -238,7 +262,7 @@ func runServe(args []string) int {
 		ipcLn, err = platform.ListenIPC(ipcAddr)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "listen control IPC %s: %v\n", ipcAddr, err)
-			_ = d.Close(context.Background())
+			closeDaemonBounded(d)
 			return 1
 		}
 		defer ipcLn.Close()
@@ -246,7 +270,7 @@ func runServe(args []string) int {
 
 	if tcpLn == nil && ipcLn == nil {
 		fmt.Fprintln(os.Stderr, "at least one control listener (--control-listen or --control-ipc) must be enabled")
-		_ = d.Close(context.Background())
+		closeDaemonBounded(d)
 		return 2
 	}
 
@@ -346,7 +370,16 @@ func buildEndpointDescriptor(
 		"secretConfigured": secret != "",
 	}
 	if tcpLn != nil {
-		endpointInfo["httpUrl"] = "http://" + tcpLn.Addr().String()
+		addr := tcpLn.Addr().String()
+		if host, port, err := net.SplitHostPort(addr); err == nil {
+			switch host {
+			case "0.0.0.0", "":
+				addr = net.JoinHostPort("127.0.0.1", port)
+			case "::":
+				addr = net.JoinHostPort("::1", port)
+			}
+		}
+		endpointInfo["httpUrl"] = "http://" + addr
 	}
 	if ipcLn != nil {
 		endpointInfo["ipcPath"] = ipcAddr
@@ -417,9 +450,16 @@ func runConfigCheck(args []string) int {
 	}
 	loc := i18n.Resolve("", *langFlag, "")
 	cfgPath := filepath.Join(*dataDir, "config.yaml")
-	if _, err := config.LoadFile(cfgPath); err != nil {
+	cfg, err := config.LoadFile(cfgPath)
+	if err != nil {
 		fmt.Fprintln(os.Stderr, i18n.T(loc, "cli.config_invalid", cfgPath, err))
 		return 1
+	}
+	if isExternalControlBind(cfg.Control.Listen, cfg.Control.AllowExternal) {
+		if _, _, serr := resolveSecret("", os.Getenv("NETWORKHELPER_SECRET"), cfg.Control.Secret, false, true); serr != nil {
+			fmt.Fprintln(os.Stderr, i18n.T(loc, "cli.config_invalid", cfgPath, serr))
+			return 1
+		}
 	}
 	fmt.Println(i18n.T(loc, "cli.config_ok", cfgPath))
 	return 0

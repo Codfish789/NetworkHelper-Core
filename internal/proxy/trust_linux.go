@@ -34,6 +34,10 @@ var nssDBFileNames = []string{
 
 func linuxAnchorPath() (anchorPath, updateBin, updateName string) {
 	if p, err := platform.ResolveSystemBinary("update-ca-certificates"); err == nil {
+		// openSUSE / SLES store trust anchors in /etc/pki/trust/anchors/ with update-ca-certificates.
+		if info, err := os.Stat("/etc/pki/trust/anchors"); err == nil && info.IsDir() {
+			return "/etc/pki/trust/anchors/networkhelper-ca.pem", p, "update-ca-certificates"
+		}
 		return "/usr/local/share/ca-certificates/networkhelper-ca.crt", p, "update-ca-certificates"
 	}
 	if p, err := platform.ResolveSystemBinary("update-ca-trust"); err == nil {
@@ -443,6 +447,8 @@ func platformInstallNSSTrust(ctx context.Context, pair *CAPair, cfg v1.ProxyConf
 		defer func() { _ = os.Remove(tmpPath) }()
 		certInputPath = tmpPath
 	}
+	// Remove any pre-existing certificate under nssNickname so repeated installs do not leave duplicates.
+	_, _ = runCertutilForNSSDir(ctx, certutilBin, target, "-d", "sql:"+target.dir, "-D", "-n", nssNickname)
 	out, rerr := runCertutilForNSSDir(ctx, certutilBin, target, "-d", "sql:"+target.dir, "-A", "-t", "C,,", "-n", nssNickname, "-i", certInputPath)
 	if rerr != nil {
 		return fmt.Errorf("certutil install failed: %w (%s)", rerr, strings.TrimSpace(out))

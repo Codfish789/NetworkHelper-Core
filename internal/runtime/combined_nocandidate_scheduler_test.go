@@ -206,6 +206,7 @@ func TestSchedulerTargetedRecoveryAndExponentialBackoff(t *testing.T) {
 	s.nowFn = func() time.Time { return now }
 	s.recoveryBaseCooldown = 5 * time.Minute
 	s.recoveryMaxCooldown = 20 * time.Minute
+	s.healthFailureThreshold = 1
 
 	initialNext := now.Add(24 * time.Hour)
 	s.mu.Lock()

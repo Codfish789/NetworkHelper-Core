@@ -17,10 +17,18 @@ func TestBuildAndParseResponse(t *testing.T) {
 	}
 
 	// Build a synthetic response with a compressed pointer (0xC00C) and an A + AAAA answer.
-	pkt := make([]byte, len(q))
-	copy(pkt, q)
+	if binary.BigEndian.Uint16(q[10:12]) != 1 {
+		t.Fatalf("expected EDNS0 ARCOUNT=1 in BuildQuery")
+	}
+	pq, err := ParseQuery(q)
+	if err != nil {
+		t.Fatalf("ParseQuery failed: %v", err)
+	}
+	pkt := make([]byte, pq.QuestionEndOff)
+	copy(pkt, q[:pq.QuestionEndOff])
 	binary.BigEndian.PutUint16(pkt[2:4], 0x8180) // QR=1, RD=1, RA=1
 	binary.BigEndian.PutUint16(pkt[6:8], 2)      // ANCOUNT=2
+	binary.BigEndian.PutUint16(pkt[10:12], 0)    // ARCOUNT=0
 
 	// Answer 1: A -> 23.45.67.89, TTL=120
 	pkt = append(pkt, 0xC0, 0x0C)
@@ -136,8 +144,13 @@ func TestParseResponseEnforcesRFC1035LimitsAndQuestionFields(t *testing.T) {
 	}
 
 	// 5b. Answer name pointer pointing to offset 0x0000 (inside header).
-	hdrAPtr := append([]byte(nil), respPkt...)
-	binary.BigEndian.PutUint16(hdrAPtr[6:8], 1) // ANCOUNT=1
+	pq2, err := ParseQuery(q)
+	if err != nil {
+		t.Fatalf("ParseQuery: %v", err)
+	}
+	hdrAPtr := append([]byte(nil), respPkt[:pq2.QuestionEndOff]...)
+	binary.BigEndian.PutUint16(hdrAPtr[6:8], 1)   // ANCOUNT=1
+	binary.BigEndian.PutUint16(hdrAPtr[10:12], 0) // ARCOUNT=0
 	hdrAPtr = append(hdrAPtr, 0xC0, 0x00, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4)
 	if _, err := ParseResponse(hdrAPtr, 0x2222); !errors.Is(err, ErrMalformedPacket) {
 		t.Fatalf("expected answer compression pointer into DNS header to return ErrMalformedPacket, got %v", err)

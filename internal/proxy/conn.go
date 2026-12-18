@@ -2,11 +2,14 @@ package proxy
 
 import (
 	"bufio"
+	"crypto/rand"
 	"io"
 	"net"
 	"sync"
 	"time"
 )
+
+const halfCloseDrainTimeout = 2 * time.Second
 
 func bidirectionalCopy(a, b net.Conn) {
 	var wg sync.WaitGroup
@@ -17,11 +20,100 @@ func bidirectionalCopy(a, b net.Conn) {
 		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		}
+		// Bound half-open peer drain so leaked sockets exit promptly once one direction ends.
+		dl := time.Now().Add(halfCloseDrainTimeout)
+		_ = dst.SetReadDeadline(dl)
+		_ = src.SetWriteDeadline(dl)
 	}
 	go copyOne(a, b)
 	go copyOne(b, a)
 	wg.Wait()
 }
+
+// fragmentingConn splits the very first outgoing Write (the TLS ClientHello record) into two
+// TCP writes at a randomized offset inside [5, 20] bytes to disrupt simple single-packet SNI DPI.
+type fragmentingConn struct {
+	net.Conn
+	mu   sync.Mutex
+	done bool
+}
+
+func (f *fragmentingConn) Write(p []byte) (int, error) {
+	f.mu.Lock()
+	alreadyDone := f.done
+	if !alreadyDone {
+		f.done = true
+	}
+	f.mu.Unlock()
+	if alreadyDone || len(p) <= 6 {
+		return f.Conn.Write(p)
+	}
+	if tc, ok := f.Conn.(interface{ SetNoDelay(bool) error }); ok {
+		_ = tc.SetNoDelay(true)
+	}
+	var rb [1]byte
+	_, _ = rand.Read(rb[:])
+	split := 5 + int(rb[0])%16 // [5, 20]
+	if split >= len(p) {
+		split = len(p) / 2
+	}
+	if split < 1 {
+		split = 1
+	}
+	n1, err := f.Conn.Write(p[:split])
+	if err != nil || n1 < split {
+		return n1, err
+	}
+	n2, err := f.Conn.Write(p[split:])
+	return n1 + n2, err
+}
+
+// singleConnListener hands a single accepted net.Conn to an http.Server (used for ALPN h2).
+type singleConnListener struct {
+	mu     sync.Mutex
+	conn   net.Conn
+	addr   net.Addr
+	closed bool
+	done   chan struct{}
+}
+
+func newSingleConnListener(c net.Conn) *singleConnListener {
+	return &singleConnListener{
+		conn: c,
+		addr: c.LocalAddr(),
+		done: make(chan struct{}),
+	}
+}
+
+func (l *singleConnListener) Accept() (net.Conn, error) {
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return nil, net.ErrClosed
+	}
+	if l.conn != nil {
+		c := l.conn
+		l.conn = nil
+		l.mu.Unlock()
+		return c, nil
+	}
+	done := l.done
+	l.mu.Unlock()
+	<-done
+	return nil, net.ErrClosed
+}
+
+func (l *singleConnListener) Close() error {
+	l.mu.Lock()
+	if !l.closed {
+		l.closed = true
+		close(l.done)
+	}
+	l.mu.Unlock()
+	return nil
+}
+
+func (l *singleConnListener) Addr() net.Addr { return l.addr }
 
 type prefixConn struct {
 	net.Conn

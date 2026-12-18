@@ -10,7 +10,11 @@ import (
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
 )
 
-const maxJobHistory = 32
+const (
+	maxJobHistory   = 32
+	maxRequestIDLen = 128
+	maxJobSourceLen = 64
+)
 
 // JobReporter lets a running worker emit structured progress updates.
 type JobReporter interface {
@@ -62,6 +66,12 @@ func (m *JobManager) Start(
 	worker func(ctx context.Context, rep JobReporter) (any, error),
 ) (v1.JobSnapshot, error) {
 	m.mu.Lock()
+	if len(requestID) > maxRequestIDLen {
+		requestID = requestID[:maxRequestIDLen]
+	}
+	if len(source) > maxJobSourceLen {
+		source = source[:maxJobSourceLen]
+	}
 	if requestID != "" {
 		if existing, ok := m.byReqID[requestID]; ok {
 			if existing.fingerprint != fingerprint {
@@ -319,7 +329,7 @@ func isTerminalJobStatus(st v1.JobStatus) bool {
 
 func (r *jobReporter) Progress(phase string, done, total int, message string) {
 	r.mgr.mu.Lock()
-	if isTerminalJobStatus(r.rec.snap.Status) {
+	if isTerminalJobStatus(r.rec.snap.Status) || r.rec.snap.Status == v1.JobCanceling {
 		r.mgr.mu.Unlock()
 		return
 	}

@@ -35,13 +35,14 @@ const (
 )
 
 type cdnProviderSpec struct {
-	id            string
-	name          string
-	defaultSource string
-	acceptHeader  string
-	cidrs         []string
-	prefixes      []netip.Prefix
-	builtinIPs    []string
+	id                string
+	name              string
+	defaultSource     string
+	defaultIPv6Source string
+	acceptHeader      string
+	cidrs             []string
+	prefixes          []netip.Prefix
+	builtinIPs        []string
 }
 
 type cdnProviderRuntime struct {
@@ -67,11 +68,12 @@ var cdnProviderOrder = []string{
 
 var cdnProviders = []*cdnProviderSpec{
 	{
-		id:            CDNProviderCloudflare,
-		name:          "Cloudflare",
-		defaultSource: "https://www.cloudflare.com/ips-v4",
-		cidrs:         cloudflareOfficialCIDRs,
-		builtinIPs:    builtinCloudflarePool,
+		id:                CDNProviderCloudflare,
+		name:              "Cloudflare",
+		defaultSource:     "https://www.cloudflare.com/ips-v4",
+		defaultIPv6Source: "https://www.cloudflare.com/ips-v6",
+		cidrs:             cloudflareOfficialCIDRs,
+		builtinIPs:        builtinCloudflarePool,
 	},
 	{
 		id:            CDNProviderFastly,
@@ -105,13 +107,15 @@ var cdnProviders = []*cdnProviderSpec{
 			"151.101.1.69", "151.101.65.69", "151.101.129.69", "151.101.193.69",
 			"151.101.1.140", "151.101.65.140", "151.101.129.140", "151.101.193.140",
 			"199.232.69.194", "199.232.193.194", "146.75.33.194", "146.75.77.194",
+			"2a04:4e42::323", "2a04:4e42:200::323",
 		},
 	},
 	{
-		id:            CDNProviderCloudFront,
-		name:          "AWS CloudFront",
-		defaultSource: "https://d7uri8nf7uskq.cloudfront.net/tools/list-cloudfront-ips",
-		acceptHeader:  "application/json",
+		id:                CDNProviderCloudFront,
+		name:              "AWS CloudFront",
+		defaultSource:     "https://d7uri8nf7uskq.cloudfront.net/tools/list-cloudfront-ips",
+		defaultIPv6Source: "https://ip-ranges.amazonaws.com/ip-ranges.json",
+		acceptHeader:      "application/json",
 		cidrs: []string{
 			"13.32.0.0/15",
 			"13.35.0.0/16",
@@ -153,9 +157,10 @@ var cdnProviders = []*cdnProviderSpec{
 			"2600:9000::/28",
 		},
 		builtinIPs: []string{
-			"13.32.121.1", "13.35.93.1", "13.224.161.1", "18.65.25.1",
-			"18.160.18.1", "18.238.109.1", "52.84.150.1", "54.192.18.1",
-			"65.8.178.1", "99.84.208.1", "108.156.22.1", "143.204.101.1",
+			"13.32.121.17", "13.35.93.17", "13.224.161.17", "18.65.25.17",
+			"18.160.18.17", "18.238.109.17", "52.84.150.17", "54.192.18.17",
+			"65.8.178.17", "99.84.208.17", "108.156.22.17", "143.204.101.17",
+			"2600:9000:2000::17",
 		},
 	},
 	{
@@ -176,9 +181,9 @@ var cdnProviders = []*cdnProviderSpec{
 			"2a02:26f0::/32",
 		},
 		builtinIPs: []string{
-			"23.32.240.1", "23.48.200.1", "23.67.253.1", "23.192.228.1",
-			"23.212.250.1", "104.64.20.1", "104.86.110.1", "104.100.150.1",
-			"104.120.10.1", "184.25.56.1", "184.50.230.1", "184.85.100.1",
+			"23.32.240.17", "23.48.200.17", "23.67.253.17", "23.192.228.17",
+			"23.212.250.17", "104.64.20.17", "104.86.110.17", "104.100.150.17",
+			"104.120.10.17", "184.25.56.17", "184.50.230.17", "184.85.100.17",
 		},
 	},
 	{
@@ -193,9 +198,9 @@ var cdnProviders = []*cdnProviderSpec{
 			"2a03:90c0::/32",
 		},
 		builtinIPs: []string{
-			"92.223.64.1", "92.223.80.1", "92.223.96.1", "92.223.112.1",
-			"92.38.128.1", "92.38.144.1", "92.38.160.1", "92.38.176.1",
-			"95.85.92.1", "95.85.94.1",
+			"92.223.64.17", "92.223.80.17", "92.223.96.17", "92.223.112.17",
+			"92.38.128.17", "92.38.144.17", "92.38.160.17", "92.38.176.17",
+			"95.85.92.17", "95.85.94.17", "2a03:90c0:1::17",
 		},
 	},
 	{
@@ -212,9 +217,9 @@ var cdnProviders = []*cdnProviderSpec{
 			"2a0b:4d07::/32",
 		},
 		builtinIPs: []string{
-			"185.152.64.1", "185.152.65.1", "185.152.66.1", "185.152.67.1",
-			"185.172.148.1", "185.172.149.1", "185.172.150.1", "185.172.151.1",
-			"185.93.1.1", "185.93.2.1",
+			"185.152.64.17", "185.152.65.17", "185.152.66.17", "185.152.67.17",
+			"185.172.148.17", "185.172.149.17", "185.172.150.17", "185.172.151.17",
+			"185.93.1.17", "185.93.2.17", "2400:52e0:1::17",
 		},
 	},
 }
@@ -489,31 +494,43 @@ func parseSafePrefix(token string) (netip.Prefix, bool) {
 	return netip.PrefixFrom(addr, addr.BitLen()), true
 }
 
+func sortPrefixes(prefixes []netip.Prefix) []netip.Prefix {
+	if len(prefixes) <= 1 {
+		return prefixes
+	}
+	sort.Slice(prefixes, func(i, j int) bool {
+		return prefixes[i].Compare(prefixes[j]) < 0
+	})
+	return prefixes
+}
+
 func parsePrefixStrings(entries []string, maxIPs int) (ips []string, prefixes []netip.Prefix) {
 	if len(entries) == 0 {
 		return nil, nil
 	}
 	seenPref := make(map[netip.Prefix]bool, len(entries))
-	validTokens := make([]string, 0, len(entries))
 	for _, entry := range entries {
 		pref, ok := parseSafePrefix(entry)
-		if !ok {
+		if !ok || seenPref[pref] {
 			continue
 		}
-		if !seenPref[pref] {
-			seenPref[pref] = true
-			if len(prefixes) < maxLivePrefixesPerProvider {
-				prefixes = append(prefixes, pref)
-			}
-		}
-		if pref.IsSingleIP() {
-			validTokens = append(validTokens, pref.Addr().String())
-		} else {
-			validTokens = append(validTokens, pref.String())
-		}
+		seenPref[pref] = true
+		prefixes = append(prefixes, pref)
 	}
-	if len(validTokens) == 0 {
+	if len(prefixes) == 0 {
 		return nil, nil
+	}
+	sortPrefixes(prefixes)
+	if len(prefixes) > maxLivePrefixesPerProvider {
+		prefixes = prefixes[:maxLivePrefixesPerProvider]
+	}
+	validTokens := make([]string, len(prefixes))
+	for i, pref := range prefixes {
+		if pref.IsSingleIP() {
+			validTokens[i] = pref.Addr().String()
+		} else {
+			validTokens[i] = pref.String()
+		}
 	}
 	ips = sampleCIDRList(strings.Join(validTokens, "\n"), maxIPs)
 	return ips, prefixes
@@ -521,7 +538,6 @@ func parsePrefixStrings(entries []string, maxIPs int) (ips []string, prefixes []
 
 func parseTextPublicList(raw string, maxIPs int) (ips []string, prefixes []netip.Prefix) {
 	seenPref := make(map[netip.Prefix]bool)
-	validLines := make([]string, 0, 64)
 	sc := bufio.NewScanner(strings.NewReader(raw))
 	sc.Buffer(make([]byte, 0, 64*1024), maxCDNScannerLineBytes)
 	for sc.Scan() {
@@ -529,22 +545,25 @@ func parseTextPublicList(raw string, maxIPs int) (ips []string, prefixes []netip
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		if pref, ok := parseSafePrefix(line); ok {
-			if !seenPref[pref] {
-				seenPref[pref] = true
-				if len(prefixes) < maxLivePrefixesPerProvider {
-					prefixes = append(prefixes, pref)
-				}
-			}
-			if pref.IsSingleIP() {
-				validLines = append(validLines, pref.Addr().String())
-			} else {
-				validLines = append(validLines, pref.String())
-			}
+		if pref, ok := parseSafePrefix(line); ok && !seenPref[pref] {
+			seenPref[pref] = true
+			prefixes = append(prefixes, pref)
 		}
 	}
-	if err := sc.Err(); err != nil || len(validLines) == 0 {
+	if err := sc.Err(); err != nil || len(prefixes) == 0 {
 		return nil, nil
+	}
+	sortPrefixes(prefixes)
+	if len(prefixes) > maxLivePrefixesPerProvider {
+		prefixes = prefixes[:maxLivePrefixesPerProvider]
+	}
+	validLines := make([]string, len(prefixes))
+	for i, pref := range prefixes {
+		if pref.IsSingleIP() {
+			validLines[i] = pref.Addr().String()
+		} else {
+			validLines[i] = pref.String()
+		}
 	}
 	ips = sampleCIDRList(strings.Join(validLines, "\n"), maxIPs)
 	return ips, prefixes
@@ -782,6 +801,36 @@ func (p *CloudflarePool) resolveProviderPool(
 	raw, err := fetchBoundedText(ctx, src, maxCDNListBytes, spec.acceptHeader)
 	if err == nil {
 		parsedIPs, parsedPrefixes := parseProviderPublicList(pid, raw)
+		if spec.defaultIPv6Source != "" && src == spec.defaultSource && ctx.Err() == nil {
+			if rawV6, v6Err := fetchBoundedText(ctx, spec.defaultIPv6Source, maxCDNListBytes, spec.acceptHeader); v6Err == nil && strings.TrimSpace(rawV6) != "" {
+				if v6IPs, v6Prefs := parseProviderPublicList(pid, rawV6); len(v6IPs) > 0 {
+					mergedTokens := make([]string, 0, len(parsedPrefixes)+len(v6Prefs))
+					for _, pref := range parsedPrefixes {
+						mergedTokens = append(mergedTokens, pref.String())
+					}
+					for _, pref := range v6Prefs {
+						mergedTokens = append(mergedTokens, pref.String())
+					}
+					maxIPs := 32
+					if pid == CDNProviderBunny {
+						maxIPs = 64
+					}
+					if mIPs, mPrefs := parsePrefixStrings(mergedTokens, maxIPs); len(mIPs) > 0 {
+						parsedIPs = mIPs
+						parsedPrefixes = mPrefs
+						lines := make([]string, len(mPrefs))
+						for i, pref := range mPrefs {
+							if pref.IsSingleIP() {
+								lines[i] = pref.Addr().String()
+							} else {
+								lines[i] = pref.String()
+							}
+						}
+						raw = strings.Join(lines, "\n") + "\n"
+					}
+				}
+			}
+		}
 		if len(parsedIPs) > 0 {
 			if rt.invalidationEpoch.Load() != startEpoch {
 				return currentBase()
@@ -806,6 +855,9 @@ func (p *CloudflarePool) resolveProviderPool(
 			return parsedIPs
 		}
 		err = fmt.Errorf("remote %s list contained no valid IPs/CIDRs", pid)
+	}
+	if ctx.Err() != nil {
+		return currentBase()
 	}
 
 	// 3. Fallback gracefully to stale disk cache or built-in pool.

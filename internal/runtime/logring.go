@@ -208,10 +208,13 @@ type LogRing struct {
 	seq             int64
 	totalLogged     int64
 	entries         []v1.LogEntry
+	head            int
+	count           int
 	cap             int
 	cfg             v1.LoggingConfig
 	componentCounts map[string]int
 	bus             *EventBus
+	logBus          *EventBus
 	mirror          io.Writer
 	fileSink        *rotatingLogFile
 }
@@ -232,10 +235,11 @@ func NewLogRingWithFile(bus *EventBus, mirror io.Writer, logDir string, cfg v1.L
 	_, rank, _ := ParseLogLevel(norm.Level)
 	l := &LogRing{
 		cap:             defaultLogRingCap,
-		entries:         make([]v1.LogEntry, 0, defaultLogRingCap),
+		entries:         make([]v1.LogEntry, defaultLogRingCap),
 		cfg:             norm,
 		componentCounts: make(map[string]int),
 		bus:             bus,
+		logBus:          NewEventBus(),
 		mirror:          mirror,
 		fileSink:        newRotatingLogFile(logDir, norm),
 	}
@@ -269,7 +273,7 @@ func (l *LogRing) Status() v1.LoggingStatus {
 	}
 	l.mu.Lock()
 	cfg := l.cfg
-	ringCount := len(l.entries)
+	ringCount := l.count
 	ringCap := l.cap
 	totalLogged := l.totalLogged
 	comps := make([]string, 0, len(l.componentCounts))
@@ -308,7 +312,9 @@ func (l *LogRing) Clear() {
 		return
 	}
 	l.mu.Lock()
-	l.entries = l.entries[:0]
+	clear(l.entries)
+	l.head = 0
+	l.count = 0
 	clear(l.componentCounts)
 	bus := l.bus
 	l.mu.Unlock()
@@ -324,11 +330,44 @@ func (l *LogRing) Close() error {
 	}
 	l.mu.Lock()
 	sink := l.fileSink
+	logBus := l.logBus
 	l.mu.Unlock()
+	if logBus != nil {
+		logBus.Close()
+	}
 	if sink != nil {
 		return sink.Close()
 	}
 	return nil
+}
+
+// SubscribeStream subscribes to the dedicated log-only SSE event bus so verbose debug logs
+// never compete with control-plane state/job events on the main EventBus.
+func (l *LogRing) SubscribeStream(afterSeq int64) (*EventSubscription, error) {
+	if l == nil || l.logBus == nil {
+		return nil, ErrEventBusClosed
+	}
+	return l.logBus.Subscribe(afterSeq)
+}
+
+// LogBus returns the dedicated log-only EventBus backing GET /api/v1/logs/stream.
+func (l *LogRing) LogBus() *EventBus {
+	if l == nil {
+		return nil
+	}
+	return l.logBus
+}
+
+// ReadLogFile returns the raw contents of the active or rotated daemon log file (bounded to 16 MiB).
+// If name is empty and the file sink is unavailable, returns an empty error of os.ErrNotExist.
+func (l *LogRing) ReadLogFile(name string) (string, []byte, error) {
+	if l == nil {
+		return "", nil, fmt.Errorf("log sink unavailable")
+	}
+	l.mu.Lock()
+	sink := l.fileSink
+	l.mu.Unlock()
+	return sink.ReadFile(name)
 }
 
 func (l *LogRing) Info(component, msg string, fields map[string]any) {
@@ -363,9 +402,13 @@ func (l *LogRing) log(level, component, msg string, fields map[string]any) {
 	cleanMsg := sanitizeLogText(scrubTextSecrets(msg))
 	cleanFields := sanitizeLogFields(scrubMapSecrets(fields))
 
+	// Acquire sinkMu before l.mu (strictly ordered; no reader acquires sinkMu) so mirror/file
+	// sink writes are emitted in exact monotonic sequence order without holding l.mu during I/O.
+	l.sinkMu.Lock()
 	l.mu.Lock()
 	if int32(rank) < l.minRank.Load() {
 		l.mu.Unlock()
+		l.sinkMu.Unlock()
 		return
 	}
 	l.seq++
@@ -378,34 +421,38 @@ func (l *LogRing) log(level, component, msg string, fields map[string]any) {
 		Message:   cleanMsg,
 		Fields:    cleanFields,
 	}
-	if len(l.entries) >= l.cap {
-		evicted := l.entries[0]
+	if l.count >= l.cap {
+		evicted := l.entries[l.head]
 		if c := l.componentCounts[evicted.Component]; c <= 1 {
 			delete(l.componentCounts, evicted.Component)
 		} else {
 			l.componentCounts[evicted.Component] = c - 1
 		}
-		copy(l.entries, l.entries[1:])
-		l.entries[len(l.entries)-1] = entry
+		l.entries[l.head] = entry
+		l.head = (l.head + 1) % l.cap
 	} else {
-		l.entries = append(l.entries, entry)
+		l.entries[(l.head+l.count)%l.cap] = entry
+		l.count++
 	}
 	l.componentCounts[comp]++
 	w := l.mirror
 	sink := l.fileSink
 	bus := l.bus
+	logBus := l.logBus
 	l.mu.Unlock()
 
 	if w != nil || sink != nil {
 		line := formatLogLine(entry)
-		l.sinkMu.Lock()
 		if w != nil {
 			_, _ = io.WriteString(w, line)
 		}
 		if sink != nil {
 			sink.WriteLine([]byte(line))
 		}
-		l.sinkMu.Unlock()
+	}
+	l.sinkMu.Unlock()
+	if logBus != nil {
+		logBus.Publish("log.entry", "", entry)
 	}
 	if bus != nil {
 		bus.Publish("log.entry", "", entry)
@@ -452,7 +499,8 @@ func (l *LogRing) QueryFilter(filter LogFilter) []v1.LogEntry {
 	defer l.mu.Unlock()
 
 	out := make([]v1.LogEntry, 0)
-	for _, e := range l.entries {
+	for i := 0; i < l.count; i++ {
+		e := l.entries[(l.head+i)%l.cap]
 		if e.Seq <= filter.SinceSeq {
 			continue
 		}

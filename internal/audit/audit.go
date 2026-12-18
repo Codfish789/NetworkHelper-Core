@@ -174,9 +174,33 @@ func (l *Logger) appendDiskLocked(ev v1.AuditEntry) error {
 			if rverr := atomicfs.VerifySafeRegularOrAbsent(rotated); rverr != nil {
 				return fmt.Errorf("refusing unsafe audit backup %s: %w", rotated, rverr)
 			}
-			if rerr := atomicfs.RenameSafeRegularFile(l.path, rotated); rerr != nil {
-				// Fallback: start fresh private file if rename is blocked on Windows.
-				return atomicfs.WritePrivateFile(l.path, line)
+			var rerr error
+			for attempt := 0; attempt < 3; attempt++ {
+				if rerr = atomicfs.RenameSafeRegularFile(l.path, rotated); rerr == nil {
+					break
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+			if rerr != nil {
+				// Preserve existing audit history instead of truncating l.path when rename is blocked.
+				overflow := l.path + ".overflow"
+				if overErr := atomicfs.VerifySafeRegularOrAbsent(overflow); overErr != nil {
+					return fmt.Errorf("rotate audit log failed (%v); unsafe overflow %s: %w", rerr, overflow, overErr)
+				}
+				of, oerr := atomicfs.OpenPrivateAppendFile(overflow)
+				if oerr != nil {
+					return fmt.Errorf("rotate audit log failed (%v); open overflow failed: %w", rerr, oerr)
+				}
+				_, werr := of.Write(line)
+				_ = of.Sync()
+				cerr := of.Close()
+				if werr != nil {
+					return fmt.Errorf("rotate audit log failed (%v); write overflow failed: %w", rerr, werr)
+				}
+				if cerr != nil {
+					return fmt.Errorf("rotate audit log failed (%v); close overflow failed: %w", rerr, cerr)
+				}
+				return nil
 			}
 		}
 	} else if !os.IsNotExist(serr) {

@@ -499,11 +499,12 @@ func TestIPUpdaterSkipsScheduledProbeWhenPoolUnchangedButRunsManual(t *testing.T
 		t.Fatalf("disable builtins: %v", err)
 	}
 	if _, _, _, err := d.RuleStore().Upsert(ctx, v1.Rule{
-		ID:      "probe-rule",
-		Name:    "Probe Rule",
-		Group:   "Custom",
-		Enabled: true,
-		Domains: []string{"probe.example.test"},
+		ID:              "probe-rule",
+		Name:            "Probe Rule",
+		Group:           "Custom",
+		Enabled:         true,
+		ForceCloudflare: true,
+		Domains:         []string{"probe.example.test"},
 	}); err != nil {
 		t.Fatalf("upsert: %v", err)
 	}

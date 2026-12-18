@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -51,7 +52,7 @@ func NewIPUpdater(d *Daemon) *IPUpdater {
 func computeAttemptSpacing(cfg v1.IPAutoUpdateConfig) (spacing time.Duration, spacingSec int) {
 	intervalSec := cfg.IntervalSec
 	if intervalSec <= 0 {
-		intervalSec = 3600
+		intervalSec = 21600
 	} else if intervalSec < minIPUpdateIntervalSec {
 		intervalSec = minIPUpdateIntervalSec
 	} else if intervalSec > maxIPUpdateIntervalSec {
@@ -244,6 +245,7 @@ func (u *IPUpdater) runLoop(ctx context.Context, spacing time.Duration) {
 		case <-ticker.C:
 			u.executeAttempt(ctx, "scheduled", spacing)
 			if ctx.Err() == nil && u.bg.isRunning() {
+				ticker.Reset(spacing)
 				u.mu.Lock()
 				if ctx.Err() == nil && u.bg.isRunning() {
 					u.nextAttemptAt = time.Now().UTC().Add(spacing)
@@ -294,7 +296,7 @@ func (u *IPUpdater) refreshPoolAndFeeds(ctx context.Context, cfg v1.Config) (int
 	} else if !ipCfg.RefreshCloudflarePool && len(ipCfg.CustomFeedURLs) == 0 && subCount > 0 && subOK == 0 && len(subWarns) > 0 {
 		refreshErr = fmt.Errorf("all %d subscription IP feeds failed: %s", subCount, strings.Join(subWarns, "; "))
 	}
-	if ipCfg.RefreshCloudflarePool {
+	if ipCfg.RefreshCloudflarePool || len(ipCfg.CustomFeedURLs) > 0 || subCount > 0 {
 		u.daemon.bus.Publish("cloudflare.updated", "", u.daemon.cfPool.Status(cfg.Probe))
 	}
 	return poolSize, warnings, refreshErr
@@ -311,7 +313,7 @@ func (u *IPUpdater) executeAttempt(ctx context.Context, reason string, spacing t
 	ipCfg := cfg.IPAutoUpdate
 	intervalSec := ipCfg.IntervalSec
 	if intervalSec <= 0 {
-		intervalSec = 3600
+		intervalSec = 21600
 	} else if intervalSec > maxIPUpdateIntervalSec {
 		intervalSec = maxIPUpdateIntervalSec
 	}
@@ -338,7 +340,7 @@ func (u *IPUpdater) executeAttempt(ctx context.Context, reason string, spacing t
 
 	// 1. Refresh primary Cloudflare pool, configured custom IP feeds (extraFeedIPs), and
 	// registered subscription IP feeds (isolated per-subscription in subFeedIPs[subID]).
-	digestBefore := u.daemon.cfPool.ContentDigest()
+	digestsBefore := u.daemon.cfPool.DigestSnapshot()
 	poolSize, warnings, refreshErr := u.refreshPoolAndFeeds(ctx, cfg)
 	if refreshErr != nil && ipCfg.RetryBackoffSec > 0 && ctx.Err() == nil {
 		backoffSec := ipCfg.RetryBackoffSec
@@ -358,15 +360,19 @@ func (u *IPUpdater) executeAttempt(ctx context.Context, reason string, spacing t
 			poolSize, warnings, refreshErr = u.refreshPoolAndFeeds(ctx, cfg)
 		}
 	}
-	digestAfter := u.daemon.cfPool.ContentDigest()
-	poolChanged := digestBefore == "" || digestAfter != digestBefore
+	digestsAfter := u.daemon.cfPool.DigestSnapshot()
+	changedProviders := digestsBefore.ChangedProviders(digestsAfter)
+	dynamicChanged := digestsBefore.Dynamic != digestsAfter.Dynamic
+	poolChanged := digestsBefore.Combined == "" || len(changedProviders) > 0 || dynamicChanged
 
 	// 2. Clear DNS resolver cache when the pool changed or a manual/apply run is requested.
-	if poolChanged || reason != "scheduled" || ipCfg.ApplyOnUpdate {
+	if poolChanged || reason != "scheduled" || (ipCfg.ApplyOnUpdate && len(u.daemon.cachedResultsByRuleID()) == 0) {
 		u.daemon.currentResolver().ClearCache()
 	}
 
 	// 3. Optionally probe or apply optimal IPs using the refreshed pool.
+	// On scheduled runs, only re-probe rules that actually reference changed CDN providers
+	// (or lack cached results) so single-provider churn never triggers a full re-probe storm.
 	var opErr error
 	var detailParts []string
 	detailParts = append(detailParts, fmt.Sprintf("%s attempt #%d/%d (pool=%d)", reason, attemptNum, ipCfg.AttemptsPerInterval, poolSize))
@@ -374,35 +380,102 @@ func (u *IPUpdater) executeAttempt(ctx context.Context, reason string, spacing t
 		detailParts = append(detailParts, "warnings="+strings.Join(warnings, "; "))
 	}
 
+	selectAffectedRules := func(cached map[string]v1.RuleProbeResult) ([]string, bool) {
+		allRules, _, _ := u.daemon.ruleStore.Snapshot()
+		enabled := filterRules(allRules, nil)
+		if len(enabled) == 0 {
+			return nil, false
+		}
+		if reason != "scheduled" || len(cached) == 0 || digestsBefore.Combined == "" {
+			return nil, true // full probe/apply
+		}
+		if !poolChanged {
+			return []string{}, false
+		}
+		changedSet := make(map[string]bool, len(changedProviders)+1)
+		for _, pid := range changedProviders {
+			changedSet[pid] = true
+		}
+		if dynamicChanged {
+			changedSet[netprobe.CDNProviderCloudflare] = true
+		}
+		var affected []string
+		for _, r := range enabled {
+			prev, ok := cached[r.ID]
+			if !ok {
+				affected = append(affected, r.ID)
+				continue
+			}
+			if r.ForceCloudflare && changedSet[netprobe.CDNProviderCloudflare] {
+				affected = append(affected, r.ID)
+				continue
+			}
+			provs := prev.CDNProviders
+			if len(provs) == 0 && prev.CloudflareActive {
+				provs = []string{netprobe.CDNProviderCloudflare}
+			}
+			matched := false
+			for _, pid := range provs {
+				if changedSet[pid] {
+					matched = true
+					break
+				}
+			}
+			if matched {
+				affected = append(affected, r.ID)
+			}
+		}
+		sort.Strings(affected)
+		return affected, len(affected) > 0
+	}
+
 	if ipCfg.ApplyOnUpdate {
-		outcome, aerr := u.daemon.DirectApply(ctx, v1.ProbeJobRequest{Fresh: true, Source: "ip-auto-update"}, nil)
-		if aerr != nil {
-			opErr = aerr
-			detailParts = append(detailParts, "apply failed: "+aerr.Error())
+		cached := u.daemon.cachedResultsByRuleID()
+		targetIDs, shouldRun := selectAffectedRules(cached)
+		if !shouldRun && reason == "scheduled" && len(cached) > 0 {
+			if !poolChanged {
+				detailParts = append(detailParts, "apply skipped (pool unchanged)")
+			} else {
+				detailParts = append(detailParts, fmt.Sprintf("apply skipped (changed=%s, 0 affected rules)", strings.Join(changedProviders, ",")))
+			}
 		} else {
-			detailParts = append(detailParts, fmt.Sprintf("applied=%d", outcome.EntryCount))
+			outcome, aerr := u.daemon.directApplyWithOptions(ctx, v1.ProbeJobRequest{
+				RuleIDs: targetIDs,
+				Fresh:   true,
+				Source:  "ip-auto-update",
+			}, applyOptions{background: true, preserveHealthy: len(targetIDs) > 0}, nil)
+			if aerr != nil {
+				opErr = aerr
+				detailParts = append(detailParts, "apply failed: "+aerr.Error())
+			} else {
+				detailParts = append(detailParts, fmt.Sprintf("applied=%d", outcome.EntryCount))
+			}
 		}
 	} else if ipCfg.ProbeOnUpdate {
-		if reason == "scheduled" && !poolChanged && len(u.daemon.cachedResultsByRuleID()) > 0 {
-			detailParts = append(detailParts, "probe skipped (pool unchanged)")
-		} else {
+		cached := u.daemon.cachedResultsByRuleID()
+		targetIDs, shouldRun := selectAffectedRules(cached)
+		if !shouldRun {
 			allRules, _, _ := u.daemon.ruleStore.Snapshot()
-			if len(filterRules(allRules, nil)) > 0 {
-				results, perr := u.daemon.evaluateRulesBackground(ctx, nil, true, false, nil)
-				if perr != nil {
-					opErr = perr
-					detailParts = append(detailParts, "probe failed: "+perr.Error())
-				} else {
-					okCount := 0
-					for _, r := range results {
-						if r.Status == "ok" || r.Status == "reused" {
-							okCount++
-						}
-					}
-					detailParts = append(detailParts, fmt.Sprintf("probed=%d/%d ok", okCount, len(results)))
-				}
-			} else {
+			if len(filterRules(allRules, nil)) == 0 {
 				detailParts = append(detailParts, "no enabled rules to probe")
+			} else if !poolChanged {
+				detailParts = append(detailParts, "probe skipped (pool unchanged)")
+			} else {
+				detailParts = append(detailParts, fmt.Sprintf("probe skipped (changed=%s, 0 affected rules)", strings.Join(changedProviders, ",")))
+			}
+		} else {
+			results, perr := u.daemon.evaluateRulesBackground(ctx, targetIDs, true, false, nil)
+			if perr != nil {
+				opErr = perr
+				detailParts = append(detailParts, "probe failed: "+perr.Error())
+			} else {
+				okCount := 0
+				for _, r := range results {
+					if r.Status == "ok" || r.Status == "reused" {
+						okCount++
+					}
+				}
+				detailParts = append(detailParts, fmt.Sprintf("probed=%d/%d ok", okCount, len(results)))
 			}
 		}
 	}

@@ -27,7 +27,13 @@ func darwinCertSHA1(pair *CAPair) string {
 func platformInspectSystemTrust(ctx context.Context, pair *CAPair) (trusted bool, untrusted bool, detail string) {
 	out, err := platform.RunCommand(ctx, macSecurityBin, "verify-cert", "-p", "ssl", "-c", pair.CertPath)
 	if err == nil {
-		return true, false, "Trusted by macOS System Keychain"
+		if sha1Hex := darwinCertSHA1(pair); sha1Hex != "" {
+			if findOut, ferr := platform.RunCommand(ctx, macSecurityBin, "find-certificate", "-a", "-Z", macSystemKeychain); ferr == nil &&
+				!strings.Contains(strings.ToUpper(findOut), sha1Hex) {
+				return true, false, "Trusted in macOS default keychain search list (not found in System.keychain; may reside in login keychain)"
+			}
+		}
+		return true, false, "Trusted in macOS System Keychain"
 	}
 	certCN := "NetworkHelper Local Root CA"
 	if pair != nil && pair.Cert != nil && strings.TrimSpace(pair.Cert.Subject.CommonName) != "" {
@@ -44,7 +50,7 @@ func platformInspectSystemTrust(ctx context.Context, pair *CAPair) (trusted bool
 			return false, true, "Explicitly distrusted in macOS Admin Trust Settings"
 		}
 	}
-	return false, false, fmt.Sprintf("Not trusted in macOS Keychain (%s)", strings.TrimSpace(out))
+	return false, false, fmt.Sprintf("Not trusted in macOS System/default keychain (%s)", strings.TrimSpace(out))
 }
 
 func platformInstallSystemTrust(ctx context.Context, pair *CAPair) error {

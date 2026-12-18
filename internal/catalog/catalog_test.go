@@ -36,6 +36,37 @@ func TestBuiltinCatalogIntegrity(t *testing.T) {
 	if !seenID["bangumi"] {
 		t.Fatal("expected built-in catalog to include bangumi rule")
 	}
+	forbidden := map[string]bool{
+		"appcenter.ms":                 true,
+		"in.appcenter.ms":              true,
+		"maxcdn.bootstrapcdn.com":      true,
+		"pubsub-edge.twitch.tv":        true,
+		"translate.google.cn":          true,
+		"themes.googleusercontent.com": true,
+		"origin.com":                   true,
+		"www.origin.com":               true,
+		"launcher.dm.origin.com":       true,
+		"sleazyfork.org":               true,
+	}
+	seenAllDomains := map[string]string{}
+	enabledCount := 0
+	for _, r := range rules {
+		if r.Enabled {
+			enabledCount++
+		}
+		for _, d := range r.Domains {
+			if forbidden[d] {
+				t.Fatalf("retired or disallowed domain %q found in rule %s", d, r.ID)
+			}
+			if prev, dup := seenAllDomains[d]; dup {
+				t.Fatalf("duplicate domain %q across built-in rules %s and %s", d, prev, r.ID)
+			}
+			seenAllDomains[d] = r.ID
+		}
+	}
+	if enabledCount == 0 || enabledCount > 15 {
+		t.Fatalf("expected trimmed core default-enabled built-in set (1..15), got %d", enabledCount)
+	}
 }
 
 func TestStorePatchDeleteGroupToggle(t *testing.T) {

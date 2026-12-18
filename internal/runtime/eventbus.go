@@ -23,11 +23,12 @@ var ErrTooManySubscribers = v1.NewAPIError(v1.ErrCodeJobBusy, "maximum concurren
 var ErrEventBusClosed = v1.NewAPIError(v1.ErrCodeInternalError, "event bus closed for shutdown", true, nil)
 
 type eventSubState struct {
-	ch         chan v1.EventEnvelope
-	resyncCh   chan struct{}
-	dropped    bool
-	droppedSeq int64
-	closed     bool
+	ch          chan v1.EventEnvelope
+	resyncCh    chan struct{}
+	includeLogs bool
+	dropped     bool
+	droppedSeq  int64
+	closed      bool
 }
 
 // EventSubscription represents an active EventBus subscription with an atomic snapshot cursor,
@@ -114,6 +115,8 @@ type EventBus struct {
 	closed  bool
 	seq     int64
 	ring    []v1.EventEnvelope
+	ringPos int
+	ringLen int
 	ringCap int
 	subs    map[uint64]*eventSubState
 	nextSub uint64
@@ -129,7 +132,7 @@ func NewEventBus() *EventBus {
 		instanceID: "nhc-" + hex.EncodeToString(b[:]),
 		generation: 1,
 		ringCap:    defaultEventRingCap,
-		ring:       make([]v1.EventEnvelope, 0, defaultEventRingCap),
+		ring:       make([]v1.EventEnvelope, defaultEventRingCap),
 		subs:       make(map[uint64]*eventSubState),
 	}
 }
@@ -182,19 +185,37 @@ func (b *EventBus) Publish(eventType, jobID string, payload any) v1.EventEnvelop
 		Timestamp:  time.Now().UTC(),
 		Payload:    payload,
 	}
-	if len(b.ring) >= b.ringCap {
-		copy(b.ring, b.ring[1:])
-		b.ring[len(b.ring)-1] = ev
-	} else {
-		b.ring = append(b.ring, ev)
+	if len(b.ring) != b.ringCap {
+		b.ring = make([]v1.EventEnvelope, b.ringCap)
+		b.ringPos = 0
+		b.ringLen = 0
+	}
+	b.ring[b.ringPos] = ev
+	b.ringPos = (b.ringPos + 1) % b.ringCap
+	if b.ringLen < b.ringCap {
+		b.ringLen++
+	}
+	isDebugLog := false
+	if eventType == "log.entry" {
+		if le, ok := payload.(v1.LogEntry); ok && le.Level == "debug" {
+			isDebugLog = true
+		}
 	}
 	for _, st := range b.subs {
+		if eventType == "log.entry" && !st.includeLogs {
+			continue
+		}
 		if st.dropped {
 			st.droppedSeq = ev.Seq
 			select {
 			case st.resyncCh <- struct{}{}:
 			default:
 			}
+			continue
+		}
+		// Shed verbose debug log events before a subscriber's buffer fills so debug logging
+		// never triggers spurious resync_required storms for state/job events.
+		if isDebugLog && len(st.ch) >= (subscriberBufSize*3)/4 {
 			continue
 		}
 		select {
@@ -216,6 +237,12 @@ func (b *EventBus) Publish(eventType, jobID string, payload any) v1.EventEnvelop
 // cursor captured under b.mu alongside any replay backlog and gap indicator.
 // Returns ErrTooManySubscribers instead of evicting existing active subscribers when full.
 func (b *EventBus) Subscribe(afterSeq int64) (*EventSubscription, error) {
+	return b.SubscribeWithOptions(afterSeq, true)
+}
+
+// SubscribeWithOptions registers an SSE consumer starting after afterSeq, optionally excluding
+// high-volume log.entry events from both backlog replay and live fan-out.
+func (b *EventBus) SubscribeWithOptions(afterSeq int64, includeLogs bool) (*EventSubscription, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -231,17 +258,19 @@ func (b *EventBus) Subscribe(afterSeq int64) (*EventSubscription, error) {
 	cursor := b.seq
 
 	if afterSeq > 0 {
-		if len(b.ring) == 0 {
+		if b.ringLen == 0 {
 			if afterSeq != b.seq {
 				gap = true
 			}
 		} else {
-			oldest := b.ring[0].Seq
+			start := (b.ringPos - b.ringLen + b.ringCap) % b.ringCap
+			oldest := b.ring[start].Seq
 			if afterSeq < oldest-1 || afterSeq > b.seq {
 				gap = true
 			} else {
-				for _, ev := range b.ring {
-					if ev.Seq > afterSeq {
+				for i := 0; i < b.ringLen; i++ {
+					ev := b.ring[(start+i)%b.ringCap]
+					if ev.Seq > afterSeq && (includeLogs || ev.Type != "log.entry") {
 						backlog = append(backlog, ev)
 					}
 				}
@@ -252,8 +281,9 @@ func (b *EventBus) Subscribe(afterSeq int64) (*EventSubscription, error) {
 	b.nextSub++
 	id := b.nextSub
 	st := &eventSubState{
-		ch:       make(chan v1.EventEnvelope, subscriberBufSize),
-		resyncCh: make(chan struct{}, 1),
+		ch:          make(chan v1.EventEnvelope, subscriberBufSize),
+		resyncCh:    make(chan struct{}, 1),
+		includeLogs: includeLogs,
 	}
 	b.subs[id] = st
 

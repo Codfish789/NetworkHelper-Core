@@ -211,10 +211,12 @@ func TestSyntheticLocalTCPBatchExpansionAndDigestInvalidation(t *testing.T) {
 		t.Fatal("expected probeConfigDigest to change when CDNSources changes")
 	}
 
-	rule := v1.Rule{ID: "sig-gen", Name: "Sig", Group: "Test", Enabled: true, Domains: []string{"sig.invalid"}}
+	rule := v1.Rule{ID: "sig-gen", Name: "Sig", Group: "Test", Enabled: true, ForceCloudflare: true, Domains: []string{"sig.invalid"}}
+	nonCDNRule := v1.Rule{ID: "sig-static", Name: "Static", Group: "Test", Enabled: true, Domains: []string{"static.invalid"}}
 	cfgWithCF := config.Clone(cfgBase)
 	cfgWithCF.Probe.CloudflareOptimize = true
 	sigBefore := d.ruleProbeSignature(rule, cfgWithCF)
+	staticBefore := d.ruleProbeSignature(nonCDNRule, cfgWithCF)
 	d.cfPool.InvalidateProviders(netprobe.CDNProviderFastly)
 	if sigUnchanged := d.ruleProbeSignature(rule, cfgWithCF); sigUnchanged != sigBefore {
 		t.Fatalf("expected ruleProbeSignature to remain stable when pool content is unchanged: before=%q after=%q", sigBefore, sigUnchanged)
@@ -223,6 +225,9 @@ func TestSyntheticLocalTCPBatchExpansionAndDigestInvalidation(t *testing.T) {
 	sigAfter := d.ruleProbeSignature(rule, cfgWithCF)
 	if sigBefore == sigAfter {
 		t.Fatalf("expected ruleProbeSignature to change after cfPool content update: %q", sigBefore)
+	}
+	if staticAfter := d.ruleProbeSignature(nonCDNRule, cfgWithCF); staticAfter != staticBefore {
+		t.Fatalf("expected non-CDN ruleProbeSignature to stay stable after cfPool update: before=%q after=%q", staticBefore, staticAfter)
 	}
 }
 

@@ -19,7 +19,7 @@ func FlushDNS(ctx context.Context, cfg v1.HostsConfig) v1.FlushResult {
 	}
 	times := cfg.FlushTimes
 	if times <= 0 {
-		times = 3
+		times = 1
 	}
 
 	res := v1.FlushResult{Attempts: times}
@@ -67,8 +67,12 @@ func runSingleFlush(ctx context.Context) (string, error, bool) {
 	switch runtime.GOOS {
 	case "windows":
 		if ipcfg, err := platform.ResolveSystemBinary("ipconfig"); err == nil {
-			if _, rerr := platform.RunCommand(ctx, ipcfg, "/flushdns"); rerr == nil {
+			out, rerr := platform.RunCommand(ctx, ipcfg, "/flushdns")
+			if rerr == nil {
 				return "ipconfig /flushdns", nil, false
+			}
+			if isWindowsDNSCacheStopped(out) {
+				return "ipconfig /flushdns", nil, true
 			}
 		}
 		psBin, err := platform.ResolveSystemBinary("powershell")
@@ -77,6 +81,9 @@ func runSingleFlush(ctx context.Context) (string, error, bool) {
 		}
 		out, rerr := platform.RunCommand(ctx, psBin, "-NoProfile", "-NonInteractive", "-Command", "Clear-DnsClientCache")
 		if rerr != nil {
+			if isWindowsDNSCacheStopped(out) {
+				return "Clear-DnsClientCache", nil, true
+			}
 			return "Clear-DnsClientCache", fmt.Errorf("%w: %s", rerr, strings.TrimSpace(out)), false
 		}
 		return "Clear-DnsClientCache", nil, false
@@ -106,6 +113,7 @@ func runSingleFlush(ctx context.Context) (string, error, bool) {
 			{"pkill", "-x", "-HUP", "dnsmasq"},
 		}
 		anyPresent := false
+		anyHardError := false
 		var lastErr error
 		var lastDesc string
 		for _, argv := range candidates {
@@ -119,10 +127,14 @@ func runSingleFlush(ctx context.Context) (string, error, bool) {
 			if rerr == nil {
 				return desc, nil, false
 			}
+			if isLinuxDNSServiceInactive(argv[0], out) {
+				continue
+			}
+			anyHardError = true
 			lastDesc = desc
 			lastErr = fmt.Errorf("%w: %s", rerr, strings.TrimSpace(out))
 		}
-		if !anyPresent {
+		if !anyPresent || !anyHardError {
 			return "", nil, true
 		}
 		return lastDesc, lastErr, false
@@ -130,4 +142,37 @@ func runSingleFlush(ctx context.Context) (string, error, bool) {
 	default:
 		return "", nil, true
 	}
+}
+
+func isWindowsDNSCacheStopped(out string) bool {
+	low := strings.ToLower(out)
+	if strings.Contains(low, "1062") || strings.Contains(low, "service has not been started") || strings.Contains(low, "dnscache") {
+		return true
+	}
+	return strings.Contains(low, "not started") && (strings.Contains(low, "dns") || strings.Contains(low, "resolver") || strings.Contains(low, "service"))
+}
+
+func isLinuxDNSServiceInactive(bin, out string) bool {
+	trimmed := strings.TrimSpace(out)
+	if bin == "pkill" && trimmed == "" {
+		// pkill exits 1 with empty output when no matching dnsmasq process exists.
+		return true
+	}
+	low := strings.ToLower(trimmed)
+	for _, needle := range []string{
+		"not running",
+		"not found",
+		"no such file",
+		"failed to connect to bus",
+		"could not activate",
+		"unit dbus",
+		"system has not been booted with systemd",
+		"serviceunknown",
+		"connection refused",
+	} {
+		if strings.Contains(low, needle) {
+			return true
+		}
+	}
+	return false
 }

@@ -21,15 +21,26 @@ import (
 var ErrSubscriptionNotFound = errors.New("subscription not found")
 
 const (
+	MaxSubscriptions       = 64
+	MaxSubscriptionNameLen = 128
+	MaxGroupPrefixLen      = 64
 	maxSubscriptionIPFeeds = 16
-	maxSubscriptionsBytes  = 8 << 20 // 8 MiB strict read/write cap for subscriptions.yaml
 )
+
+// maxSubscriptionsBytes is the strict read/write cap for subscriptions.yaml (overridable in package tests).
+var maxSubscriptionsBytes int64 = 8 << 20
 
 // ValidateSubscription enforces strict schema and URL safety checks on a subscription.
 func ValidateSubscription(sub v1.Subscription) error {
 	id := strings.TrimSpace(sub.ID)
 	if !SafeIdentifierRe.MatchString(id) {
 		return fmt.Errorf("subscription id %q must match ^[A-Za-z0-9._-]{1,64}$", id)
+	}
+	if len(sub.Name) > MaxSubscriptionNameLen {
+		return fmt.Errorf("subscription %q name exceeds maximum length of %d bytes", id, MaxSubscriptionNameLen)
+	}
+	if len(sub.GroupPrefix) > MaxGroupPrefixLen {
+		return fmt.Errorf("subscription %q groupPrefix exceeds maximum length of %d bytes", id, MaxGroupPrefixLen)
 	}
 	if _, err := netguard.ValidateOutboundURL(sub.URL, false); err != nil {
 		return fmt.Errorf("subscription %q invalid url: %w", id, err)
@@ -51,6 +62,9 @@ func ValidateSubscription(sub v1.Subscription) error {
 		}
 	}
 	if sig := strings.TrimSpace(sub.Signature); sig != "" {
+		if strings.TrimSpace(sub.Ed25519PublicKey) == "" {
+			return fmt.Errorf("subscription %q sets signature without ed25519PublicKey", id)
+		}
 		if _, err := decodeKeyOrSig(sig, 64); err != nil {
 			return fmt.Errorf("subscription %q invalid signature: %w", id, err)
 		}
@@ -74,6 +88,9 @@ func normalizeSubscription(sub *v1.Subscription) {
 		seen := make(map[string]bool, len(sub.CachedCustomIPs))
 		cleanIPs := make([]string, 0, len(sub.CachedCustomIPs))
 		for _, raw := range sub.CachedCustomIPs {
+			if len(cleanIPs) >= MaxCustomIPsPerPack {
+				break
+			}
 			if norm, ok := netguard.ParseRoutablePublicIP(raw); ok && !seen[norm] {
 				seen[norm] = true
 				cleanIPs = append(cleanIPs, norm)
@@ -206,6 +223,9 @@ func (s *SubscriptionStore) Upsert(ctx context.Context, sub v1.Subscription) ([]
 				return list, nil
 			}
 		}
+		if len(list) >= MaxSubscriptions {
+			return nil, fmt.Errorf("subscription count exceeds maximum of %d", MaxSubscriptions)
+		}
 		if sub.Enabled && sub.UpdateIntervalSec > 0 {
 			sub.NextSyncAt = now.Add(time.Duration(sub.UpdateIntervalSec) * time.Second)
 		}
@@ -226,6 +246,7 @@ func (s *SubscriptionStore) Patch(ctx context.Context, id string, p v1.Subscript
 			}
 			cur := list[i]
 			invalidateCache := false
+			urlChanged := false
 			if p.Name != nil {
 				cur.Name = *p.Name
 			}
@@ -233,6 +254,7 @@ func (s *SubscriptionStore) Patch(ctx context.Context, id string, p v1.Subscript
 				newURL := strings.TrimSpace(*p.URL)
 				if newURL != cur.URL {
 					invalidateCache = true
+					urlChanged = true
 					cur.URL = newURL
 				}
 			}
@@ -268,7 +290,7 @@ func (s *SubscriptionStore) Patch(ctx context.Context, id string, p v1.Subscript
 			if invalidateCache {
 				cur.LastETag = ""
 				cur.LastHash = ""
-				if p.URL != nil {
+				if urlChanged {
 					cur.CachedCustomIPs = nil
 					cur.CachedIPFeeds = nil
 				}

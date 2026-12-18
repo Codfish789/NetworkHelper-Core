@@ -13,7 +13,7 @@ Content-Type：`application/json; charset=utf-8`（事件流：`text/event-strea
 1. **本地回环 HTTP**（`--control-listen 127.0.0.1:35566`）
    - 默认拒绝绑定非回环地址（如 `0.0.0.0`、局域网 IP）。
    - 强制校验回环 `Host` 请求头（防范 DNS 重绑定攻击）。
-   - 除 `/api/v1/healthz` 外，所有路由均强制要求 `Authorization: Bearer <secret>`（常量时间比较）；`/api/v1/events` 还支持一次性 30 秒 `?ticket=` 票据。
+   - 除 `/api/v1/healthz` 外，所有路由均强制要求 `Authorization: Bearer <secret>`（常量时间比较）；`/api/v1/events` 与 `/api/v1/logs/stream` 还支持一次性 30 秒 `?ticket=` 票据。
    - 强制执行 `Sec-Fetch-Site` 跨站拒绝、严格 `Origin` 匹配（启用 `control.allowExternal=true` 时必须显式配置 `control.allowedOrigins`），以及针对浏览器变更请求的 `X-NH-Control: 1` 头检查。
 2. **Unix 域套接字**（Linux/macOS 上 `--control-ipc /run/networkhelper/core.sock`）
    - 套接字目录权限为 `0700`，套接字文件权限为 `0600`。
@@ -60,9 +60,10 @@ Content-Type：`application/json; charset=utf-8`（事件流：`text/event-strea
 |---|---|---|
 | `GET` | `/api/v1/healthz` | 最小存活探针（`{"status":"ok"}`） |
 | `GET` | `/api/v1/info` | 核心版本、构建元数据、协议版本、实例 ID、能力集与解析后的路径 |
-| `GET` | `/api/v1/snapshot` | 完整原子运行态快照（当前运行模式 `hostsOptimize`/`sniGuard`/`effectiveMode`、各版本号、配置、规则、分组、订阅、hosts、代理、CA、重定向、调度器、ipAutoUpdate、speedTestSchedule、cloudflare、logging、活跃作业、最近结果、事件游标） |
+| `GET` | `/api/v1/snapshot` | 完整原子运行态快照（当前运行模式 `hostsOptimize`/`sniGuard`/`effectiveMode`、各版本号、配置、规则、分组、订阅、hosts、代理、dnsServer、CA、重定向、调度器、ipAutoUpdate、speedTestSchedule、cloudflare、logging、活跃作业、最近结果、事件游标） |
 | `POST` | `/api/v1/events/ticket` | 签发一次性 30 秒 SSE 鉴权票据（`ticket`、`expiresAt`） |
-| `GET` | `/api/v1/events` | SSE 事件流（支持 `?cursor=N` 或 `Last-Event-ID`，使用 Bearer 请求头或一次性 `?ticket=` 鉴权）。若游标落后于环形缓冲区则会下发 `resync_required` |
+| `GET` | `/api/v1/events` | SSE 事件流（支持 `?cursor=N` 或 `Last-Event-ID`，可选 `?includeLogs=false` 过滤 `log.entry`，使用 Bearer 请求头或一次性 `?ticket=` 鉴权）。若游标落后于环形缓冲区则会下发 `resync_required` |
+| `GET` | `/api/v1/logs/stream` | 独立日志专用 SSE 事件流（支持 `?cursor=N` 或 `Last-Event-ID` 及 Bearer/一次性 `?ticket=`），与主控制面 `EventBus` 隔离 |
 | `GET` | `/api/v1/jobs` | 列出近期异步作业 |
 | `GET` | `/api/v1/jobs/{id}` | 获取指定作业的快照及终态报告 |
 | `POST` | `/api/v1/jobs/probe` | 启动探测作业（`requestId`、`ruleIds`、`fresh`、`withSpeed`） |
@@ -72,26 +73,33 @@ Content-Type：`application/json; charset=utf-8`（事件流：`text/event-strea
 | `POST` | `/api/v1/apply/previews` | 启动异步预览作业；终态报告包含一次性 `planId`（有效期 5 分钟）与精确 hosts 差异 |
 | `GET` | `/api/v1/apply/previews/{planId}` | 查看已存储的预览计划 |
 | `POST` | `/api/v1/apply/previews/{planId}/commit` | 在操作系统 hosts 锁保护下原子提交预览计划，并校验版本号与 hosts 摘要 |
-| `POST` | `/api/v1/hosts/apply` | 直接执行探测并应用作业（适用于 CLI/自动化/调度器） |
+| `POST` | `/api/v1/hosts/apply` | 直接执行探测并应用作业（适用于 CLI/自动化/调度器；传入 `force=true` 可跳过大幅回撤保护） |
 | `GET` | `/api/v1/hosts/raw` | 读取系统原始 hosts 文件内容、可写性、大小及 SHA-256 摘要，用于手动编辑 |
 | `PUT` | `/api/v1/hosts/raw` | 校验语法及受管区块标记，针对已有 hosts 文件强制要求 `expectedDigest`（缺失或格式无效返回 `400 VALIDATION_FAILED`，发生漂移返回 `409 VERSION_CONFLICT`），按需备份并刷新 DNS，原子写入原始 hosts（`action="manual"`） |
 | `GET` | `/api/v1/hosts/backups` | 列出保留的带时间戳 hosts 备份以及不可变的 `hosts.initial.bak` 基线备份，支持按时间点回滚 |
-| `POST` | `/api/v1/hosts/restore` | 恢复 hosts（`fromBackup`）、刷新 DNS 并更新状态 |
+| `GET` | `/api/v1/hosts/backups/{backupId}` | 读取指定保留 hosts 备份快照的原始内容与元数据（`HostsBackupDocument`） |
+| `POST` | `/api/v1/hosts/flush` | 立即刷新操作系统 DNS 解析缓存（`FlushResult`） |
+| `POST` | `/api/v1/hosts/restore` | 恢复 hosts（`fromBackup`，或 `restoreInitial=true` 恢复不可变 `hosts.initial.bak`）、刷新 DNS 并更新状态 |
 | `POST` | `/api/v1/hosts/restore/{backupId}` | 按 ID 恢复指定的带时间戳 hosts 备份 |
 | `GET` | `/api/v1/rules` | 列出合并后的生效规则与分组 |
 | `POST` | `/api/v1/rules` | 新增或更新完整的自定义/覆盖规则 |
 | `PATCH` | `/api/v1/rules/{id}` | 局部修补单条规则（支持显式置空/null） |
 | `DELETE` | `/api/v1/rules/{id}` | 删除自定义规则或对内置规则写入墓碑标记 |
+| `POST` | `/api/v1/rules/{id}/reset` | 清除单条内置规则的稀疏覆盖或墓碑，恢复其默认定义 |
+| `POST` | `/api/v1/rules/reset-builtins` | 清除所有内置规则的覆盖层与墓碑（保留用户自定义与订阅规则） |
 | `POST` | `/api/v1/rules/group-toggle` | 批量启用/禁用指定分组中的全部规则（传入 `group="*"` 可原子切换所有规则；对未修改的内置规则仅写入稀疏 `{id, enabled}` 覆盖层，无变更时直接短路返回） |
 | `POST` | `/api/v1/rules/import` | 导入 YAML/JSON 规则包（支持原始负载或 URL；严格执行节点数与 8 MiB 展开标量 DoS 预算、可选 `expectedSha256`/`ed25519PublicKey`/`signature` 校验、剥离伪造的 `subscriptionId`，除非 `allowOverwrite=true` 否则保护内置规则） |
 | `GET` | `/api/v1/rules/export` | 将当前生效规则导出为 YAML |
 | `GET` | `/api/v1/config` | 获取生效配置与当前 `configVersion` |
 | `PATCH` | `/api/v1/config` | 基于乐观锁 `expectedVersion` 的事务性配置更新，支持 `hostsOptimize`/`sniGuard` 模式开关、`cdnCustomIPs`/`cloudflareCustomIPs` IP 校验、经 SSRF 校验的 `cdnSources` 厂商源覆盖、`speedTestSchedule` 局部更新、`logging`（`logLevel`/`logFileEnabled`/`logMaxFileMB`/`logMaxBackups`）热更新，以及 `control.allowedOrigins` 实时生效 |
-| `GET` | `/api/v1/proxy/status` | 获取代理运行状态、统计信息及 `restartRequired` 标记 |
+| `GET` | `/api/v1/proxy/status` | 获取代理运行状态、统计信息、`httpListenError` 及 `restartRequired` 标记 |
+| `GET` | `/api/v1/proxy/upstreams` | 查看本地反向代理当前生效的 `domain -> upstream IP[]` 路由映射 |
+| `GET` | `/api/v1/proxy/sni-cache` | 查看未过期的上游 SNI 规避策略缓存及过期时间 |
 | `POST` | `/api/v1/proxy/start` | 启动本地 MITM 反向代理 |
 | `POST` | `/api/v1/proxy/stop` | 停止代理并在需要时还原回环 hosts 映射（当 `modes.sniGuard` 启用时返回 `400 VALIDATION_FAILED`） |
 | `POST` | `/api/v1/proxy/restart` | 停止并重启代理以应用暂存配置 |
-| `GET` | `/api/v1/ca/status` | 只读检查 CA 证书与信任库状态（绝不创建文件） |
+| `GET` | `/api/v1/ca/status` | 只读检查 CA 证书与信任库状态（带短 TTL 缓存，绝不创建文件） |
+| `GET` | `/api/v1/ca/cert` | 下载 PEM 格式的本地根 CA 公钥证书（`application/x-pem-file`） |
 | `POST` | `/api/v1/ca/init` | 若本地根 CA 密钥对不存在则显式生成 |
 | `POST` | `/api/v1/ca/install` | 初始化（如不存在）并将 CA 安装至操作系统与 Chromium NSS 信任库 |
 | `POST` | `/api/v1/ca/remove` | 从操作系统与 Chromium NSS 信任库移除 CA |
@@ -104,6 +112,8 @@ Content-Type：`application/json; charset=utf-8`（事件流：`text/event-strea
 | `POST` | `/api/v1/scheduler/stop` | 停止调度器 |
 | `GET` | `/api/v1/cloudflare/status` | 查看多厂商 CDN（`providers`：`cloudflare`、`fastly`、`cloudfront`、`akamai`、`gcore`、`bunny`，含各厂商的 `source`、`origin`、`updatedAt`、`lastError`）与 Cloudflare 边缘 IP 池元数据及示例 IP |
 | `POST` | `/api/v1/cloudflare/refresh` | 强制刷新所有公开 CDN 边缘 IP 池（或指定 `?provider=<id>`），并发送 `cloudflare.updated` SSE 事件 |
+| `GET` | `/api/v1/dns/resolve` | 通过 Core 的 DNS 级联解析单个域名（`?domain=<host>&fresh=true`） |
+| `POST` | `/api/v1/dns/cache/clear` | 清空已缓存的正向与负向 DNS 解析记录 |
 | `GET` | `/api/v1/subscriptions` | 列出已配置的远程云端订阅源 |
 | `POST` | `/api/v1/subscriptions` | 创建或更新云端订阅加速源 |
 | `PATCH` | `/api/v1/subscriptions/{id}` | 局部更新订阅配置（URL、interval、autoApply、groupPrefix、enabled） |
@@ -123,6 +133,8 @@ Content-Type：`application/json; charset=utf-8`（事件流：`text/event-strea
 | `GET` | `/api/v1/doctor` | 执行只读系统诊断（遵循 `?lang=` 参数与 `Accept-Language` 请求头） |
 | `GET` | `/api/v1/logs` | 查询结构化日志环形缓冲区（支持 `?level=&minLevel=&component=&q=&limit=&sinceSeq=`，`limit` 上限为 2000） |
 | `DELETE` | `/api/v1/logs` | 清空内存中的结构化日志环形缓冲区（返回 `{"cleared": true}` 并记录审计日志） |
+| `GET` | `/api/v1/logs/download` | 下载活跃或轮转后的守护进程日志文件（`?file=core.log` 或 `core.log.1..20`，`text/plain`，上限 16 MiB） |
+| `POST` | `/api/v1/state/reset` | 备份并重置持久化的 `state.json`，同时清空内存缓存的探测/上游状态 |
 | `GET` | `/api/v1/audit` | 查询结构化特权操作审计日志（`?limit=`） |
 | `GET` | `/api/v1/support-bundle` | 导出已执行敏感信息脱敏与 URL 清洗的诊断支持包 |
 | `GET` | `/api/v1/metrics` | 导出 Prometheus / OpenMetrics 文本格式监控指标 |

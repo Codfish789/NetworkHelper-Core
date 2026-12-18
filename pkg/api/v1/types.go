@@ -75,7 +75,7 @@ type ProbeConfig struct {
 	MaxTLSProbes         int                 `yaml:"maxTlsProbes" json:"maxTlsProbes"`
 	SNIRescue            bool                `yaml:"sniRescue" json:"sniRescue"`
 	MaxRescueTLSProbes   int                 `yaml:"maxRescueTlsProbes" json:"maxRescueTlsProbes"`
-	PreferFamily         string              `yaml:"preferFamily" json:"preferFamily"` // dual | ipv4 | ipv6
+	PreferFamily         string              `yaml:"preferFamily" json:"preferFamily"` // dual | ipv4 | ipv6 | ipv4_only | ipv6_only
 	ReuseWithinMinutes   int                 `yaml:"reuseWithinMinutes" json:"reuseWithinMinutes"`
 	CloudflareOptimize   bool                `yaml:"cloudflareOptimize" json:"cloudflareOptimize"`
 	CloudflareSource     string              `yaml:"cloudflareSource" json:"cloudflareSource"`
@@ -111,18 +111,95 @@ type HostsConfig struct {
 
 // ProxyConfig configures the optional local MITM reverse proxy.
 type ProxyConfig struct {
-	Enabled          bool     `yaml:"enabled" json:"enabled"`
-	Listen           string   `yaml:"listen" json:"listen"`
-	HTTPListen       string   `yaml:"httpListen" json:"httpListen"`
-	CADir            string   `yaml:"caDir,omitempty" json:"caDir,omitempty"`
-	NSSUser          string   `yaml:"nssUser,omitempty" json:"nssUser,omitempty"`         // Optional Linux username whose Chromium NSS DB (~/.pki/nssdb) is targeted in user mode; cleared in service mode
-	NSSDataHome      string   `yaml:"nssDataHome,omitempty" json:"nssDataHome,omitempty"` // Optional Linux base directory containing .pki/nssdb or pki/nssdb in user mode; cleared in service mode
-	InsecureUpstream bool     `yaml:"insecureUpstream" json:"insecureUpstream"`
-	SNIMode          string   `yaml:"sniMode" json:"sniMode"` // auto | real | random | empty
-	AllowedDomains   []string `yaml:"allowedDomains,omitempty" json:"allowedDomains,omitempty"`
-	AllowAll         bool     `yaml:"allowAll" json:"allowAll"`
-	IdleTimeoutSec   int      `yaml:"idleTimeoutSec" json:"idleTimeoutSec"`
-	MaxConnections   int      `yaml:"maxConnections" json:"maxConnections"`
+	Enabled                  bool     `yaml:"enabled" json:"enabled"`
+	Listen                   string   `yaml:"listen" json:"listen"`
+	HTTPListen               string   `yaml:"httpListen" json:"httpListen"`
+	CADir                    string   `yaml:"caDir,omitempty" json:"caDir,omitempty"`
+	NSSUser                  string   `yaml:"nssUser,omitempty" json:"nssUser,omitempty"`         // Optional Linux username whose Chromium NSS DB (~/.pki/nssdb) is targeted in user mode; cleared in service mode
+	NSSDataHome              string   `yaml:"nssDataHome,omitempty" json:"nssDataHome,omitempty"` // Optional Linux base directory containing .pki/nssdb or pki/nssdb in user mode; cleared in service mode
+	InsecureUpstream         bool     `yaml:"insecureUpstream" json:"insecureUpstream"`
+	SNIMode                  string   `yaml:"sniMode" json:"sniMode"` // auto | real | random | empty | fragment
+	AllowedDomains           []string `yaml:"allowedDomains,omitempty" json:"allowedDomains,omitempty"`
+	AllowAll                 bool     `yaml:"allowAll" json:"allowAll"`
+	IdleTimeoutSec           int      `yaml:"idleTimeoutSec" json:"idleTimeoutSec"`
+	MaxConnections           int      `yaml:"maxConnections" json:"maxConnections"`
+	ResponseHeaderTimeoutSec int      `yaml:"responseHeaderTimeoutSec" json:"responseHeaderTimeoutSec"` // 0 = unlimited (for streaming)
+}
+
+// DNSServerConfig configures the optional lightweight loopback DNS forwarder (disabled by default).
+type DNSServerConfig struct {
+	Enabled bool   `yaml:"enabled" json:"enabled"`
+	Listen  string `yaml:"listen" json:"listen"`
+}
+
+// DNSServerPatch applies explicit partial updates to DNSServerConfig.
+type DNSServerPatch struct {
+	Enabled *bool   `json:"enabled,omitempty"`
+	Listen  *string `json:"listen,omitempty"`
+}
+
+// DNSServerStatus reports live status of the optional loopback DNS forwarder.
+type DNSServerStatus struct {
+	Running   bool   `json:"running"`
+	Enabled   bool   `json:"enabled"`
+	Listen    string `json:"listen"`
+	Queries   int64  `json:"queries"`
+	RuleHits  int64  `json:"ruleHits"`
+	LastError string `json:"lastError,omitempty"`
+}
+
+// ProbePatch applies explicit partial updates to ProbeConfig.
+type ProbePatch struct {
+	TimeoutMs            *int    `json:"timeoutMs,omitempty"`
+	Concurrency          *int    `json:"concurrency,omitempty"`
+	Samples              *int    `json:"samples,omitempty"`
+	Rounds               *int    `json:"rounds,omitempty"`
+	ResolveConcurrency   *int    `json:"resolveConcurrency,omitempty"`
+	ResolveTimeoutMs     *int    `json:"resolveTimeoutMs,omitempty"`
+	ResolveEarlyExitMs   *int    `json:"resolveEarlyExitMs,omitempty"`
+	ICMP                 *bool   `json:"icmp,omitempty"`
+	ICMPTimeoutMs        *int    `json:"icmpTimeoutMs,omitempty"`
+	TLSCheck             *bool   `json:"tlsCheck,omitempty"`
+	MaxCandidatesPerRule *int    `json:"maxCandidatesPerRule,omitempty"`
+	MaxTLSProbes         *int    `json:"maxTlsProbes,omitempty"`
+	SNIRescue            *bool   `json:"sniRescue,omitempty"`
+	MaxRescueTLSProbes   *int    `json:"maxRescueTlsProbes,omitempty"`
+	PreferFamily         *string `json:"preferFamily,omitempty"`
+	ReuseWithinMinutes   *int    `json:"reuseWithinMinutes,omitempty"`
+	CloudflareOptimize   *bool   `json:"cloudflareOptimize,omitempty"`
+	CloudflareSource     *string `json:"cloudflareSource,omitempty"`
+	CloudflareCacheDays  *int    `json:"cloudflareCacheDays,omitempty"`
+}
+
+// SpeedPatch applies explicit partial updates to SpeedConfig.
+type SpeedPatch struct {
+	Enabled  *bool   `json:"enabled,omitempty"`
+	Seconds  *int    `json:"seconds,omitempty"`
+	MaxBytes *int64  `json:"maxBytes,omitempty"`
+	ProbeURL *string `json:"probeUrl,omitempty"`
+}
+
+// ScorePatch applies explicit partial updates to ScoreConfig.
+type ScorePatch struct {
+	LatencyWeight *float64 `json:"latencyWeight,omitempty"`
+	SpeedWeight   *float64 `json:"speedWeight,omitempty"`
+}
+
+// HostsPatch applies explicit partial updates to HostsConfig.
+type HostsPatch struct {
+	LoopbackIP *string `json:"loopbackIP,omitempty"`
+	Tag        *string `json:"tag,omitempty"`
+	FlushDNS   *bool   `json:"flushDns,omitempty"`
+	FlushTimes *int    `json:"flushTimes,omitempty"`
+	Backup     *bool   `json:"backup,omitempty"`
+}
+
+// SpeedTestRunRequest optionally configures an on-demand speed test run.
+type SpeedTestRunRequest struct {
+	RequestID      string   `json:"requestId,omitempty"`
+	RuleIDs        []string `json:"ruleIds,omitempty"`
+	ApplyOnSuccess *bool    `json:"applyOnSuccess,omitempty"`
+	Source         string   `json:"source,omitempty"`
 }
 
 // SchedulerConfig configures background refresh and health checking.
@@ -352,6 +429,7 @@ type Config struct {
 	Score             ScoreConfig             `yaml:"score" json:"score"`
 	Hosts             HostsConfig             `yaml:"hosts" json:"hosts"`
 	Proxy             ProxyConfig             `yaml:"proxy" json:"proxy"`
+	DNSServer         DNSServerConfig         `yaml:"dnsServer,omitempty" json:"dnsServer"`
 	Scheduler         SchedulerConfig         `yaml:"scheduler" json:"scheduler"`
 	IPAutoUpdate      IPAutoUpdateConfig      `yaml:"ipAutoUpdate" json:"ipAutoUpdate"`
 	SpeedTestSchedule SpeedTestScheduleConfig `yaml:"speedTestSchedule,omitempty" json:"speedTestSchedule,omitempty"`
@@ -367,35 +445,45 @@ type ConfigResponse struct {
 
 // ConfigPatchRequest applies explicit allowlisted partial updates to Core's configuration.
 type ConfigPatchRequest struct {
-	ExpectedVersion       *int64                  `json:"expectedVersion,omitempty"`
-	Language              *string                 `json:"language,omitempty"`
-	HostsOptimize         *bool                   `json:"hostsOptimize,omitempty"`
-	SNIGuard              *bool                   `json:"sniGuard,omitempty"`
-	HostsMode             *string                 `json:"hostsMode,omitempty"`
-	LoopbackIP            *string                 `json:"loopbackIP,omitempty"`
-	RefreshSec            *int                    `json:"refreshIntervalSec,omitempty"`
-	HealthSec             *int                    `json:"healthCheckSec,omitempty"`
-	RefreshStartup        *bool                   `json:"refreshOnStartup,omitempty"`
-	AutoStart             *bool                   `json:"autoStart,omitempty"`
-	ProxyEnabled          *bool                   `json:"proxyEnabled,omitempty"`
-	ProxyListen           *string                 `json:"proxyListen,omitempty"`
-	ProxyHTTPListen       *string                 `json:"proxyHttpListen,omitempty"`
-	ProxySNIMode          *string                 `json:"proxySniMode,omitempty"`
-	ProxyAllowAll         *bool                   `json:"proxyAllowAll,omitempty"`
-	ProxyAllowed          *[]string               `json:"proxyAllowedDomains,omitempty"`
-	ControlAllowedOrigins *[]string               `json:"controlAllowedOrigins,omitempty"`
-	CFOptimize            *bool                   `json:"cloudflareOptimize,omitempty"`
-	CFCustomIPs           *[]string               `json:"cloudflareCustomIPs,omitempty"`
-	CDNCustomIPs          *map[string][]string    `json:"cdnCustomIPs,omitempty"`
-	CDNSources            *map[string]string      `json:"cdnSources,omitempty"`
-	SpeedEnabled          *bool                   `json:"speedEnabled,omitempty"`
-	PreferFamily          *string                 `json:"preferFamily,omitempty"`
-	IPAutoUpdate          *IPAutoUpdatePatch      `json:"ipAutoUpdate,omitempty"`
-	SpeedTestSchedule     *SpeedTestSchedulePatch `json:"speedTestSchedule,omitempty"`
-	LogLevel              *string                 `json:"logLevel,omitempty"`
-	LogFileEnabled        *bool                   `json:"logFileEnabled,omitempty"`
-	LogMaxFileMB          *int                    `json:"logMaxFileMB,omitempty"`
-	LogMaxBackups         *int                    `json:"logMaxBackups,omitempty"`
+	ExpectedVersion               *int64                  `json:"expectedVersion,omitempty"`
+	Language                      *string                 `json:"language,omitempty"`
+	HostsOptimize                 *bool                   `json:"hostsOptimize,omitempty"`
+	SNIGuard                      *bool                   `json:"sniGuard,omitempty"`
+	HostsMode                     *string                 `json:"hostsMode,omitempty"`
+	LoopbackIP                    *string                 `json:"loopbackIP,omitempty"`
+	RefreshSec                    *int                    `json:"refreshIntervalSec,omitempty"`
+	HealthSec                     *int                    `json:"healthCheckSec,omitempty"`
+	RefreshStartup                *bool                   `json:"refreshOnStartup,omitempty"`
+	AutoStart                     *bool                   `json:"autoStart,omitempty"`
+	ProxyEnabled                  *bool                   `json:"proxyEnabled,omitempty"`
+	ProxyListen                   *string                 `json:"proxyListen,omitempty"`
+	ProxyHTTPListen               *string                 `json:"proxyHttpListen,omitempty"`
+	ProxySNIMode                  *string                 `json:"proxySniMode,omitempty"`
+	ProxyAllowAll                 *bool                   `json:"proxyAllowAll,omitempty"`
+	ProxyAllowed                  *[]string               `json:"proxyAllowedDomains,omitempty"`
+	ControlAllowedOrigins         *[]string               `json:"controlAllowedOrigins,omitempty"`
+	CFOptimize                    *bool                   `json:"cloudflareOptimize,omitempty"`
+	CFCustomIPs                   *[]string               `json:"cloudflareCustomIPs,omitempty"`
+	CDNCustomIPs                  *map[string][]string    `json:"cdnCustomIPs,omitempty"`
+	CDNSources                    *map[string]string      `json:"cdnSources,omitempty"`
+	SpeedEnabled                  *bool                   `json:"speedEnabled,omitempty"`
+	PreferFamily                  *string                 `json:"preferFamily,omitempty"`
+	IPAutoUpdate                  *IPAutoUpdatePatch      `json:"ipAutoUpdate,omitempty"`
+	SpeedTestSchedule             *SpeedTestSchedulePatch `json:"speedTestSchedule,omitempty"`
+	LogLevel                      *string                 `json:"logLevel,omitempty"`
+	LogFileEnabled                *bool                   `json:"logFileEnabled,omitempty"`
+	LogMaxFileMB                  *int                    `json:"logMaxFileMB,omitempty"`
+	LogMaxBackups                 *int                    `json:"logMaxBackups,omitempty"`
+	Resolvers                     *[]ResolverConfig       `json:"resolvers,omitempty"`
+	FallbackToSystem              *bool                   `json:"fallbackToSystem,omitempty"`
+	Probe                         *ProbePatch             `json:"probe,omitempty"`
+	Speed                         *SpeedPatch             `json:"speed,omitempty"`
+	Score                         *ScorePatch             `json:"score,omitempty"`
+	Hosts                         *HostsPatch             `json:"hosts,omitempty"`
+	ProxyIdleTimeoutSec           *int                    `json:"proxyIdleTimeoutSec,omitempty"`
+	ProxyMaxConnections           *int                    `json:"proxyMaxConnections,omitempty"`
+	ProxyResponseHeaderTimeoutSec *int                    `json:"proxyResponseHeaderTimeoutSec,omitempty"`
+	DNSServer                     *DNSServerPatch         `json:"dnsServer,omitempty"`
 }
 
 // CARotateRequest configures local Root CA rotation.
@@ -473,9 +561,12 @@ type RuleImportRequest struct {
 
 // RuleImportResponse summarizes imported rules.
 type RuleImportResponse struct {
-	Version  int64 `json:"version"`
-	Imported int   `json:"imported"`
-	Total    int   `json:"total"`
+	Version           int64    `json:"version"`
+	Imported          int      `json:"imported"`
+	Total             int      `json:"total"`
+	CustomIPsImported int      `json:"customIpsImported,omitempty"`
+	IPFeedsImported   int      `json:"ipFeedsImported,omitempty"`
+	Warnings          []string `json:"warnings,omitempty"`
 }
 
 // HostsEntry represents one domain -> IP mapping managed by NetworkHelper.
@@ -531,21 +622,22 @@ type ResolverNodeResult struct {
 
 // CandidateMetric holds multi-round probe measurements for a candidate IP.
 type CandidateMetric struct {
-	IP             string          `json:"ip"`
-	Family         string          `json:"family"` // ipv4 | ipv6
-	Source         string          `json:"source"` // dns | static | cloudflare
-	TCPReachable   bool            `json:"tcpReachable"`
-	TCPLatencyMs   float64         `json:"tcpLatencyMs"`
-	JitterMs       float64         `json:"jitterMs"`
-	ICMPLatencyMs  float64         `json:"icmpLatencyMs,omitempty"`
-	TLSChecked     bool            `json:"tlsChecked"`
-	TLSValid       bool            `json:"tlsValid"`
-	TLSLatencyMs   float64         `json:"tlsLatencyMs,omitempty"`
-	TLSErrorKind   string          `json:"tlsErrorKind,omitempty"` // reset | timeout | cert | refused | other
-	TLSError       string          `json:"tlsError,omitempty"`
-	DomainTLSValid map[string]bool `json:"domainTlsValid,omitempty"`
-	SpeedBytesSec  float64         `json:"speedBytesSec,omitempty"`
-	Score          float64         `json:"score"`
+	IP              string          `json:"ip"`
+	Family          string          `json:"family"` // ipv4 | ipv6
+	Source          string          `json:"source"` // dns | static | cloudflare
+	TCPReachable    bool            `json:"tcpReachable"`
+	TCPLatencyMs    float64         `json:"tcpLatencyMs"`
+	JitterMs        float64         `json:"jitterMs"`
+	ICMPLatencyMs   float64         `json:"icmpLatencyMs,omitempty"`
+	TLSChecked      bool            `json:"tlsChecked"`
+	TLSValid        bool            `json:"tlsValid"`
+	TLSLatencyMs    float64         `json:"tlsLatencyMs,omitempty"`
+	TLSErrorKind    string          `json:"tlsErrorKind,omitempty"` // reset | timeout | cert | refused | other
+	TLSError        string          `json:"tlsError,omitempty"`
+	DomainTLSValid  map[string]bool `json:"domainTlsValid,omitempty"`
+	ResolvedDomains []string        `json:"resolvedDomains,omitempty"`
+	SpeedBytesSec   float64         `json:"speedBytesSec,omitempty"`
+	Score           float64         `json:"score"`
 }
 
 // DomainSelection records the winning IP(s) for a specific domain.
@@ -572,6 +664,7 @@ type RuleProbeResult struct {
 	SNIRescued       bool                 `json:"sniRescued,omitempty"`
 	SystemFallback   bool                 `json:"systemFallback,omitempty"`
 	CloudflareActive bool                 `json:"cloudflareActive,omitempty"`
+	CDNProviders     []string             `json:"cdnProviders,omitempty"`
 	Reason           string               `json:"reason,omitempty"`
 	SelectedIP       string               `json:"selectedIp,omitempty"`
 	SelectedIPv6     string               `json:"selectedIpv6,omitempty"`
@@ -596,19 +689,22 @@ type HostsDiffEntry struct {
 
 // ApplyPlan represents a single-use, time-bounded preview ready for commit.
 type ApplyPlan struct {
-	PlanID        string            `json:"planId"`
-	CreatedAt     time.Time         `json:"createdAt"`
-	ExpiresAt     time.Time         `json:"expiresAt"`
-	Mode          string            `json:"mode"`
-	Modes         ModeStatus        `json:"modes"`
-	ConfigVersion int64             `json:"configVersion"`
-	RulesVersion  int64             `json:"rulesVersion"`
-	HostsDigest   string            `json:"hostsDigest"`
-	Consumed      bool              `json:"consumed"`
-	Entries       []HostsEntry      `json:"entries"`
-	Changes       []HostsDiffEntry  `json:"changes"`
-	Results       []RuleProbeResult `json:"results"`
-	Summary       PlanSummary       `json:"summary"`
+	PlanID             string            `json:"planId"`
+	CreatedAt          time.Time         `json:"createdAt"`
+	ExpiresAt          time.Time         `json:"expiresAt"`
+	Mode               string            `json:"mode"`
+	Modes              ModeStatus        `json:"modes"`
+	ConfigVersion      int64             `json:"configVersion"`
+	RulesVersion       int64             `json:"rulesVersion"`
+	HostsDigest        string            `json:"hostsDigest"`
+	Consumed           bool              `json:"consumed"`
+	Entries            []HostsEntry      `json:"entries"`
+	Changes            []HostsDiffEntry  `json:"changes"`
+	Results            []RuleProbeResult `json:"results"`
+	Summary            PlanSummary       `json:"summary"`
+	SkippedNoCandidate int               `json:"skippedNoCandidate,omitempty"`
+	SkippedRules       []string          `json:"skippedRules,omitempty"`
+	Warnings           []string          `json:"warnings,omitempty"`
 }
 
 // PlanSummary counts mapping transitions.
@@ -674,6 +770,7 @@ type ProxyStatus struct {
 	Running         bool      `json:"running"`
 	Listen          string    `json:"listen"`
 	HTTPListen      string    `json:"httpListen"`
+	HTTPListenError string    `json:"httpListenError,omitempty"`
 	SNIMode         string    `json:"sniMode"`
 	AllowAll        bool      `json:"allowAll"`
 	AllowedCount    int       `json:"allowedCount"`
@@ -804,6 +901,7 @@ type ProbeJobRequest struct {
 	RuleIDs   []string `json:"ruleIds,omitempty"`
 	Fresh     bool     `json:"fresh,omitempty"`
 	WithSpeed bool     `json:"withSpeed,omitempty"`
+	Force     bool     `json:"force,omitempty"`
 	Source    string   `json:"source,omitempty"`
 }
 
@@ -816,7 +914,8 @@ type ResolverBenchRequest struct {
 
 // RestoreRequest restores hosts entries.
 type RestoreRequest struct {
-	FromBackup bool `json:"fromBackup,omitempty"`
+	FromBackup     bool `json:"fromBackup,omitempty"`
+	RestoreInitial bool `json:"restoreInitial,omitempty"`
 }
 
 // SchedulerStartRequest optionally overrides intervals at runtime.
@@ -897,6 +996,46 @@ type AuditEntry struct {
 	Meta      map[string]any `json:"meta,omitempty"`
 }
 
+// HostsBackupDocument represents the raw content of a stored hosts backup snapshot.
+type HostsBackupDocument struct {
+	ID        string    `json:"id"`
+	CreatedAt time.Time `json:"createdAt"`
+	SizeBytes int64     `json:"sizeBytes"`
+	Content   string    `json:"content"`
+}
+
+// DNSResolveResponse reports the result of resolving a single domain through Core's DNS cascade.
+type DNSResolveResponse struct {
+	Domain         string               `json:"domain"`
+	IPs            []string             `json:"ips"`
+	SystemFallback bool                 `json:"systemFallback,omitempty"`
+	Stats          []ResolverNodeResult `json:"stats,omitempty"`
+	DurationMs     int64                `json:"durationMs"`
+}
+
+// ProxyUpstreamsResponse reports the active domain -> upstream IP routing map used by the local proxy.
+type ProxyUpstreamsResponse struct {
+	Upstreams map[string][]string `json:"upstreams"`
+}
+
+// ProxySNICacheEntry reports one cached upstream SNI evasion strategy decision.
+type ProxySNICacheEntry struct {
+	Host      string    `json:"host"`
+	Mode      string    `json:"mode"`
+	ExpiresAt time.Time `json:"expiresAt,omitzero"`
+}
+
+// ProxySNICacheResponse lists all non-expired SNI strategy cache entries.
+type ProxySNICacheResponse struct {
+	Entries []ProxySNICacheEntry `json:"entries"`
+}
+
+// StateResetResponse summarizes an explicit state.json reset/recovery action.
+type StateResetResponse struct {
+	Reset      bool   `json:"reset"`
+	BackupPath string `json:"backupPath,omitempty"`
+}
+
 // SSETicketResponse returns a short-lived single-use SSE stream ticket so long-lived
 // bearer secrets never appear in browser EventSource URLs.
 type SSETicketResponse struct {
@@ -917,6 +1056,7 @@ type Snapshot struct {
 	Groups            []RuleGroup             `json:"groups"`
 	Hosts             HostsStatus             `json:"hosts"`
 	Proxy             ProxyStatus             `json:"proxy"`
+	DNSServer         DNSServerStatus         `json:"dnsServer"`
 	CA                CAStatus                `json:"ca"`
 	Redirect          RedirectStatus          `json:"redirect"`
 	Scheduler         SchedulerStatus         `json:"scheduler"`

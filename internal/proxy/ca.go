@@ -100,6 +100,12 @@ func InspectCA(ctx context.Context, caDir string, cfg v1.ProxyConfig) v1.CAStatu
 	pair, err := LoadCA(caDir)
 	if err != nil {
 		st.Error = err.Error()
+		if certOnly, cerr := loadExistingCACert(caDir); cerr == nil && certOnly != nil && certOnly.Cert != nil {
+			st.FingerprintSHA256 = certOnly.Fingerprint
+			st.Subject = certOnly.Cert.Subject.String()
+			st.NotBefore = certOnly.Cert.NotBefore
+			st.NotAfter = certOnly.Cert.NotAfter
+		}
 		return st
 	}
 	st.Valid = st.PermissionsSafe
@@ -301,6 +307,15 @@ func InstallCATrust(ctx context.Context, caDir string, cfg v1.ProxyConfig) (v1.C
 	return InspectCA(ctx, caDir, cfg), nil
 }
 
+// ReadCACertPEM reads and validates the public Root CA certificate PEM bytes from caDir.
+func ReadCACertPEM(caDir string) ([]byte, error) {
+	pair, err := loadExistingCACert(caDir)
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte(nil), pair.CertPEM...), nil
+}
+
 // loadExistingCACert parses an existing CA certificate PEM from caDir independently of expiry
 // or private key checks so expired or mismatched CAs can still be cleanly removed from OS/NSS
 // trust stores during rotation or removal.
@@ -374,6 +389,7 @@ type leafInflight struct {
 // LeafCertCache dynamically issues and LRU-caches per-hostname TLS leaf certificates signed by CAPair.
 type LeafCertCache struct {
 	ca       *CAPair
+	gen      uint64
 	capacity int
 
 	mu       sync.Mutex
@@ -407,6 +423,21 @@ func (c *LeafCertCache) Size() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.order.Len()
+}
+
+// ReloadCA atomically swaps the signing Root CA pair and clears cached leaf certificates so
+// rotated CAs take effect immediately for new TLS handshakes without dropping active connections.
+func (c *LeafCertCache) ReloadCA(newPair *CAPair) {
+	if c == nil || newPair == nil {
+		return
+	}
+	c.mu.Lock()
+	c.ca = newPair
+	c.gen++
+	c.order.Init()
+	clear(c.items)
+	clear(c.inflight)
+	c.mu.Unlock()
 }
 
 // RotateCA atomically rotates the local Root CA under ca.nh.lock:
@@ -547,13 +578,17 @@ func (c *LeafCertCache) CertificateFor(host string) (*tls.Certificate, error) {
 	}
 	call := &leafInflight{done: make(chan struct{})}
 	c.inflight[host] = call
+	ca := c.ca
+	gen := c.gen
 	c.mu.Unlock()
 
-	leaf, expires, err := c.signLeaf(host)
+	leaf, expires, err := signLeafWithCA(ca, host)
 
 	c.mu.Lock()
-	delete(c.inflight, host)
-	if err == nil {
+	if cur, ok := c.inflight[host]; ok && cur == call {
+		delete(c.inflight, host)
+	}
+	if err == nil && c.gen == gen {
 		if existing, ok := c.items[host]; ok {
 			c.order.MoveToFront(existing)
 			existing.Value.(*leafCacheItem).cert = leaf
@@ -578,7 +613,10 @@ func (c *LeafCertCache) CertificateFor(host string) (*tls.Certificate, error) {
 	return leaf, err
 }
 
-func (c *LeafCertCache) signLeaf(host string) (*tls.Certificate, time.Time, error) {
+func signLeafWithCA(ca *CAPair, host string) (*tls.Certificate, time.Time, error) {
+	if ca == nil || ca.Cert == nil || ca.Key == nil {
+		return nil, time.Time{}, ErrCANotInitialized
+	}
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, time.Time{}, err
@@ -589,8 +627,8 @@ func (c *LeafCertCache) signLeaf(host string) (*tls.Certificate, time.Time, erro
 	}
 	now := time.Now().UTC()
 	exp := now.AddDate(0, 6, 0)
-	if !c.ca.Cert.NotAfter.IsZero() && exp.After(c.ca.Cert.NotAfter) {
-		exp = c.ca.Cert.NotAfter
+	if !ca.Cert.NotAfter.IsZero() && exp.After(ca.Cert.NotAfter) {
+		exp = ca.Cert.NotAfter
 	}
 	subj := pkix.Name{
 		Organization: []string{"NetworkHelper Local Proxy"},
@@ -608,13 +646,13 @@ func (c *LeafCertCache) signLeaf(host string) (*tls.Certificate, time.Time, erro
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		DNSNames:     []string{host},
 	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, c.ca.Cert, &priv.PublicKey, c.ca.Key)
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.Cert, &priv.PublicKey, ca.Key)
 	if err != nil {
 		return nil, time.Time{}, err
 	}
 	parsedLeaf, _ := x509.ParseCertificate(der)
 	tlsCert := &tls.Certificate{
-		Certificate: [][]byte{der, c.ca.Cert.Raw},
+		Certificate: [][]byte{der, ca.Cert.Raw},
 		PrivateKey:  priv,
 		Leaf:        parsedLeaf,
 	}

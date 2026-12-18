@@ -97,9 +97,9 @@ func TestMeasureThroughputWithSNIPartitionsBudgetAcrossModes(t *testing.T) {
 	roots := x509.NewCertPool()
 	roots.AddCert(parsed)
 
-	// Stall forever when wire SNI is decoy ("edge-probe.invalid"), succeed immediately on empty SNI!
+	// Stall forever when wire SNI is decoy ("edge-*.invalid"), succeed immediately on empty SNI!
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.TLS != nil && r.TLS.ServerName == "edge-probe.invalid" {
+		if r.TLS != nil && isRandomDecoySNI(r.TLS.ServerName) {
 			time.Sleep(5 * time.Second)
 			return
 		}

@@ -132,10 +132,23 @@ func (p *PlanRegistry) validateLocked(planID string, curConfigVer, curRulesVer i
 	return *pl, nil
 }
 
-// InvalidateAll clears all unconsumed plans when config, rules, or hosts change.
+// InvalidateAll clears all unconsumed plans when config, rules, or hosts change,
+// retaining TTL-bounded consumed tombstones (stripped of heavy slices) so duplicate
+// re-commits reliably return 409 PLAN_CONFLICT instead of 404 NOT_FOUND.
 func (p *PlanRegistry) InvalidateAll() {
+	now := time.Now().UTC()
 	p.mu.Lock()
-	clear(p.plans)
+	for id, pl := range p.plans {
+		if pl.Consumed && !now.After(pl.ExpiresAt) {
+			pl.Entries = nil
+			pl.Changes = nil
+			pl.Results = nil
+			pl.SkippedRules = nil
+			pl.Warnings = nil
+			continue
+		}
+		delete(p.plans, id)
+	}
 	p.mu.Unlock()
 }
 

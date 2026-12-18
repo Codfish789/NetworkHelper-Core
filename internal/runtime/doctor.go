@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -52,10 +53,20 @@ func RunReadOnlyDoctor(ctx context.Context, opts ReadOnlyDoctorOptions) (v1.Doct
 	}
 
 	var subs []v1.Subscription
+	var subsErr error
 	subsPath := filepath.Join(absDir, "subscriptions.yaml")
 	if _, serr := os.Stat(subsPath); serr == nil {
 		if ss, err := catalog.OpenSubscriptionStore(subsPath); err == nil {
 			subs, _ = ss.Snapshot()
+		} else {
+			subsErr = err
+		}
+	}
+	var rulesErr error
+	rulesPath := filepath.Join(absDir, "rules.yaml")
+	if _, serr := os.Stat(rulesPath); serr == nil {
+		if _, err := catalog.OpenStore(rulesPath); err != nil {
+			rulesErr = err
 		}
 	}
 
@@ -80,6 +91,8 @@ func RunReadOnlyDoctor(ctx context.Context, opts ReadOnlyDoctorOptions) (v1.Doct
 		hostsMgr:     hostsMgr,
 		proxyStatus:  v1.ProxyStatus{Running: false, Listen: cfg.Proxy.Listen, SNIMode: cfg.Proxy.SNIMode},
 		subs:         subs,
+		rulesErr:     rulesErr,
+		subsErr:      subsErr,
 		ipStatus:     ipSt,
 		explicitLang: opts.ExplicitLang,
 		acceptLang:   opts.AcceptLang,
@@ -107,36 +120,40 @@ func (d *Daemon) runDoctorInternal(ctx context.Context, explicitLang, acceptLang
 	cfg, _ := d.cfgStore.Snapshot()
 	subs, _ := d.subStore.Snapshot()
 	return buildDoctorReport(ctx, doctorInput{
-		cfg:            cfg,
-		dataDir:        d.dataDir,
-		mode:           d.mode,
-		hostsMgr:       d.hostsMgr,
-		hostsStatus:    hostsStatus,
-		proxyStatus:    d.proxySrv.Status(),
-		subs:           subs,
-		ipStatus:       d.ipUpdater.Status(),
-		auditWriteErrs: d.auditLog.WriteErrors(),
-		auditLastErr:   d.auditLog.LastWriteError(),
-		explicitLang:   explicitLang,
-		acceptLang:     acceptLang,
-		passive:        false,
+		cfg:              cfg,
+		dataDir:          d.dataDir,
+		mode:             d.mode,
+		hostsMgr:         d.hostsMgr,
+		hostsStatus:      hostsStatus,
+		proxyStatus:      d.proxySrv.Status(),
+		redirectStatusFn: d.checkRedirectStatus,
+		subs:             subs,
+		ipStatus:         d.ipUpdater.Status(),
+		auditWriteErrs:   d.auditLog.WriteErrors(),
+		auditLastErr:     d.auditLog.LastWriteError(),
+		explicitLang:     explicitLang,
+		acceptLang:       acceptLang,
+		passive:          false,
 	})
 }
 
 type doctorInput struct {
-	cfg            v1.Config
-	dataDir        string
-	mode           string
-	hostsMgr       *hosts.Manager
-	hostsStatus    *v1.HostsStatus
-	proxyStatus    v1.ProxyStatus
-	subs           []v1.Subscription
-	ipStatus       v1.IPAutoUpdateStatus
-	auditWriteErrs int64
-	auditLastErr   string
-	explicitLang   string
-	acceptLang     string
-	passive        bool
+	cfg              v1.Config
+	dataDir          string
+	mode             string
+	hostsMgr         *hosts.Manager
+	hostsStatus      *v1.HostsStatus
+	proxyStatus      v1.ProxyStatus
+	redirectStatusFn func(context.Context, v1.Config) v1.RedirectStatus
+	subs             []v1.Subscription
+	rulesErr         error
+	subsErr          error
+	ipStatus         v1.IPAutoUpdateStatus
+	auditWriteErrs   int64
+	auditLastErr     string
+	explicitLang     string
+	acceptLang       string
+	passive          bool
 }
 
 func shortFingerprint(fp string) string {
@@ -194,6 +211,12 @@ func buildDoctorReport(ctx context.Context, in doctorInput) v1.DoctorReport {
 			tr("doctor.control_bind.detail", cfg.Control.Listen),
 			tr("doctor.control_bind.hint"))
 	}
+	if in.rulesErr != nil {
+		add("rules-file", "Rules Catalog", "fail", in.rulesErr.Error(), "Fix or remove invalid entries in rules.yaml.")
+	}
+	if in.subsErr != nil {
+		add("subscriptions-file", "Subscriptions Catalog", "fail", in.subsErr.Error(), "Fix or remove invalid entries in subscriptions.yaml.")
+	}
 
 	// 2. Hosts Writability & Marker Integrity
 	var hStatus v1.HostsStatus
@@ -248,6 +271,14 @@ func buildDoctorReport(ctx context.Context, in doctorInput) v1.DoctorReport {
 		} else {
 			add("proxy-state", tr("doctor.proxy.name"), "ok", tr("doctor.proxy.stopped_free", cfg.Proxy.Listen), "")
 		}
+		if cfg.Proxy.HTTPListen != "" && cfg.Proxy.HTTPListen != config.ProxyHTTPOff {
+			if hconn, herr := net.DialTimeout("tcp", cfg.Proxy.HTTPListen, 150*time.Millisecond); herr == nil {
+				_ = hconn.Close()
+				add("proxy-http-port", "Proxy HTTP Listener", "warn",
+					fmt.Sprintf("HTTP listener %s is already accepting TCP connections", cfg.Proxy.HTTPListen),
+					"Set proxy.httpListen to \"off\" or stop the conflicting service; HTTPS listener still runs independently.")
+			}
+		}
 	}
 
 	if cfg.Proxy.AllowAll {
@@ -263,7 +294,12 @@ func buildDoctorReport(ctx context.Context, in doctorInput) v1.DoctorReport {
 	}
 
 	// 4. Loopback Redirect
-	rStatus := redirect.Status(ctx, cfg)
+	var rStatus v1.RedirectStatus
+	if in.redirectStatusFn != nil {
+		rStatus = in.redirectStatusFn(ctx, cfg)
+	} else {
+		rStatus = redirect.Status(ctx, cfg)
+	}
 	if rStatus.Needed {
 		if rStatus.Installed {
 			add("redirect", tr("doctor.redirect.name"), "ok", rStatus.Detail, "")
@@ -304,6 +340,12 @@ func buildDoctorReport(ctx context.Context, in doctorInput) v1.DoctorReport {
 				st = "warn"
 			}
 			add("ca-trust", tr("doctor.ca_trust.name"), st, caSt.SystemTrustDetail, tr("doctor.ca_trust.install_hint"))
+		}
+		if caSt.CertPath != "" && (cfg.Modes.SNIGuard || cfg.Proxy.Enabled) {
+			add("ca-runtimes", "Non-System CA Runtimes", "ok",
+				fmt.Sprintf("Root CA PEM: %s", caSt.CertPath),
+				fmt.Sprintf("Clients ignoring the OS trust store need explicit CA configuration: Python (REQUESTS_CA_BUNDLE=%s / SSL_CERT_FILE=%s), Node.js (NODE_EXTRA_CA_CERTS=%s), Git (git config --global http.sslCAInfo %s), Firefox (policies.json ImportEnterpriseRoots=true).",
+					caSt.CertPath, caSt.CertPath, caSt.CertPath, caSt.CertPath))
 		}
 	}
 

@@ -18,7 +18,7 @@ func TestClientRejectsNon2xxAndOversizedResponses(t *testing.T) {
 			w.WriteHeader(http.StatusFound)
 		case "/api/v1/rules/export":
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(strings.Repeat("x", (8<<20)+64)))
+			_, _ = w.Write([]byte(strings.Repeat("x", (16<<20)+64)))
 		case "/api/v1/doctor":
 			if r.URL.Query().Get("lang") != "zh-CN" {
 				w.WriteHeader(http.StatusBadRequest)

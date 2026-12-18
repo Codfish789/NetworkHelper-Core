@@ -222,16 +222,25 @@ func (m *SubscriptionManager) Delete(ctx context.Context, id string, removeRules
 // SyncOne pulls cloud configuration from subscription id, reconciles its local rules,
 // updates any cloud edge IP pool entries & IP feeds, and optionally applies changes locally.
 func (m *SubscriptionManager) SyncOne(ctx context.Context, id string, req v1.SubscriptionSyncRequest) (v1.SubscriptionSyncResult, error) {
+	res, _, err := m.syncOneInternal(ctx, id, req, false)
+	return res, err
+}
+
+func (m *SubscriptionManager) syncOneInternal(ctx context.Context, id string, req v1.SubscriptionSyncRequest, deferApply bool) (v1.SubscriptionSyncResult, bool, error) {
 	start := time.Now()
 	id = strings.TrimSpace(id)
 	if !m.beginSync(id) {
-		return v1.SubscriptionSyncResult{}, v1.NewAPIError(v1.ErrCodeJobBusy, "subscription sync or deletion already in progress for "+id, true, nil)
+		return v1.SubscriptionSyncResult{}, false, v1.NewAPIError(v1.ErrCodeJobBusy, "subscription sync or deletion already in progress for "+id, true, nil)
 	}
 	defer m.endSync(id)
 
 	sub, ok := m.daemon.subStore.Get(id)
 	if !ok {
-		return v1.SubscriptionSyncResult{}, v1.NewAPIError(v1.ErrCodeNotFound, "subscription not found: "+id, false, nil)
+		return v1.SubscriptionSyncResult{}, false, v1.NewAPIError(v1.ErrCodeNotFound, "subscription not found: "+id, false, nil)
+	}
+	if !sub.Enabled {
+		m.daemon.cfPool.SetSubscriptionIPs(id, nil)
+		m.daemon.cfPool.SetSubscriptionFeeds(id, nil)
 	}
 	m.daemon.logs.Debug("subscriptions", fmt.Sprintf("Starting sync for subscription %s", id), map[string]any{
 		"subscriptionId": id,
@@ -268,6 +277,13 @@ func (m *SubscriptionManager) SyncOne(ctx context.Context, id string, req v1.Sub
 		Signature:        sub.Signature,
 	})
 	if err != nil {
+		if errors.Is(err, context.Canceled) && ctx.Err() != nil {
+			return v1.SubscriptionSyncResult{
+				SubscriptionID: id,
+				SyncedAt:       now,
+				Error:          err.Error(),
+			}, false, err
+		}
 		m.daemon.auditLog.Record("subscription.sync", "subscription:"+id, "error", err.Error(), nil)
 		m.daemon.logs.Warn("subscriptions", fmt.Sprintf("Subscription %s sync failed", id), map[string]any{
 			"subscriptionId": id,
@@ -284,7 +300,7 @@ func (m *SubscriptionManager) SyncOne(ctx context.Context, id string, req v1.Sub
 			SubscriptionID: id,
 			SyncedAt:       now,
 			Error:          err.Error(),
-		}, v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), true, nil)
+		}, false, v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), true, nil)
 	}
 
 	unchanged := notModified || (!req.Force && hashHex != "" && sub.LastHash != "" && hashHex == sub.LastHash)
@@ -308,7 +324,8 @@ func (m *SubscriptionManager) SyncOne(ctx context.Context, id string, req v1.Sub
 			RuleCount:      sub.RuleCount,
 			SyncedAt:       now,
 		}
-		if req.Apply {
+		wantsApply := sub.Enabled && req.Apply
+		if wantsApply && !deferApply {
 			outcome, aerr := m.daemon.DirectApply(ctx, v1.ProbeJobRequest{Fresh: true, Source: "subscription:" + id}, nil)
 			if aerr != nil {
 				res.Error = "apply failed: " + aerr.Error()
@@ -338,7 +355,31 @@ func (m *SubscriptionManager) SyncOne(ctx context.Context, id string, req v1.Sub
 		})
 		m.daemon.bus.Publish("subscription.synced", "", res)
 		m.publishList()
-		return res, nil
+		return res, wantsApply && deferApply, nil
+	}
+
+	if !sub.Enabled {
+		// Disabled subscription: fetch succeeded and metadata is cached, but skip modifying active rules or hosts.
+		recordSync(func(s *v1.Subscription) {
+			s.LastSyncAt = now
+			s.LastSuccessAt = now
+			s.NextSyncAt = time.Time{}
+			s.LastETag = etag
+			s.LastHash = hashHex
+			s.RuleCount = len(pack.Rules)
+			s.CachedCustomIPs = append([]string(nil), pack.CloudflareCustomIPs...)
+			s.CachedIPFeeds = append([]string(nil), pack.IPFeeds...)
+			s.LastError = ""
+		})
+		res := v1.SubscriptionSyncResult{
+			SubscriptionID: id,
+			Changed:        false,
+			RuleCount:      len(pack.Rules),
+			SyncedAt:       now,
+		}
+		m.daemon.bus.Publish("subscription.synced", "", res)
+		m.publishList()
+		return res, false, nil
 	}
 
 	// Prepare incoming rules with optional group prefix and subscription ownership.
@@ -367,7 +408,7 @@ func (m *SubscriptionManager) SyncOne(ctx context.Context, id string, req v1.Sub
 			SubscriptionID: id,
 			SyncedAt:       now,
 			Error:          rerr.Error(),
-		}, v1.NewAPIError(v1.ErrCodeValidationFailed, rerr.Error(), false, nil)
+		}, false, v1.NewAPIError(v1.ErrCodeValidationFailed, rerr.Error(), false, nil)
 	}
 
 	if sub.Enabled {
@@ -391,7 +432,8 @@ func (m *SubscriptionManager) SyncOne(ctx context.Context, id string, req v1.Sub
 		SyncedAt:       now,
 	}
 
-	if sub.AutoApply || req.Apply {
+	wantsApply := sub.AutoApply || req.Apply
+	if wantsApply && !deferApply {
 		outcome, aerr := m.daemon.DirectApply(ctx, v1.ProbeJobRequest{Fresh: true, Source: "subscription:" + id}, nil)
 		if aerr != nil {
 			res.Error = "rules synced, local apply failed: " + aerr.Error()
@@ -428,7 +470,7 @@ func (m *SubscriptionManager) SyncOne(ctx context.Context, id string, req v1.Sub
 	})
 	m.daemon.bus.Publish("subscription.synced", "", res)
 	m.publishList()
-	return res, nil
+	return res, wantsApply && deferApply, nil
 }
 
 // Preview performs a dry-run pull + cryptographic verification of subscription id and returns
@@ -492,21 +534,49 @@ func (m *SubscriptionManager) Preview(ctx context.Context, id string) (v1.Subscr
 	return res, nil
 }
 
-// SyncAll synchronizes all enabled subscriptions sequentially and returns per-subscription results.
+// SyncAll synchronizes all enabled subscriptions sequentially and returns per-subscription results,
+// coalescing any requested or autoApply hosts updates into at most one trailing DirectApply.
 func (m *SubscriptionManager) SyncAll(ctx context.Context, req v1.SubscriptionSyncRequest) ([]v1.SubscriptionSyncResult, error) {
 	subs, _ := m.daemon.subStore.Snapshot()
 	results := make([]v1.SubscriptionSyncResult, 0, len(subs))
+	var applyIdxs []int
 	for _, sub := range subs {
 		if !sub.Enabled {
 			continue
 		}
-		res, err := m.SyncOne(ctx, sub.ID, req)
+		res, wantsApply, err := m.syncOneInternal(ctx, sub.ID, req, true)
 		if err != nil && res.Error == "" {
 			res.SubscriptionID = sub.ID
 			res.SyncedAt = time.Now().UTC()
 			res.Error = err.Error()
 		}
+		if wantsApply {
+			applyIdxs = append(applyIdxs, len(results))
+		}
 		results = append(results, res)
+	}
+	if len(applyIdxs) > 0 && ctx.Err() == nil {
+		outcome, aerr := m.daemon.DirectApply(ctx, v1.ProbeJobRequest{Fresh: true, Source: "subscription:sync-all"}, nil)
+		now := time.Now().UTC()
+		for _, idx := range applyIdxs {
+			subID := results[idx].SubscriptionID
+			if aerr != nil {
+				results[idx].Error = "apply failed: " + aerr.Error()
+			} else {
+				cp := outcome
+				results[idx].Applied = true
+				results[idx].ApplyOutcome = &cp
+			}
+			rCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			_, _, _ = m.daemon.subStore.RecordSync(rCtx, subID, func(s *v1.Subscription) {
+				if results[idx].Applied {
+					s.LastAppliedAt = now
+				}
+				s.LastError = results[idx].Error
+			})
+			cancel()
+		}
+		m.publishList()
 	}
 	return results, nil
 }

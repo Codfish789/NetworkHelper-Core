@@ -10,13 +10,23 @@ import (
 
 const (
 	TypeA             uint16 = 1
+	TypeCNAME         uint16 = 5
 	TypeAAAA          uint16 = 28
+	TypeOPT           uint16 = 41
 	ClassIN           uint16 = 1
+	EDNS0PayloadSize  uint16 = 1232
+	RCodeNoError      uint8  = 0
+	RCodeFormErr      uint8  = 1
+	RCodeServFail     uint8  = 2
+	RCodeNXDomain     uint8  = 3
+	RCodeNotImp       uint8  = 4
+	RCodeRefused      uint8  = 5
 	headerLen                = 12
 	maxPtrJumps              = 16
 	maxDecodedNameLen        = 255
 	maxNameLabels            = 128
 	maxQDCount               = 16
+	maxCNAMEHops             = 16
 )
 
 var (
@@ -28,9 +38,22 @@ var (
 
 // Answer represents a decoded A or AAAA resource record.
 type Answer struct {
+	Name string
 	Addr netip.Addr
 	TTL  uint32
 	Type uint16
+}
+
+// Query is the parsed first question of an incoming DNS query packet.
+type Query struct {
+	TxID           uint16
+	Opcode         uint8
+	RecursionDes   bool
+	QuestionCount  int
+	QuestionName   string
+	QuestionType   uint16
+	QuestionClass  uint16
+	QuestionEndOff int
 }
 
 // Response is the parsed result of a DNS wire response packet.
@@ -45,17 +68,18 @@ type Response struct {
 	Answers       []Answer
 }
 
-// BuildQuery constructs a minimal RFC 1035 standard recursion-desired DNS query packet.
+// BuildQuery constructs an RFC 1035 standard recursion-desired DNS query packet with an EDNS0 OPT record (1232B).
 func BuildQuery(txID uint16, domain string, qtype uint16) ([]byte, error) {
 	domain = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
 	if domain == "" || len(domain) > 253 {
 		return nil, fmt.Errorf("invalid DNS query domain %q", domain)
 	}
 	labels := strings.Split(domain, ".")
-	buf := make([]byte, headerLen, headerLen+len(domain)+6)
+	buf := make([]byte, headerLen, headerLen+len(domain)+17)
 	binary.BigEndian.PutUint16(buf[0:2], txID)
 	binary.BigEndian.PutUint16(buf[2:4], 0x0100) // Standard query, RD=1
 	binary.BigEndian.PutUint16(buf[4:6], 1)      // QDCOUNT=1
+	binary.BigEndian.PutUint16(buf[10:12], 1)    // ARCOUNT=1 (EDNS0 OPT)
 
 	for _, lbl := range labels {
 		if len(lbl) == 0 || len(lbl) > 63 {
@@ -67,7 +91,93 @@ func BuildQuery(txID uint16, domain string, qtype uint16) ([]byte, error) {
 	buf = append(buf, 0) // Root terminator
 	buf = binary.BigEndian.AppendUint16(buf, qtype)
 	buf = binary.BigEndian.AppendUint16(buf, ClassIN)
+
+	// Append RFC 6891 OPT pseudo-RR (11 bytes): root name 0x00, TYPE=41, CLASS=1232, TTL=0, RDLEN=0.
+	buf = append(buf, 0x00)
+	buf = binary.BigEndian.AppendUint16(buf, TypeOPT)
+	buf = binary.BigEndian.AppendUint16(buf, EDNS0PayloadSize)
+	buf = binary.BigEndian.AppendUint32(buf, 0)
+	buf = binary.BigEndian.AppendUint16(buf, 0)
 	return buf, nil
+}
+
+// ParseQuery decodes an incoming RFC 1035 DNS query packet's header and first question.
+func ParseQuery(pkt []byte) (Query, error) {
+	if len(pkt) < headerLen {
+		return Query{}, fmt.Errorf("%w: length %d < %d", ErrMalformedPacket, len(pkt), headerLen)
+	}
+	flags := binary.BigEndian.Uint16(pkt[2:4])
+	if flags&0x8000 != 0 {
+		return Query{}, fmt.Errorf("%w: packet is a response, not a query", ErrMalformedPacket)
+	}
+	qdCount := int(binary.BigEndian.Uint16(pkt[4:6]))
+	if qdCount == 0 || qdCount > maxQDCount {
+		return Query{}, fmt.Errorf("%w: invalid question count %d", ErrMalformedPacket, qdCount)
+	}
+	qname, next, err := decodeName(pkt, headerLen)
+	if err != nil {
+		return Query{}, err
+	}
+	if next+4 > len(pkt) {
+		return Query{}, fmt.Errorf("%w: truncated question section", ErrMalformedPacket)
+	}
+	return Query{
+		TxID:           binary.BigEndian.Uint16(pkt[0:2]),
+		Opcode:         uint8((flags >> 11) & 0x0F),
+		RecursionDes:   flags&0x0100 != 0,
+		QuestionCount:  qdCount,
+		QuestionName:   qname,
+		QuestionType:   binary.BigEndian.Uint16(pkt[next : next+2]),
+		QuestionClass:  binary.BigEndian.Uint16(pkt[next+2 : next+4]),
+		QuestionEndOff: next + 4,
+	}, nil
+}
+
+// BuildResponse constructs a DNS response echoing the query's first question and encoding A/AAAA answers.
+func BuildResponse(req []byte, q Query, rcode uint8, addrs []netip.Addr, ttl uint32) []byte {
+	qEnd := q.QuestionEndOff
+	if qEnd < headerLen || qEnd > len(req) {
+		qEnd = headerLen
+	}
+	qSection := req[headerLen:qEnd]
+	buf := make([]byte, headerLen, qEnd+len(addrs)*28)
+	binary.BigEndian.PutUint16(buf[0:2], q.TxID)
+	var flags uint16 = 0x8080 // QR=1, RA=1
+	flags |= uint16(q.Opcode&0x0F) << 11
+	if q.RecursionDes {
+		flags |= 0x0100
+	}
+	flags |= uint16(rcode & 0x0F)
+	binary.BigEndian.PutUint16(buf[2:4], flags)
+	if len(qSection) > 0 {
+		binary.BigEndian.PutUint16(buf[4:6], 1)
+		buf = append(buf, qSection...)
+	}
+	anCount := uint16(0)
+	for _, rawAddr := range addrs {
+		addr := rawAddr.Unmap()
+		if addr.Is4() && q.QuestionType == TypeA {
+			b := addr.As4()
+			buf = append(buf, 0xC0, 0x0C) // pointer to question name at offset 12
+			buf = binary.BigEndian.AppendUint16(buf, TypeA)
+			buf = binary.BigEndian.AppendUint16(buf, ClassIN)
+			buf = binary.BigEndian.AppendUint32(buf, ttl)
+			buf = binary.BigEndian.AppendUint16(buf, 4)
+			buf = append(buf, b[:]...)
+			anCount++
+		} else if addr.Is6() && q.QuestionType == TypeAAAA {
+			b := addr.As16()
+			buf = append(buf, 0xC0, 0x0C)
+			buf = binary.BigEndian.AppendUint16(buf, TypeAAAA)
+			buf = binary.BigEndian.AppendUint16(buf, ClassIN)
+			buf = binary.BigEndian.AppendUint32(buf, ttl)
+			buf = binary.BigEndian.AppendUint16(buf, 16)
+			buf = append(buf, b[:]...)
+			anCount++
+		}
+	}
+	binary.BigEndian.PutUint16(buf[6:8], anCount)
+	return buf
 }
 
 // ParseResponse decodes an RFC 1035 response packet, validates txID and bounds, and extracts A/AAAA records.
@@ -124,8 +234,10 @@ func ParseResponse(pkt []byte, expectedTxID uint16) (Response, error) {
 		offset = next + 4
 	}
 
+	var rawAnswers []Answer
+	var cnames map[string]string
 	for i := 0; i < anCount; i++ {
-		next, err := skipName(pkt, offset)
+		owner, next, err := decodeName(pkt, offset)
 		if err != nil {
 			return Response{}, err
 		}
@@ -143,11 +255,22 @@ func ParseResponse(pkt []byte, expectedTxID uint16) (Response, error) {
 		}
 		if rrClass == ClassIN {
 			switch rrType {
+			case TypeCNAME:
+				target, targetEnd, cerr := decodeName(pkt, rdataStart)
+				if cerr == nil && targetEnd <= rdataEnd && owner != "" && target != "" {
+					if cnames == nil {
+						cnames = make(map[string]string, 4)
+					}
+					if _, exists := cnames[owner]; !exists {
+						cnames[owner] = target
+					}
+				}
 			case TypeA:
 				if rdLen == 4 {
 					var b [4]byte
 					copy(b[:], pkt[rdataStart:rdataEnd])
-					resp.Answers = append(resp.Answers, Answer{
+					rawAnswers = append(rawAnswers, Answer{
+						Name: owner,
 						Addr: netip.AddrFrom4(b),
 						TTL:  ttl,
 						Type: TypeA,
@@ -157,7 +280,8 @@ func ParseResponse(pkt []byte, expectedTxID uint16) (Response, error) {
 				if rdLen == 16 {
 					var b [16]byte
 					copy(b[:], pkt[rdataStart:rdataEnd])
-					resp.Answers = append(resp.Answers, Answer{
+					rawAnswers = append(rawAnswers, Answer{
+						Name: owner,
 						Addr: netip.AddrFrom16(b),
 						TTL:  ttl,
 						Type: TypeAAAA,
@@ -166,6 +290,28 @@ func ParseResponse(pkt []byte, expectedTxID uint16) (Response, error) {
 			}
 		}
 		offset = rdataEnd
+	}
+	if resp.QuestionName == "" {
+		resp.Answers = rawAnswers
+		return resp, nil
+	}
+	allowed := make(map[string]bool, len(cnames)+1)
+	cur := resp.QuestionName
+	for hop := 0; hop <= maxCNAMEHops && cur != ""; hop++ {
+		if allowed[cur] {
+			break
+		}
+		allowed[cur] = true
+		nextName, ok := cnames[cur]
+		if !ok {
+			break
+		}
+		cur = nextName
+	}
+	for _, a := range rawAnswers {
+		if allowed[a.Name] {
+			resp.Answers = append(resp.Answers, a)
+		}
 	}
 	return resp, nil
 }
