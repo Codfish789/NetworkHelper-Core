@@ -9,7 +9,19 @@ import (
 )
 
 func TestListenIPCUnixHardensDirAndRejectsUnsafePaths(t *testing.T) {
-	base := t.TempDir()
+	// Keep the socket path well below macOS's 104-byte sockaddr_un.sun_path limit.
+	tmpRoot, err := filepath.EvalSymlinks(os.TempDir())
+	if err != nil {
+		tmpRoot = "/tmp"
+	}
+	if len(tmpRoot) > 40 {
+		tmpRoot = "/tmp"
+	}
+	base, err := os.MkdirTemp(tmpRoot, "nh-ipc-*")
+	if err != nil {
+		t.Fatalf("mkdirtemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
 
 	// 1. Shared system directory directly is rejected.
 	if ln, err := ListenIPC("/tmp/nh-direct-test.sock"); err == nil {
