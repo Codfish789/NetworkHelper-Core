@@ -33,6 +33,9 @@ func TestBuiltinCatalogIntegrity(t *testing.T) {
 			}
 		}
 	}
+	if !seenID["bangumi"] {
+		t.Fatal("expected built-in catalog to include bangumi rule")
+	}
 }
 
 func TestStorePatchDeleteGroupToggle(t *testing.T) {

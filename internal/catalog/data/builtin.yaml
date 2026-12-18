@@ -425,6 +425,23 @@
     - s.pximg.net
     - i.pximg.net
 
+- id: bangumi
+  name: Bangumi
+  group: Social & Creative
+  enabled: false
+  domains:
+    - bgm.tv
+    - www.bgm.tv
+    - api.bgm.tv
+    - lain.bgm.tv
+    - next.bgm.tv
+    - doujin.bgm.tv
+    - chii.in
+    - www.chii.in
+    - bangumi.tv
+    - www.bangumi.tv
+  note: Main site, API, static asset CDN (lain.bgm.tv), and official alias domains (chii.in / bangumi.tv); auto-detects Cloudflare per domain without forcing non-Cloudflare bangumi.tv onto Cloudflare
+
 - id: twitter-x
   name: Twitter / X
   group: Social & Creative
