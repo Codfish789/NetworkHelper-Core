@@ -298,10 +298,19 @@ func TestDomainAffinityBlocksCrossDomainWildcardVIPHijacking(t *testing.T) {
 		t.Fatalf("raw.githubusercontent.com should keep Fastly pool IP: %v", rawIPs)
 	}
 
-	// A domain with zero own DNS results can still fall back to sibling/pool candidates.
+	// A domain with zero own DNS results MUST NOT borrow sibling DNS VIPs (which can
+	// share a wildcard cert yet return HTTP 400 for a different Host), while still
+	// remaining eligible for non-DNS CDN/static pool fallback candidates.
 	poisonedCands := filterMetricsForDomain(metrics, "poisoned.github.com", affinity)
-	if len(poisonedCands) != len(metrics) {
-		t.Fatalf("expected fallback eligibility when domain has no own DNS IPs, got %d/%d", len(poisonedCands), len(metrics))
+	var poisonedIPs []string
+	for _, c := range poisonedCands {
+		poisonedIPs = append(poisonedIPs, c.IP)
+	}
+	if slices.Contains(poisonedIPs, "20.205.243.166") || slices.Contains(poisonedIPs, "57.155.223.241") {
+		t.Fatalf("poisoned.github.com must not borrow sibling DNS VIPs: %v", poisonedIPs)
+	}
+	if !slices.Contains(poisonedIPs, "151.101.1.133") {
+		t.Fatalf("expected non-DNS CDN pool fallback when domain has no own DNS IPs, got %v", poisonedIPs)
 	}
 
 	// When explicit resolveDomains are configured (restrictByDomain=false), all seeds stay shared.

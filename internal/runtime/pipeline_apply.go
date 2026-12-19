@@ -876,17 +876,6 @@ func optimizedUpstreamsFromResults(results []v1.RuleProbeResult, tlsCheck bool, 
 	for _, r := range results {
 		rule := rulesByID[r.RuleID]
 		restrictAffinity := rule.ID != "" && len(rule.ResolveDomains) == 0 && len(rule.Domains) > 1
-		var domainHasOwnDNS map[string]bool
-		if restrictAffinity {
-			domainHasOwnDNS = make(map[string]bool)
-			for _, c := range r.Candidates {
-				if c.Source == "dns" {
-					for _, rd := range c.ResolvedDomains {
-						domainHasOwnDNS[strings.ToLower(strings.TrimSpace(rd))] = true
-					}
-				}
-			}
-		}
 		for _, sel := range r.Selections {
 			dom := strings.ToLower(strings.TrimSpace(sel.Domain))
 			if dom == "" {
@@ -934,7 +923,7 @@ func optimizedUpstreamsFromResults(results []v1.RuleProbeResult, tlsCheck bool, 
 							continue
 						}
 					}
-					if restrictAffinity && c.Source == "dns" && len(c.ResolvedDomains) > 0 && domainHasOwnDNS[dom] {
+					if restrictAffinity && c.Source == "dns" && len(c.ResolvedDomains) > 0 {
 						if !slices.Contains(c.ResolvedDomains, dom) {
 							continue
 						}

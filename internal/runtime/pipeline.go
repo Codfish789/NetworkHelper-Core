@@ -995,13 +995,11 @@ func (a *domainAffinity) eligible(m v1.CandidateMetric, dom string) bool {
 	}
 	normDom := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(dom)), ".")
 	if m.Source == "dns" {
-		if slices.Contains(a.ipDomains[m.IP], normDom) {
-			return true
-		}
-		// Never let a sibling domain's wildcard-cert VIP hijack a domain that resolved
-		// its own routable public DNS IPs (e.g., api.github.com VIP serving *.github.com
-		// returning HTTP 400 Bad Request for Host: github.com).
-		return !a.domainHasOwnDNS[normDom]
+		// Never let a sibling domain's wildcard-cert DNS VIP hijack another domain
+		// in a multi-domain rule, even if the target domain had a transient DNS timeout
+		// (e.g., codeload.github.com or github.com VIP serving *.github.com returns
+		// HTTP 400 Bad Request for Host: api.github.com).
+		return slices.Contains(a.ipDomains[m.IP], normDom)
 	}
 	if m.Source == netprobe.CDNProviderCloudflare && a.forceCloudflare {
 		return true
