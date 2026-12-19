@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: NetworkHelper-Core Control API
-  version: "1.4.3"
+  version: "1.5.0"
   description: >
     Canonical machine-readable Control API v1 contract for NetworkHelper-Core.
     All clients (NetworkHelper-Desktop, NetworkHelper-TUI, and CLI/automation tooling)
