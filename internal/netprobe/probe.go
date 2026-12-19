@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/Codfish789/NetworkHelper-Core/internal/buildinfo"
@@ -194,6 +195,44 @@ func ProbeTLSWithoutSNI(ctx context.Context, lim *Limiter, ip string, port int, 
 	return dialTLS(ctx, lim, ip, port, "", true, timeout, nil)
 }
 
+// probeFragmentingConn splits the very first outgoing Write (the TLS ClientHello record) into
+// two TCP segments at a randomized offset inside [5, 20] bytes to match proxy "fragment" mode.
+type probeFragmentingConn struct {
+	net.Conn
+	mu   sync.Mutex
+	done bool
+}
+
+func (f *probeFragmentingConn) Write(p []byte) (int, error) {
+	f.mu.Lock()
+	alreadyDone := f.done
+	if !alreadyDone {
+		f.done = true
+	}
+	f.mu.Unlock()
+	if alreadyDone || len(p) <= 6 {
+		return f.Conn.Write(p)
+	}
+	if tc, ok := f.Conn.(interface{ SetNoDelay(bool) error }); ok {
+		_ = tc.SetNoDelay(true)
+	}
+	var rb [1]byte
+	_, _ = rand.Read(rb[:])
+	split := 5 + int(rb[0])%16 // [5, 20]
+	if split >= len(p) {
+		split = len(p) / 2
+	}
+	if split < 1 {
+		split = 1
+	}
+	n1, err := f.Conn.Write(p[:split])
+	if err != nil || n1 < split {
+		return n1, err
+	}
+	n2, err := f.Conn.Write(p[split:])
+	return n1 + n2, err
+}
+
 func randomProbeDecoySNI() string {
 	var b [6]byte
 	_, _ = rand.Read(b[:])
@@ -216,6 +255,8 @@ func VerifyTLSWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, port 
 		order = []string{"empty"}
 	case "random", "fake":
 		order = []string{"random"}
+	case "fragment":
+		order = []string{"fragment"}
 	case "real":
 		order = []string{"real"}
 	default:
@@ -274,6 +315,8 @@ func VerifyTLSWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, port 
 		var res TLSResult
 		if mode == "real" {
 			res = VerifyTLS(ctx, nil, ip, port, realDomain, modeTimeout, rootCAs)
+		} else if mode == "fragment" {
+			res = dialTLSMode(ctx, nil, ip, port, realDomain, false, true, modeTimeout, rootCAs)
 		} else {
 			wireSNI := ""
 			if mode == "random" {
@@ -318,6 +361,8 @@ func VerifyTLSBatchWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, 
 		order = []string{"empty"}
 	case "random", "fake":
 		order = []string{"random"}
+	case "fragment":
+		order = []string{"fragment"}
 	case "real":
 		order = []string{"real"}
 	default:
@@ -348,6 +393,7 @@ func VerifyTLSBatchWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, 
 	anyOK := false
 	probedRealIdx := -1
 	sawServerResponse := false
+	sawRealReset := false
 
 	for idx := 0; idx < len(order); idx++ {
 		mode := order[idx]
@@ -388,10 +434,11 @@ func VerifyTLSBatchWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, 
 		}
 
 		wireSNI := ""
+		fragmentHello := false
 		switch mode {
 		case "random":
 			wireSNI = randomProbeDecoySNI()
-		case "real":
+		case "real", "fragment":
 			targetIdx := 0
 			for i := range domains {
 				if !results[i].OK {
@@ -401,9 +448,13 @@ func VerifyTLSBatchWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, 
 			}
 			wireSNI = domains[targetIdx]
 			probedRealIdx = targetIdx
+			fragmentHello = mode == "fragment"
 		}
 
-		batchRes, ok, certPresented, firstErr := dialTLSMultiVerify(ctx, nil, ip, port, wireSNI, domains, modeTimeout, rootCAs)
+		batchRes, ok, certPresented, firstErr := dialTLSMultiVerify(ctx, nil, ip, port, wireSNI, domains, fragmentHello, modeTimeout, rootCAs)
+		if (mode == "real" || mode == "fragment") && !ok && firstErr.Kind == TLSKindReset {
+			sawRealReset = true
+		}
 		if certPresented || firstErr.Kind == TLSKindCert || firstErr.Kind == TLSKindAlert {
 			sawServerResponse = true
 		}
@@ -439,10 +490,12 @@ func VerifyTLSBatchWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, 
 		}
 	}
 
-	canUseRealSNI := autoMode || normMode == "real"
+	canUseRealSNI := autoMode || normMode == "real" || normMode == "fragment"
 	// Release the outer sequential slot before fanning out parallel per-domain verification to avoid deadlock when cap(lim)==1.
 	releaseSlot()
-	if canUseRealSNI && ctx.Err() == nil && (anyOK || (last.Kind != TLSKindRefused && sawServerResponse)) {
+	// If probing with real/fragment SNI already triggered a TCP reset (SNI DPI), abort parallel
+	// per-domain real-SNI fanout so we do not hammer the peer into a DPI RST penalty window.
+	if canUseRealSNI && !sawRealReset && ctx.Err() == nil && (anyOK || (last.Kind != TLSKindRefused && sawServerResponse)) {
 		var missing []int
 		for i := range domains {
 			if results[i].OK || i == probedRealIdx {
@@ -455,6 +508,7 @@ func VerifyTLSBatchWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, 
 			if minReal := min(timeout, 1500*time.Millisecond); rem < minReal {
 				rem = minReal
 			}
+			useFragment := normMode == "fragment"
 			var wg sync.WaitGroup
 			for _, idx := range missing {
 				wg.Add(1)
@@ -463,7 +517,11 @@ func VerifyTLSBatchWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, 
 					if ctx.Err() != nil {
 						return
 					}
-					results[i] = VerifyTLS(ctx, lim, ip, port, domains[i], rem, rootCAs)
+					if useFragment {
+						results[i] = dialTLSMode(ctx, lim, ip, port, domains[i], false, true, rem, rootCAs)
+					} else {
+						results[i] = VerifyTLS(ctx, lim, ip, port, domains[i], rem, rootCAs)
+					}
 				}(idx)
 			}
 			wg.Wait()
@@ -484,6 +542,7 @@ func dialTLSMultiVerify(
 	port int,
 	wireSNI string,
 	domains []string,
+	fragmentHello bool,
 	timeout time.Duration,
 	rootCAs *x509.CertPool,
 ) (results []TLSResult, anyOK bool, certPresented bool, firstErr TLSResult) {
@@ -576,7 +635,11 @@ func dialTLSMultiVerify(
 			return nil
 		},
 	}
-	tlsConn := tls.Client(rawConn, tlsCfg)
+	var wireConn net.Conn = rawConn
+	if fragmentHello {
+		wireConn = &probeFragmentingConn{Conn: rawConn}
+	}
+	tlsConn := tls.Client(wireConn, tlsCfg)
 	tlsStart := time.Now()
 	if err := tlsConn.HandshakeContext(dCtx); err != nil {
 		if certPresented {
@@ -654,6 +717,10 @@ func dialTLSCustomVerify(ctx context.Context, lim *Limiter, ip string, port int,
 }
 
 func dialTLS(ctx context.Context, lim *Limiter, ip string, port int, sni string, skipVerify bool, timeout time.Duration, rootCAs *x509.CertPool) TLSResult {
+	return dialTLSMode(ctx, lim, ip, port, sni, skipVerify, false, timeout, rootCAs)
+}
+
+func dialTLSMode(ctx context.Context, lim *Limiter, ip string, port int, sni string, skipVerify, fragmentHello bool, timeout time.Duration, rootCAs *x509.CertPool) TLSResult {
 	if timeout <= 0 {
 		timeout = 2 * time.Second
 	}
@@ -683,7 +750,11 @@ func dialTLS(ctx context.Context, lim *Limiter, ip string, port int, sni string,
 		RootCAs:            rootCAs,
 		MinVersion:         tls.VersionTLS12,
 	}
-	tlsConn := tls.Client(rawConn, tlsCfg)
+	var wireConn net.Conn = rawConn
+	if fragmentHello {
+		wireConn = &probeFragmentingConn{Conn: rawConn}
+	}
+	tlsConn := tls.Client(wireConn, tlsCfg)
 	// Measure only the TLS handshake itself so synthetic local TCP SYN-ACKs from
 	// local TUN / transparent proxy adapters do not distort remote latency.
 	tlsStart := time.Now()
@@ -714,7 +785,11 @@ func ClassifyTLSError(err error) TLSErrorKind {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return TLSKindTimeout
 	}
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return TLSKindRefused
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, syscall.EPIPE) {
 		return TLSKindReset
 	}
 	msg := strings.ToLower(err.Error())
@@ -727,6 +802,7 @@ func ClassifyTLSError(err error) TLSErrorKind {
 		return TLSKindRefused
 	case strings.Contains(msg, "reset") ||
 		strings.Contains(msg, "aborted") ||
+		strings.Contains(msg, "forcibly closed") ||
 		strings.Contains(msg, "wsaeconnaborted") ||
 		strings.Contains(msg, "wsaeconnreset") ||
 		strings.Contains(msg, "broken pipe") ||
@@ -789,10 +865,12 @@ func MeasureThroughputWithSNI(
 	modes := []string{"real"}
 	if useSNIEvasion {
 		switch strings.ToLower(strings.TrimSpace(sniMode)) {
-		case "empty":
+		case "empty", "none":
 			modes = []string{"empty"}
-		case "random":
+		case "random", "fake":
 			modes = []string{"random"}
+		case "fragment":
+			modes = []string{"fragment"}
 		case "real":
 			modes = []string{"real"}
 		default:
@@ -820,7 +898,7 @@ func MeasureThroughputWithSNI(
 		}
 		reqCtx, cancel := context.WithTimeout(ctx, modeBudget)
 		var tlsCfg *tls.Config
-		if mode == "real" {
+		if mode == "real" || mode == "fragment" {
 			tlsCfg = &tls.Config{
 				ServerName: domain,
 				RootCAs:    rootCAs,
@@ -840,6 +918,7 @@ func MeasureThroughputWithSNI(
 		}
 
 		safeDial := netguard.SafeDialContext(modeBudget)
+		fragmentHello := mode == "fragment"
 		tr := &http.Transport{
 			Proxy:                 nil,
 			DisableKeepAlives:     true,
@@ -847,7 +926,11 @@ func MeasureThroughputWithSNI(
 			TLSHandshakeTimeout:   modeBudget,
 			ResponseHeaderTimeout: modeBudget,
 			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-				return safeDial(ctx, "tcp", pinnedAddr)
+				conn, err := safeDial(ctx, "tcp", pinnedAddr)
+				if err != nil || !fragmentHello {
+					return conn, err
+				}
+				return &probeFragmentingConn{Conn: conn}, nil
 			},
 			TLSClientConfig: tlsCfg,
 		}

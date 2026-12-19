@@ -22,6 +22,25 @@ import (
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
 )
 
+// detachedValueContext preserves cancellation and deadlines while stripping attached context
+// values (such as caller httptrace.ClientTrace hooks) so outbound DoH HTTP requests never
+// leak resolver connection telemetry into an enclosing HTTP proxy request trace.
+type detachedValueContext struct {
+	parent context.Context
+}
+
+func (c detachedValueContext) Deadline() (time.Time, bool) { return c.parent.Deadline() }
+func (c detachedValueContext) Done() <-chan struct{}       { return c.parent.Done() }
+func (c detachedValueContext) Err() error                  { return c.parent.Err() }
+func (c detachedValueContext) Value(any) any               { return nil }
+
+func stripContextValues(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return detachedValueContext{parent: ctx}
+}
+
 const (
 	minCacheTTL     = 30 * time.Second
 	maxCacheTTL     = 5 * time.Minute
@@ -741,7 +760,7 @@ func (c *Cascade) queryDoH(ctx context.Context, endpoint, domain string) ([]stri
 		if err != nil {
 			return nil, err
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(pkt))
+		req, err := http.NewRequestWithContext(stripContextValues(ctx), http.MethodPost, endpoint, bytes.NewReader(pkt))
 		if err != nil {
 			return nil, err
 		}

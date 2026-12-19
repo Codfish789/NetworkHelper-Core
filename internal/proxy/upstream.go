@@ -61,6 +61,25 @@ func recordContextUpstreamIP(ctx context.Context, ip string) {
 	}
 }
 
+// detachedValueContext preserves cancellation and deadlines from parent while stripping attached
+// context values (such as httptrace.ClientTrace and requestUpstreamTracker) so auxiliary DNS/DoH
+// HTTP requests cannot overwrite the proxy request's upstream IP tracker or cooldown table.
+type detachedValueContext struct {
+	parent context.Context
+}
+
+func (c detachedValueContext) Deadline() (time.Time, bool) { return c.parent.Deadline() }
+func (c detachedValueContext) Done() <-chan struct{}       { return c.parent.Done() }
+func (c detachedValueContext) Err() error                  { return c.parent.Err() }
+func (c detachedValueContext) Value(any) any               { return nil }
+
+func stripContextValues(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return detachedValueContext{parent: ctx}
+}
+
 func (s *Server) transportForHost(gen *proxyGeneration, host, scheme string) *http.Transport {
 	key := scheme + "|" + host
 	gen.transportMu.Lock()
@@ -217,7 +236,7 @@ func (s *Server) freshCandidatesExcluding(ctx context.Context, domain string, ex
 	if !ok || ctx.Err() != nil {
 		return nil
 	}
-	raw, err := fr.FreshCandidatesForDomain(ctx, domain)
+	raw, err := fr.FreshCandidatesForDomain(stripContextValues(ctx), domain)
 	if err != nil || len(raw) == 0 {
 		return nil
 	}
@@ -559,10 +578,11 @@ func (s *Server) dialUpstreamTLSInfo(gen *proxyGeneration, ctx context.Context, 
 }
 
 func (s *Server) resolveUpstreamIPs(ctx context.Context, domain string) ([]string, error) {
+	resolveCtx := stripContextValues(ctx)
 	if s.upstreamResolver != nil {
-		return s.upstreamResolver.CandidatesForDomain(ctx, domain)
+		return s.upstreamResolver.CandidatesForDomain(resolveCtx, domain)
 	}
-	addrs, err := net.DefaultResolver.LookupHost(ctx, domain)
+	addrs, err := net.DefaultResolver.LookupHost(resolveCtx, domain)
 	if err != nil {
 		return nil, err
 	}

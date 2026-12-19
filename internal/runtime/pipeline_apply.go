@@ -1102,26 +1102,48 @@ func mergeSubsetEntries(existing []v1.HostsEntry, selected []v1.Rule, fresh []v1
 }
 
 // mergeRecoverySubsetEntries updates targeted rules during health recovery or backfill without
-// ratcheting away healthy sibling domains that transiently failed to produce a fresh selection.
-// A selected-rule domain missing from fresh is dropped ONLY if it is explicitly listed in unhealthyDomains.
+// ratcheting away healthy sibling domains (or entire rules that transiently returned no_candidate
+// in a multi-rule recovery batch).
+//   - If a targeted rule produced at least one fresh entry, fresh domains replace old entries and
+//     remaining domains explicitly listed in unhealthyDomains are pruned.
+//   - If a targeted rule produced ZERO fresh entries (transient rule-wide no_candidate), its
+//     existing entries are preserved so multi-rule recovery behaves consistently with single-rule
+//     zero-candidate protection and does not permanently evict the rule from hosts/health checks.
 func mergeRecoverySubsetEntries(existing []v1.HostsEntry, selected []v1.Rule, fresh []v1.HostsEntry, unhealthyDomains map[string]bool) []v1.HostsEntry {
 	selRules := make(map[string]bool, len(selected))
-	selDomains := make(map[string]bool)
+	selDomainRule := make(map[string]string)
 	for _, r := range selected {
 		selRules[r.ID] = true
 		for _, dom := range r.Domains {
-			selDomains[strings.ToLower(strings.TrimSpace(dom))] = true
+			if norm := strings.ToLower(strings.TrimSpace(dom)); norm != "" {
+				selDomainRule[norm] = r.ID
+			}
 		}
 	}
 	freshDomains := make(map[string]bool, len(fresh))
+	freshRules := make(map[string]bool)
 	for _, e := range fresh {
-		freshDomains[strings.ToLower(strings.TrimSpace(e.Domain))] = true
+		norm := strings.ToLower(strings.TrimSpace(e.Domain))
+		freshDomains[norm] = true
+		if e.RuleID != "" {
+			freshRules[e.RuleID] = true
+		}
+		if rid := selDomainRule[norm]; rid != "" {
+			freshRules[rid] = true
+		}
 	}
 	out := make([]v1.HostsEntry, 0, len(existing)+len(fresh))
 	for _, e := range existing {
 		norm := strings.ToLower(strings.TrimSpace(e.Domain))
-		if selRules[e.RuleID] || selDomains[norm] {
-			if freshDomains[norm] || unhealthyDomains[norm] {
+		rid := e.RuleID
+		if !selRules[rid] {
+			rid = selDomainRule[norm]
+		}
+		if selRules[rid] || selDomainRule[norm] != "" {
+			if freshDomains[norm] {
+				continue
+			}
+			if unhealthyDomains[norm] && freshRules[rid] {
 				continue
 			}
 		}
