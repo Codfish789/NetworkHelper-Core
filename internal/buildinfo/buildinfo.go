@@ -9,7 +9,7 @@ const (
 
 var (
 	// Version is injected at build time via -ldflags.
-	Version = "1.5.0"
+	Version = "1.5.1"
 	// Commit is the short Git commit SHA injected at build time.
 	Commit = "dev"
 	// BuildDate is the UTC ISO-8601 build timestamp injected at build time.

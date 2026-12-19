@@ -281,10 +281,10 @@ func TestIPAutoUpdateIntervalAttemptsAndCustomFeeds(t *testing.T) {
 		t.Fatalf("unexpected RunNow status: %+v", stNow)
 	}
 
-	// Wait ~1.7s so at least 2 additional scheduled attempts fire within the 2s interval.
+	// Wait up to 3s for at least 2 additional scheduled attempts to both start and fetch the custom feed.
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if d.IPUpdater().Status().TotalAttempts >= 3 {
+		if d.IPUpdater().Status().TotalAttempts >= 3 && feedHits.Load() >= 3 {
 			break
 		}
 		time.Sleep(100 * time.Millisecond)
