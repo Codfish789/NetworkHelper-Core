@@ -83,31 +83,68 @@ jobs:
       - name: Generate SHA256SUMS
         run: cd dist && sha256sum * > SHA256SUMS.txt
       - name: Sign SHA256SUMS (Ed25519, optional)
-        if: env.RELEASE_SIGNING_KEY != ''
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          NH_UPDATE_PUBKEY: ${{ vars.NH_UPDATE_PUBKEY || '' }}
         shell: bash
         run: |
+          set -euo pipefail
+          if [ -z "${RELEASE_SIGNING_KEY:-}" ]; then
+            if [ -n "${NH_UPDATE_PUBKEY:-}" ]; then
+              echo "ERROR: vars.NH_UPDATE_PUBKEY is configured, but secrets.RELEASE_SIGNING_KEY is missing; refusing to publish an unsigned release." >&2
+              exit 1
+            fi
+            echo "RELEASE_SIGNING_KEY secret is not configured; skipping optional Ed25519 manifest signing."
+            exit 0
+          fi
           python3 - <<'PY'
-          import base64, os, pathlib, subprocess, tempfile
-          key_raw = os.environ["RELEASE_SIGNING_KEY"].strip()
-          msg = pathlib.Path("dist/SHA256SUMS.txt").read_bytes()
-          # Accepts base64-encoded PKCS#8 Ed25519 PEM or raw PEM; signs via openssl pkeyutl.
-          if "BEGIN PRIVATE KEY" not in key_raw:
-              key_pem = base64.b64decode(key_raw)
+          import base64
+          import os
+          import pathlib
+          import stat
+          import subprocess
+          import tempfile
+
+          raw_key = os.environ["RELEASE_SIGNING_KEY"].strip()
+          if raw_key.startswith("-----BEGIN"):
+              pem_bytes = (raw_key + "\n").encode("utf-8")
           else:
-              key_pem = (key_raw + "\n").encode("utf-8")
-          with tempfile.NamedTemporaryFile(delete=False) as kf:
-              kf.write(key_pem)
-              kp = kf.name
-          os.chmod(kp, 0o600)
+              pem_bytes = base64.b64decode(raw_key, validate=True)
+              if not pem_bytes.lstrip().startswith(b"-----BEGIN"):
+                  raise SystemExit("RELEASE_SIGNING_KEY must be a PKCS#8 Ed25519 PEM or base64-encoded PEM")
+
+          fd, key_path = tempfile.mkstemp(prefix="nh-sign-", suffix=".pem")
           try:
+              os.fchmod(fd, stat.S_IRUSR | stat.S_IWUSR)
+              with os.fdopen(fd, "wb") as fh:
+                  fh.write(pem_bytes)
+
+              expected_pub = os.environ.get("NH_UPDATE_PUBKEY", "").strip()
+              if expected_pub:
+                  if len(expected_pub) == 64 and all(c in "0123456789abcdefABCDEF" for c in expected_pub):
+                      exp_bytes = bytes.fromhex(expected_pub)
+                  else:
+                      exp_bytes = base64.b64decode(expected_pub, validate=True)
+                  if len(exp_bytes) != 32:
+                      raise SystemExit(f"NH_UPDATE_PUBKEY must decode to 32 bytes, got {len(exp_bytes)}")
+                  pub_der = subprocess.check_output(
+                      ["openssl", "pkey", "-in", key_path, "-pubout", "-outform", "DER"],
+                      stderr=subprocess.PIPE,
+                  )
+                  if len(pub_der) != 44 or pub_der[-32:] != exp_bytes:
+                      raise SystemExit("RELEASE_SIGNING_KEY public key does not match vars.NH_UPDATE_PUBKEY")
+
               sig = subprocess.check_output(
-                  ["openssl", "pkeyutl", "-sign", "-inkey", kp, "-rawin", "-in", "dist/SHA256SUMS.txt"]
+                  ["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", key_path, "-in", "dist/SHA256SUMS.txt"],
+                  stderr=subprocess.PIPE,
               )
-              pathlib.Path("dist/SHA256SUMS.txt.sig").write_text(sig.hex() + "\n", encoding="utf-8")
+              if len(sig) != 64:
+                  raise SystemExit(f"Unexpected Ed25519 signature length {len(sig)}")
+              pathlib.Path("dist/SHA256SUMS.txt.sig").write_text(sig.hex() + "\n", encoding="utf-8", newline="\n")
+              print("Signed SHA256SUMS.txt -> SHA256SUMS.txt.sig")
           finally:
-              os.unlink(kp)
+              if os.path.exists(key_path):
+                  os.unlink(key_path)
           PY
       - name: Attest Build Provenance
         if: github.event.repository.private == false
