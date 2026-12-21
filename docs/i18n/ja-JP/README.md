@@ -110,4 +110,4 @@ make dist    # linux/windows/darwin（amd64 & arm64）向けクロスコンパ�
 - [Control API v1 仕様](PROTOCOL_V1.md)
 - [OpenAPI v1 スキーマ](../../../api/openapi-v1.yaml)
 - [セキュリティポリシー](SECURITY.md)
-- GNU General Public License v3.0 only（`GPL-3.0-only`）の下でライセンスされています。詳細は [LICENSE](../../../LICENSE) を参照してください。
+- **MIT + NO CLAUDE License**（`MITNC-1.0` / `LicenseRef-MITNC-1.0`）の下でライセンスされています。詳細は [LICENSE](../../../LICENSE) を参照してください。

@@ -110,4 +110,4 @@ make dist    # 交叉編譯 linux/windows/darwin（amd64 與 arm64）至 dist/
 - [Control API v1 規格](PROTOCOL_V1.md)
 - [OpenAPI v1 Schema](../../../api/openapi-v1.yaml)
 - [資安政策](SECURITY.md)
-- 本專案採用 GNU General Public License v3.0 only（`GPL-3.0-only`）授權條款。詳見 [LICENSE](../../../LICENSE)。
+- 本專案採用 **MIT + NO CLAUDE License**（`MITNC-1.0` / `LicenseRef-MITNC-1.0`）授權條款。詳見 [LICENSE](../../../LICENSE)。

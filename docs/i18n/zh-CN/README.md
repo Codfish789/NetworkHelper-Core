@@ -110,4 +110,4 @@ make dist    # 交叉编译 linux/windows/darwin（amd64 与 arm64）至 dist/
 - [Control API v1 规范](PROTOCOL_V1.md)
 - [OpenAPI v1 Schema](../../../api/openapi-v1.yaml)
 - [安全策略](SECURITY.md)
-- 基于 GNU General Public License v3.0 only（`GPL-3.0-only`）许可协议发布。详见 [LICENSE](../../../LICENSE)。
+- 基于 **MIT + NO CLAUDE License**（`MITNC-1.0` / `LicenseRef-MITNC-1.0`）许可协议发布。详见 [LICENSE](../../../LICENSE)。

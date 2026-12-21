@@ -110,4 +110,4 @@ make dist    # Cross-compile linux/windows/darwin (amd64 & arm64) into dist/
 - [Control API v1 Specification](docs/PROTOCOL_V1.md)
 - [OpenAPI v1 Schema](api/openapi-v1.yaml)
 - [Security Policy](SECURITY.md)
-- Licensed under the GNU General Public License v3.0 only (`GPL-3.0-only`). See [LICENSE](LICENSE).
+- Licensed under the **MIT + NO CLAUDE License** (`MITNC-1.0` / `LicenseRef-MITNC-1.0`). See [LICENSE](LICENSE).
