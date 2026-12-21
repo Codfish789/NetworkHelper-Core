@@ -490,6 +490,27 @@ func (s *Server) dialUpstreamTLSInfo(gen *proxyGeneration, ctx context.Context, 
 		attemptModes = []string{modes[0], modes[0]}
 	}
 	failedIPs := make(map[string]bool)
+	failedV4 := false
+	failedV6 := false
+	markFailedIP := func(ip string) {
+		failedIPs[ip] = true
+		if parsed := net.ParseIP(ip); parsed != nil {
+			if parsed.To4() != nil {
+				failedV4 = true
+			} else {
+				failedV6 = true
+			}
+		}
+	}
+	promoteMode := func(target string, afterIdx int) bool {
+		for j := afterIdx + 1; j < len(attemptModes); j++ {
+			if attemptModes[j] == target {
+				attemptModes[afterIdx+1], attemptModes[j] = attemptModes[j], attemptModes[afterIdx+1]
+				return true
+			}
+		}
+		return false
+	}
 	var lastErr error
 	var lastIP string
 	for idx := 0; idx < len(attemptModes); idx++ {
@@ -505,7 +526,7 @@ func (s *Server) dialUpstreamTLSInfo(gen *proxyGeneration, ctx context.Context, 
 		}
 		rawConn, upIP, err := s.dialUpstreamTCPWithGen(gen, ctx, domain, port, failedIPs)
 		if err != nil {
-			s.emitLog("warn", fmt.Sprintf("Upstream TCP dial failed for %s", domain), map[string]any{
+			s.emitLog("debug", fmt.Sprintf("Upstream TCP dial failed for %s", domain), map[string]any{
 				"host":       domain,
 				"sniMode":    mode,
 				"outcome":    "tcp_dial_failed",
@@ -543,30 +564,78 @@ func (s *Server) dialUpstreamTLSInfo(gen *proxyGeneration, ctx context.Context, 
 		if !singleMode && mode != "real" && sniReject {
 			// The upstream IP completed a real TLS exchange and merely rejected decoy/empty SNI
 			// (e.g., Akamai default cert or TLS unrecognized_name/internal_error alert). Do NOT
-			// burn this healthy IP in failedIPs; promote "real" ahead of the remaining decoy mode.
-			if autoMode && idx == 0 && len(attemptModes) == 3 && attemptModes[2] == "real" {
-				attemptModes[1], attemptModes[2] = attemptModes[2], attemptModes[1]
-			} else if autoMode && len(attemptModes) < 4 {
-				hasRealAhead := false
-				for _, remMode := range attemptModes[idx+1:] {
-					if remMode == "real" {
-						hasRealAhead = true
-						break
-					}
+			// burn this healthy IP in failedIPs; promote "fragment" (real SNI split across TCP
+			// segments) first and "real" as fallback.
+			if autoMode {
+				if mode != "fragment" && promoteMode("fragment", idx) {
+					continue
 				}
-				if !hasRealAhead {
+				if !promoteMode("real", idx) && len(attemptModes) < 5 {
 					attemptModes = append(attemptModes, "real")
 				}
 			}
 			continue
 		}
-		failedIPs[upIP] = true
+		markFailedIP(upIP)
 		if !sniReject {
 			gen.markIPUnhealthy(upIP, unhealthyIPCooldown)
 		}
 	}
+
+	// Cross-family / fresh DNS recovery: if all failed IPs belonged exclusively to a single IP family
+	// (e.g., cached IPv6-only upstreams hitting DPI EOF/reset), probe fresh/alternate-family candidates
+	// before giving up.
+	if !singleMode && ctx.Err() == nil && failedV4 != failedV6 {
+		wantV6 := failedV4 && !failedV6
+		if altIPs := s.alternateFamilyCandidates(ctx, domain, failedIPs, wantV6); len(altIPs) > 0 {
+			altIPs = orderAndCapCandidates(gen, altIPs)
+			altModes := []string{"fragment", "random", "real"}
+			if !autoMode {
+				altModes = modes
+			}
+			for _, mode := range altModes {
+				if ctx.Err() != nil {
+					break
+				}
+				rawConn, upIP, derr := s.raceDialUpstreamIPs(ctx, domain, port, altIPs)
+				if derr != nil {
+					lastErr = derr
+					break
+				}
+				lastIP = upIP
+				tlsCfg := gen.sniStrategy.BuildTLSConfig(domain, mode, nextProtos)
+				var wireConn net.Conn = rawConn
+				if mode == "fragment" {
+					wireConn = &fragmentingConn{Conn: rawConn}
+				}
+				tlsConn := tls.Client(wireConn, tlsCfg)
+				hsCtx, cancel := context.WithTimeout(ctx, upstreamTLSHandshakeTimeout)
+				err := tlsConn.HandshakeContext(hsCtx)
+				cancel()
+				if err == nil {
+					gen.sniStrategy.RecordSuccess(domain, mode)
+					gen.setLastHostIP(domain, upIP)
+					s.emitLog("debug", fmt.Sprintf("Upstream TLS handshake succeeded via cross-family fallback for %s", domain), map[string]any{
+						"host":       domain,
+						"upstream":   upIP,
+						"sniMode":    mode,
+						"outcome":    "tls_connected_alt_family",
+						"durationMs": time.Since(start).Milliseconds(),
+					})
+					return tlsConn, upIP, mode, nil
+				}
+				_ = rawConn.Close()
+				lastErr = err
+				if !isSNIOrCertRejection(err) {
+					gen.markIPUnhealthy(upIP, unhealthyIPCooldown)
+					break
+				}
+			}
+		}
+	}
+
 	gen.sniStrategy.RecordFailure(domain)
-	s.emitLog("warn", fmt.Sprintf("Upstream TLS handshake failed for %s", domain), map[string]any{
+	s.emitLog("debug", fmt.Sprintf("Upstream TLS handshake failed for %s", domain), map[string]any{
 		"host":       domain,
 		"upstream":   lastIP,
 		"sniMode":    gen.sniMode,
@@ -575,6 +644,34 @@ func (s *Server) dialUpstreamTLSInfo(gen *proxyGeneration, ctx context.Context, 
 		"error":      fmt.Sprint(lastErr),
 	})
 	return nil, lastIP, gen.sniMode, lastErr
+}
+
+func (s *Server) alternateFamilyCandidates(ctx context.Context, domain string, exclude map[string]bool, wantV6 bool) []string {
+	matchesFamily := func(ip string) bool {
+		parsed := net.ParseIP(ip)
+		if parsed == nil {
+			return false
+		}
+		return (parsed.To4() == nil) == wantV6
+	}
+	seen := make(map[string]bool)
+	var out []string
+	collect := func(raw []string) {
+		for _, ip := range s.filterRoutableCandidates(raw) {
+			if exclude[ip] || seen[ip] || !matchesFamily(ip) {
+				continue
+			}
+			seen[ip] = true
+			out = append(out, ip)
+		}
+	}
+	if cached, err := s.resolveUpstreamIPs(ctx, domain); err == nil {
+		collect(cached)
+	}
+	if len(out) == 0 {
+		collect(s.freshCandidatesExcluding(ctx, domain, exclude))
+	}
+	return out
 }
 
 func (s *Server) resolveUpstreamIPs(ctx context.Context, domain string) ([]string, error) {

@@ -68,7 +68,7 @@ func (s *SNIStrategy) AttemptOrder(realDomain string) []string {
 		cached = ent.mode
 	}
 
-	base := []string{"random", "empty", "real"}
+	base := []string{"random", "empty", "fragment", "real"}
 	if cached == "" || cached == "random" {
 		return base
 	}

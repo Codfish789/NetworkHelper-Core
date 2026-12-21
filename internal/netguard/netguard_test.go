@@ -243,3 +243,80 @@ func TestSafeDialContextFakeIPFallbackAndSSRFEnforcement(t *testing.T) {
 		t.Fatalf("expected ErrBlockedAddress citing 198.18.0.21 when fallback fails, got %v", err)
 	}
 }
+
+func TestSafeDialContextManagedLoopbackBypassPreservesSSRF(t *testing.T) {
+	defer setDirectDNSServersForTesting(nil)()
+
+	var fallbackCalls atomic.Int32
+	defer SetManagedLoopbackHostChecker(func(host string) bool {
+		return host == "www.cloudflare.com"
+	})()
+	defer setSystemLookupForTesting(func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+	})()
+
+	// 1. Unmanaged host resolving to 127.0.0.1 must NEVER invoke fallback and must fail closed immediately.
+	restoreFB := SetFallbackResolver(func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+		fallbackCalls.Add(1)
+		return []netip.Addr{netip.MustParseAddr("104.16.123.96")}, nil
+	})
+	defer restoreFB()
+
+	_, err := DefaultPolicy.SafeDialContext(200*time.Millisecond)(context.Background(), "tcp", "evil.example:443")
+	if !errors.Is(err, ErrBlockedAddress) {
+		t.Fatalf("expected ErrBlockedAddress for unmanaged loopback host, got %v", err)
+	}
+	if fallbackCalls.Load() != 0 {
+		t.Fatalf("fallback resolver must not run for unmanaged loopback host, got %d calls", fallbackCalls.Load())
+	}
+
+	// 2. Managed loopback host resolving to 127.0.0.1 triggers fallback; if fallback returns a
+	// private/loopback IP, DefaultPolicy STILL rejects it.
+	fallbackCalls.Store(0)
+	restoreFBPriv := SetFallbackResolver(func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+		fallbackCalls.Add(1)
+		return []netip.Addr{netip.MustParseAddr("169.254.169.254")}, nil
+	})
+	defer restoreFBPriv()
+
+	_, err = DefaultPolicy.SafeDialContext(200*time.Millisecond)(context.Background(), "tcp", "www.cloudflare.com:443")
+	if !errors.Is(err, ErrBlockedAddress) || !strings.Contains(err.Error(), "169.254.169.254") {
+		t.Fatalf("expected ErrBlockedAddress on private fallback IP, got %v", err)
+	}
+	if fallbackCalls.Load() != 1 {
+		t.Fatalf("expected 1 fallback call for managed loopback host, got %d", fallbackCalls.Load())
+	}
+
+	// 3. Managed loopback host returning mixed loopback + metadata IP must fail closed WITHOUT invoking fallback.
+	fallbackCalls.Store(0)
+	defer setSystemLookupForTesting(func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("169.254.169.254")}, nil
+	})()
+	_, err = DefaultPolicy.SafeDialContext(200*time.Millisecond)(context.Background(), "tcp", "www.cloudflare.com:443")
+	if !errors.Is(err, ErrBlockedAddress) {
+		t.Fatalf("expected ErrBlockedAddress for mixed loopback + metadata IP, got %v", err)
+	}
+	if fallbackCalls.Load() != 0 {
+		t.Fatalf("fallback must not run when private/metadata IP co-occurs with loopback, got %d calls", fallbackCalls.Load())
+	}
+
+	// 4. Managed loopback host whose fallback returns a valid public IP passes SSRF validation
+	// (we cancel ctx right after fallback resolves so no live external dial happens).
+	fallbackCalls.Store(0)
+	defer setSystemLookupForTesting(func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+	})()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer SetFallbackResolver(func(fctx context.Context, network, host string) ([]netip.Addr, error) {
+		fallbackCalls.Add(1)
+		cancel()
+		return []netip.Addr{netip.MustParseAddr("104.16.123.96")}, nil
+	})()
+	_, err = DefaultPolicy.SafeDialContext(200*time.Millisecond)(ctx, "tcp", "www.cloudflare.com:443")
+	if errors.Is(err, ErrBlockedAddress) {
+		t.Fatalf("expected managed loopback host with public fallback IP to pass SSRF policy, got %v", err)
+	}
+	if fallbackCalls.Load() != 1 {
+		t.Fatalf("expected 1 fallback call for managed loopback host, got %d", fallbackCalls.Load())
+	}
+}

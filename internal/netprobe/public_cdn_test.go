@@ -228,6 +228,15 @@ func TestMultiProviderRefreshCacheFallbackAndLivePrefixes(t *testing.T) {
 			t.Fatalf("expected cold-start Fastly origin=cache, got %+v", ps)
 		}
 	}
+
+	// Non-forced RefreshAllProvidersWithOptions(forceRefresh=false) must respect fresh disk cache
+	// without hitting remote HTTP endpoints (e.g. Fastly staying in cache even while endpoint is down).
+	stCached := pool2.RefreshAllProvidersWithOptions(context.Background(), cfg, false)
+	for _, ps := range stCached.Providers {
+		if ps.ID == CDNProviderFastly && (ps.Origin != "cache" || ps.LastError != "") {
+			t.Fatalf("expected non-forced refresh to reuse fresh Fastly cache cleanly, got %+v", ps)
+		}
+	}
 }
 
 func TestCDNSourcesSSRFBlockedWithoutTestOverride(t *testing.T) {

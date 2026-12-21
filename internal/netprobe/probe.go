@@ -249,7 +249,7 @@ func VerifyTLSWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, port 
 		timeout = 2 * time.Second
 	}
 	autoMode := false
-	order := []string{"random", "empty", "real"}
+	order := []string{"random", "empty", "fragment", "real"}
 	switch strings.ToLower(strings.TrimSpace(sniMode)) {
 	case "empty", "none":
 		order = []string{"empty"}
@@ -282,8 +282,8 @@ func VerifyTLSWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, port 
 		if rem <= 0 {
 			// If a prior anti-SNI attempt completed a real TLS exchange and failed only due to
 			// fallback cert mismatch or a strict-SNI TLS alert (e.g., Akamai unrecognized_name /
-			// internal_error), the edge is alive and requires real SNI; do not starve "real".
-			if mode == "real" && isSNIRejectionError(last) {
+			// internal_error), the edge is alive and requires real SNI; do not starve fragment/real.
+			if (mode == "fragment" || mode == "real") && isSNIRejectionError(last) {
 				rem = min(timeout, 1500*time.Millisecond)
 			} else {
 				if last.Error == "" {
@@ -295,9 +295,9 @@ func VerifyTLSWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, port 
 		modesLeft := len(order) - idx
 		modeTimeout := rem
 		if modesLeft > 1 {
-			if idx == 0 && len(order) == 3 {
+			if idx == 0 && len(order) >= 3 {
 				// Give the primary anti-SNI attempt half the total timeout (e.g. 1000ms of 2000ms)
-				// instead of 1/3 (666ms), so 300-450ms RTT edges do not time out on every slice.
+				// instead of 1/3 or 1/4, so 300-450ms RTT edges do not time out on every slice.
 				modeTimeout = rem / 2
 			} else {
 				modeTimeout = rem / time.Duration(modesLeft)
@@ -306,7 +306,7 @@ func VerifyTLSWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, port 
 				modeTimeout = 200 * time.Millisecond
 			}
 		}
-		if mode == "real" && isSNIRejectionError(last) {
+		if (mode == "fragment" || mode == "real") && isSNIRejectionError(last) {
 			minReal := min(timeout, 1500*time.Millisecond)
 			if modeTimeout < minReal {
 				modeTimeout = minReal
@@ -328,11 +328,15 @@ func VerifyTLSWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, port 
 			return res
 		}
 		last = res
+		// If fragmented real-SNI already triggered a DPI TCP reset, abort unfragmented real-SNI.
+		if autoMode && mode == "fragment" && res.Kind == TLSKindReset {
+			break
+		}
 		// Under "auto", if decoy SNI ("random") completed TLS cleanly without DPI reset/timeout
-		// and returned a default fallback cert or strict-SNI TLS alert, try "real" before "empty"
-		// so SNI-selected virtual-host CDNs (e.g. Akamai *.steampowered.com / *.steamstatic.com) succeed immediately.
-		if autoMode && idx == 0 && mode == "random" && isSNIRejectionError(res) && len(order) == 3 {
-			order = []string{"random", "real", "empty"}
+		// and returned a default fallback cert or strict-SNI TLS alert, promote "fragment" (then
+		// "real") ahead of "empty" so strict-SNI edges succeed while still resisting SNI DPI.
+		if autoMode && idx == 0 && mode == "random" && isSNIRejectionError(res) && len(order) >= 3 {
+			order = []string{"random", "fragment", "real", "empty"}
 		}
 	}
 	return last
@@ -354,7 +358,7 @@ func VerifyTLSBatchWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, 
 		timeout = 2 * time.Second
 	}
 	autoMode := false
-	order := []string{"random", "empty", "real"}
+	order := []string{"random", "empty", "fragment", "real"}
 	normMode := strings.ToLower(strings.TrimSpace(sniMode))
 	switch normMode {
 	case "empty", "none":
@@ -394,6 +398,7 @@ func VerifyTLSBatchWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, 
 	probedRealIdx := -1
 	sawServerResponse := false
 	sawRealReset := false
+	fragmentSucceeded := false
 
 	for idx := 0; idx < len(order); idx++ {
 		mode := order[idx]
@@ -405,7 +410,7 @@ func VerifyTLSBatchWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, 
 			break
 		}
 		if rem <= 0 {
-			if mode == "real" && isSNIRejectionError(last) {
+			if (mode == "fragment" || mode == "real") && isSNIRejectionError(last) {
 				rem = min(timeout, 1500*time.Millisecond)
 			} else {
 				if last.Error == "" {
@@ -417,7 +422,7 @@ func VerifyTLSBatchWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, 
 		modesLeft := len(order) - idx
 		modeTimeout := rem
 		if modesLeft > 1 {
-			if idx == 0 && len(order) == 3 {
+			if idx == 0 && len(order) >= 3 {
 				modeTimeout = rem / 2
 			} else {
 				modeTimeout = rem / time.Duration(modesLeft)
@@ -426,7 +431,7 @@ func VerifyTLSBatchWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, 
 				modeTimeout = 200 * time.Millisecond
 			}
 		}
-		if mode == "real" && isSNIRejectionError(last) {
+		if (mode == "fragment" || mode == "real") && isSNIRejectionError(last) {
 			minReal := min(timeout, 1500*time.Millisecond)
 			if modeTimeout < minReal {
 				modeTimeout = minReal
@@ -459,6 +464,9 @@ func VerifyTLSBatchWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, 
 			sawServerResponse = true
 		}
 		if ok {
+			if mode == "fragment" {
+				fragmentSucceeded = true
+			}
 			anyOK = true
 			allCovered := true
 			for i := range domains {
@@ -485,8 +493,11 @@ func VerifyTLSBatchWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, 
 				results[i] = batchRes[i]
 			}
 		}
-		if autoMode && idx == 0 && mode == "random" && isSNIRejectionError(firstErr) && len(order) == 3 {
-			order = []string{"random", "real", "empty"}
+		if autoMode && sawRealReset {
+			break
+		}
+		if autoMode && idx == 0 && mode == "random" && isSNIRejectionError(firstErr) && len(order) >= 3 {
+			order = []string{"random", "fragment", "real", "empty"}
 		}
 	}
 
@@ -508,7 +519,7 @@ func VerifyTLSBatchWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, 
 			if minReal := min(timeout, 1500*time.Millisecond); rem < minReal {
 				rem = minReal
 			}
-			useFragment := normMode == "fragment"
+			useFragment := normMode == "fragment" || (autoMode && fragmentSucceeded)
 			var wg sync.WaitGroup
 			for _, idx := range missing {
 				wg.Add(1)

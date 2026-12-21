@@ -86,18 +86,73 @@ func (w *networkWatcher) run(ctx context.Context) {
 	}
 }
 
+func isIgnoredVirtualInterface(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	for _, prefix := range []string{"veth", "docker", "br-", "cni", "flannel", "kube", "podman"} {
+		if strings.HasPrefix(low, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// normalizeFingerprintAddr normalizes an interface IP address for network-change detection:
+// ignores loopback/link-local/multicast/unspecified addresses, and collapses global IPv6
+// addresses (prefix >= /64, including RFC 4941 temporary privacy addresses) to their /64 prefix
+// so routine temporary IPv6 address rotation does not trigger spurious socket/DNS cache flushes.
+func normalizeFingerprintAddr(ipNet *net.IPNet) string {
+	if ipNet == nil || ipNet.IP == nil {
+		return ""
+	}
+	ip := ipNet.IP
+	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return ""
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ones, bits := ipNet.Mask.Size()
+		if bits == 32 && ones > 0 {
+			return (&net.IPNet{IP: v4, Mask: ipNet.Mask}).String()
+		}
+		return v4.String()
+	}
+	ones, bits := ipNet.Mask.Size()
+	if bits == 128 && ones >= 64 {
+		prefix64 := ip.Mask(net.CIDRMask(64, 128))
+		return prefix64.String() + "/64"
+	}
+	return ipNet.String()
+}
+
 func interfaceAddrsFingerprint() string {
-	addrs, err := net.InterfaceAddrs()
+	ifaces, err := net.Interfaces()
 	if err != nil {
 		return ""
 	}
-	list := make([]string, 0, len(addrs))
-	for _, a := range addrs {
-		ipNet, ok := a.(*net.IPNet)
-		if !ok || ipNet.IP == nil || ipNet.IP.IsLoopback() || ipNet.IP.IsLinkLocalUnicast() || ipNet.IP.IsLinkLocalMulticast() {
+	seen := make(map[string]bool)
+	list := make([]string, 0, len(ifaces))
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
 			continue
 		}
-		list = append(list, ipNet.String())
+		if isIgnoredVirtualInterface(iface.Name) {
+			continue
+		}
+		addrs, aerr := iface.Addrs()
+		if aerr != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipNet, ok := a.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			norm := normalizeFingerprintAddr(ipNet)
+			if norm == "" || seen[norm] {
+				continue
+			}
+			seen[norm] = true
+			list = append(list, norm)
+		}
 	}
 	sort.Strings(list)
 	return strings.Join(list, ",")

@@ -311,15 +311,18 @@ func TestSchedulerTargetedRecoveryAndExponentialBackoff(t *testing.T) {
 	}
 	s.mu.Unlock()
 
-	// 7. rule-a becomes healthy -> clears its backoff; failing 1m later recovers immediately.
-	now = now.Add(1 * time.Minute)
+	// 7. rule-a must stay healthy across 3 consecutive checks to clear its backoff
+	// (preventing flapping rules from resetting cooldown after a single lucky check).
 	curReport = v1.HealthReport{
 		Total: 1, Healthy: 1, Unhealthy: 0,
 		Items: []v1.HealthCheckItem{
 			{Domain: "a.example.test", RuleID: "rule-a", IP: "127.0.0.1", Healthy: true},
 		},
 	}
-	s.executeHealth(ctx, 24*time.Hour, ticker)
+	for i := 0; i < defaultRecoveryHealthyReset; i++ {
+		now = now.Add(1 * time.Minute)
+		s.executeHealth(ctx, 24*time.Hour, ticker)
+	}
 	now = now.Add(1 * time.Minute)
 	curReport = v1.HealthReport{
 		Total: 1, Healthy: 0, Unhealthy: 1,
@@ -329,7 +332,7 @@ func TestSchedulerTargetedRecoveryAndExponentialBackoff(t *testing.T) {
 	}
 	s.executeHealth(ctx, 24*time.Hour, ticker)
 	if len(calls) != 5 || !slices.Equal(calls[4].ruleIDs, []string{"rule-a"}) {
-		t.Fatalf("expected backoff cleared after healthy check, got %+v", calls)
+		t.Fatalf("expected backoff cleared after %d consecutive healthy checks, got %+v", defaultRecoveryHealthyReset, calls)
 	}
 
 	// 8. Unmapped domain falls back to full recovery (ruleIDs == nil) and is backed off on repeat.

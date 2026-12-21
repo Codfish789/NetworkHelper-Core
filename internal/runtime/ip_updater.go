@@ -256,12 +256,12 @@ func (u *IPUpdater) runLoop(ctx context.Context, spacing time.Duration) {
 	}
 }
 
-func (u *IPUpdater) refreshPoolAndFeeds(ctx context.Context, cfg v1.Config) (int, []string, error) {
+func (u *IPUpdater) refreshPoolAndFeeds(ctx context.Context, cfg v1.Config, forceRefresh bool) (int, []string, error) {
 	ipCfg := cfg.IPAutoUpdate
 	var warnings []string
 	var mainErr error
 	if ipCfg.RefreshCloudflarePool {
-		st := u.daemon.cfPool.RefreshAllProviders(ctx, cfg.Probe)
+		st := u.daemon.cfPool.RefreshAllProvidersWithOptions(ctx, cfg.Probe, forceRefresh)
 		if st.LastError != "" {
 			mainErr = fmt.Errorf("primary pool refresh: %s", st.LastError)
 			warnings = append(warnings, mainErr.Error())
@@ -340,8 +340,11 @@ func (u *IPUpdater) executeAttempt(ctx context.Context, reason string, spacing t
 
 	// 1. Refresh primary Cloudflare pool, configured custom IP feeds (extraFeedIPs), and
 	// registered subscription IP feeds (isolated per-subscription in subFeedIPs[subID]).
+	// Scheduled runs honor CloudflareCacheDays TTL to avoid hammering remote CDN JSON endpoints,
+	// while manual refreshes force an immediate remote pull.
+	forceRefresh := reason != "scheduled"
 	digestsBefore := u.daemon.cfPool.DigestSnapshot()
-	poolSize, warnings, refreshErr := u.refreshPoolAndFeeds(ctx, cfg)
+	poolSize, warnings, refreshErr := u.refreshPoolAndFeeds(ctx, cfg, forceRefresh)
 	if refreshErr != nil && ipCfg.RetryBackoffSec > 0 && ctx.Err() == nil {
 		backoffSec := ipCfg.RetryBackoffSec
 		if backoffSec > maxIPUpdateBackoffSec {
@@ -357,7 +360,7 @@ func (u *IPUpdater) executeAttempt(ctx context.Context, reason string, spacing t
 			timer.Stop()
 			return true
 		case <-timer.C:
-			poolSize, warnings, refreshErr = u.refreshPoolAndFeeds(ctx, cfg)
+			poolSize, warnings, refreshErr = u.refreshPoolAndFeeds(ctx, cfg, forceRefresh)
 		}
 	}
 	digestsAfter := u.daemon.cfPool.DigestSnapshot()

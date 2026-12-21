@@ -210,3 +210,49 @@ func TestProxyHTTP2AltSvcStripFragmentAndCAReload(t *testing.T) {
 		t.Fatal("expected canceled/client-body error not to evict")
 	}
 }
+
+func TestSNIAutoIncludesFragmentAndClientTLSEOFThrottling(t *testing.T) {
+	strat := NewSNIStrategy("auto", false, nil)
+	order := strat.AttemptOrder("raw.githubusercontent.com")
+	want := []string{"random", "empty", "fragment", "real"}
+	if strings.Join(order, ",") != strings.Join(want, ",") {
+		t.Fatalf("AttemptOrder(auto) = %v, want %v", order, want)
+	}
+
+	var debugCount, warnCount int
+	srv := NewServer(ServerOptions{
+		OnLog: func(level, _ string, _ map[string]any) {
+			switch level {
+			case "debug":
+				debugCount++
+			case "warn":
+				warnCount++
+			}
+		},
+	})
+	gen := &proxyGeneration{sniMode: "auto"}
+
+	// Simulate 100 client TLS io.EOF handshakes in one window: must NOT overwrite lastError,
+	// must emit 1 debug + 1 summary warn instead of 100 warns.
+	for i := 0; i < 100; i++ {
+		srv.recordClientTLSHandshakeFailure(gen, "github.com", time.Now(), io.EOF)
+	}
+	if debugCount != 1 || warnCount != 1 {
+		t.Fatalf("expected 1 debug + 1 burst warn for 100 client EOFs, got debug=%d warn=%d", debugCount, warnCount)
+	}
+	if gotErr, _ := srv.lastError.Load().(string); gotErr != "" {
+		t.Fatalf("client EOF noise must not overwrite proxy.lastError, got %q", gotErr)
+	}
+
+	// Simulate 20 repeated CA-untrusted alerts in one window: must emit 1 actionable warn and set lastError.
+	warnCount = 0
+	for i := 0; i < 20; i++ {
+		srv.recordClientTLSHandshakeFailure(gen, "www.github.com", time.Now(), fmt.Errorf("remote error: tls: unknown certificate authority"))
+	}
+	if warnCount != 1 {
+		t.Fatalf("expected 1 rate-limited warn for 20 CA untrusted errors, got %d", warnCount)
+	}
+	if gotErr, _ := srv.lastError.Load().(string); !strings.Contains(gotErr, "unknown certificate authority") {
+		t.Fatalf("expected CA untrusted error recorded in lastError, got %q", gotErr)
+	}
+}

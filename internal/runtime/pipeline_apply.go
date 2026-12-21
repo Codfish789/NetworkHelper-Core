@@ -89,6 +89,11 @@ func (d *Daemon) computeApplyPlanWithOptions(ctx context.Context, req v1.ProbeJo
 				return computedPlan{}, zeroCandidatesPreserveError(d.optimizedUpstreamsCount())
 			}
 		}
+		if req.Source == "startup-restore" && len(req.RuleIDs) == 0 && !req.Force && len(hostsStatus.Entries) == 0 {
+			if expected := d.expectedStartupRestoreCount(selectedRules); expected >= drasticDropMinExistingEntries && len(freshEntries)*2 < expected {
+				return computedPlan{}, partialStartupRestoreError(len(freshEntries), expected)
+			}
+		}
 
 	default: // "hosts_optimize"
 		// Hosts Optimize ONLY — writes fastest verified IPs directly to hosts.
@@ -293,6 +298,11 @@ func (d *Daemon) directApplyWithOptions(ctx context.Context, req v1.ProbeJobRequ
 			}
 			if src == "startup-restore" && d.hasOptimizedUpstreams() {
 				return zeroCandidatesPreserveError(d.optimizedUpstreamsCount())
+			}
+		}
+		if src == "startup-restore" && len(req.RuleIDs) == 0 && !req.Force && modeRequiresVerifiedCandidates(curMode) && len(liveHosts.Entries) == 0 {
+			if expected := d.expectedStartupRestoreCount(cp.selectedRules); expected >= drasticDropMinExistingEntries && len(cp.freshEntries)*2 < expected {
+				return partialStartupRestoreError(len(cp.freshEntries), expected)
 			}
 		}
 
@@ -1024,6 +1034,60 @@ func zeroCandidatesPreserveError(preserved int) error {
 	)
 }
 
+func partialStartupRestoreError(freshCount, expectedCount int) error {
+	return v1.NewAPIError(
+		v1.ErrCodeInternalError,
+		fmt.Sprintf("startup restore yielded only %d/%d expected entries (>50%% drop); preserving saved state and retrying", freshCount, expectedCount),
+		true,
+		map[string]any{
+			"freshEntries":    freshCount,
+			"expectedEntries": expectedCount,
+		},
+	)
+}
+
+// expectedStartupRestoreCount estimates how many managed domains should be restored for selectedRules
+// based on persisted optimizedUpstreams and lastResults saved prior to shutdown.
+func (d *Daemon) expectedStartupRestoreCount(selected []v1.Rule) int {
+	if len(selected) == 0 {
+		return 0
+	}
+	selDomains := make(map[string]bool)
+	selRuleIDs := make(map[string]bool, len(selected))
+	for _, r := range selected {
+		selRuleIDs[r.ID] = true
+		for _, dom := range r.Domains {
+			if norm := strings.ToLower(strings.TrimSpace(dom)); norm != "" {
+				selDomains[norm] = true
+			}
+		}
+	}
+	d.snapMu.RLock()
+	defer d.snapMu.RUnlock()
+	matched := make(map[string]bool)
+	for dom, ips := range d.optimizedUpstreams {
+		norm := strings.ToLower(strings.TrimSpace(dom))
+		if len(ips) > 0 && selDomains[norm] {
+			matched[norm] = true
+		}
+	}
+	for _, res := range d.lastResults {
+		if !selRuleIDs[res.RuleID] || res.SNIBlocked || (res.Status != "ok" && res.Status != "reused") {
+			continue
+		}
+		for _, sel := range res.Selections {
+			if sel.IPv4 == "" && sel.IPv6 == "" {
+				continue
+			}
+			norm := strings.ToLower(strings.TrimSpace(sel.Domain))
+			if selDomains[norm] {
+				matched[norm] = true
+			}
+		}
+	}
+	return len(matched)
+}
+
 func countExistingEntriesForRules(existing []v1.HostsEntry, selected []v1.Rule) int {
 	if len(existing) == 0 || len(selected) == 0 {
 		return 0
@@ -1105,7 +1169,9 @@ func mergeSubsetEntries(existing []v1.HostsEntry, selected []v1.Rule, fresh []v1
 // ratcheting away healthy sibling domains (or entire rules that transiently returned no_candidate
 // in a multi-rule recovery batch).
 //   - If a targeted rule produced at least one fresh entry, fresh domains replace old entries and
-//     remaining domains explicitly listed in unhealthyDomains are pruned.
+//     remaining domains explicitly listed in unhealthyDomains are pruned — UNLESS pruning would
+//     wipe >50% of a multi-domain rule's existing active entries (>=4 domains), which indicates
+//     a transient probe dip rather than a dead subdomain.
 //   - If a targeted rule produced ZERO fresh entries (transient rule-wide no_candidate), its
 //     existing entries are preserved so multi-rule recovery behaves consistently with single-rule
 //     zero-candidate protection and does not permanently evict the rule from hosts/health checks.
@@ -1122,16 +1188,48 @@ func mergeRecoverySubsetEntries(existing []v1.HostsEntry, selected []v1.Rule, fr
 	}
 	freshDomains := make(map[string]bool, len(fresh))
 	freshRules := make(map[string]bool)
+	freshCountByRule := make(map[string]int)
 	for _, e := range fresh {
 		norm := strings.ToLower(strings.TrimSpace(e.Domain))
 		freshDomains[norm] = true
-		if e.RuleID != "" {
-			freshRules[e.RuleID] = true
+		rid := e.RuleID
+		if !selRules[rid] {
+			rid = selDomainRule[norm]
 		}
-		if rid := selDomainRule[norm]; rid != "" {
+		if rid != "" {
 			freshRules[rid] = true
+			freshCountByRule[rid]++
 		}
 	}
+
+	// Detect rule-level drastic drop (>50% loss on a rule with >=4 existing entries) so transient
+	// probe timeouts during recovery cannot erode multi-domain rules (e.g. docker-hub 7->1).
+	existingCountByRule := make(map[string]int)
+	survivingOldByRule := make(map[string]int)
+	for _, e := range existing {
+		norm := strings.ToLower(strings.TrimSpace(e.Domain))
+		rid := e.RuleID
+		if !selRules[rid] {
+			rid = selDomainRule[norm]
+		}
+		if !selRules[rid] {
+			continue
+		}
+		existingCountByRule[rid]++
+		if !freshDomains[norm] && !(unhealthyDomains[norm] && freshRules[rid]) {
+			survivingOldByRule[rid]++
+		}
+	}
+	suppressPruneRule := make(map[string]bool)
+	for rid, existCnt := range existingCountByRule {
+		if existCnt >= 4 && freshRules[rid] {
+			keptCnt := survivingOldByRule[rid] + freshCountByRule[rid]
+			if keptCnt*2 < existCnt {
+				suppressPruneRule[rid] = true
+			}
+		}
+	}
+
 	out := make([]v1.HostsEntry, 0, len(existing)+len(fresh))
 	for _, e := range existing {
 		norm := strings.ToLower(strings.TrimSpace(e.Domain))
@@ -1143,7 +1241,7 @@ func mergeRecoverySubsetEntries(existing []v1.HostsEntry, selected []v1.Rule, fr
 			if freshDomains[norm] {
 				continue
 			}
-			if unhealthyDomains[norm] && freshRules[rid] {
+			if unhealthyDomains[norm] && freshRules[rid] && !suppressPruneRule[rid] {
 				continue
 			}
 		}

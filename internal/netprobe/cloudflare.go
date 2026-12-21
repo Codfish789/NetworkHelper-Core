@@ -27,7 +27,7 @@ const (
 	maxCloudflareListBytes = 1 << 20 // 1 MiB cap for plain text custom IP feeds
 	maxCDNListBytes        = 4 << 20 // 4 MiB cap for public CDN JSON/CIDR lists (e.g. AWS ip-ranges.json)
 	maxCDNScannerLineBytes = 1 << 20 // 1 MiB per-line scanner cap
-	cfFetchTimeout         = 10 * time.Second
+	cfFetchTimeout         = 15 * time.Second
 	cfMemTTL               = 5 * time.Minute
 	cfRetryCooldown        = 30 * time.Second
 	maxSubscriptionFeeds   = 16

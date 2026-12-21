@@ -66,6 +66,14 @@ type proxyGeneration struct {
 	transportMu           sync.Mutex
 	transports            map[string]*list.Element
 	transportLRU          *list.List
+	clientTLSErrMu        sync.Mutex
+	clientTLSErrBuckets   map[string]*clientTLSErrBucket
+}
+
+type clientTLSErrBucket struct {
+	windowStart time.Time
+	count       int
+	warnedInWin bool
 }
 
 func (g *proxyGeneration) setLastHostIP(host, ip string) {

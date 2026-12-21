@@ -14,13 +14,17 @@ import (
 )
 
 const (
-	maxSchedulerEvents            = 50
-	minSchedulerInterval          = config.MinSchedulerIntervalSec
-	maxSchedulerInterval          = config.MaxSchedulerIntervalSec
-	initialRecoveryCooldown       = 5 * time.Minute
-	maxRecoveryCooldown           = 2 * time.Hour
-	defaultHealthFailureThreshold = 2
-	backfillEveryHealthChecks     = 6
+	maxSchedulerEvents                = 50
+	minSchedulerInterval              = config.MinSchedulerIntervalSec
+	maxSchedulerInterval              = config.MaxSchedulerIntervalSec
+	initialRecoveryCooldown           = 5 * time.Minute
+	maxRecoveryCooldown               = 4 * time.Hour
+	singleStaticIPRecoveryMinCooldown = 1 * time.Hour
+	initialBackfillCooldown           = 30 * time.Minute
+	maxBackfillCooldown               = 6 * time.Hour
+	defaultHealthFailureThreshold     = 2
+	defaultRecoveryHealthyReset       = 3
+	backfillEveryHealthChecks         = 6
 )
 
 type recoveryBackoffState struct {
@@ -47,6 +51,8 @@ type Scheduler struct {
 	events              []v1.SchedulerEvent
 	recoveryBackoff     map[string]recoveryBackoffState
 	consecutiveFailures map[string]int
+	consecutiveHealthy  map[string]int
+	backfillBackoff     map[string]recoveryBackoffState
 
 	// Injectable hooks for deterministic unit tests (nil in production).
 	tickIntervalFn            func(sec int) time.Duration
@@ -57,6 +63,7 @@ type Scheduler struct {
 	recoveryBaseCooldown      time.Duration
 	recoveryMaxCooldown       time.Duration
 	healthFailureThreshold    int
+	recoveryHealthyReset      int
 	beforeNextRefreshUpdateFn func()
 	onLoopLifecycleFn         func() func()
 }
@@ -66,6 +73,7 @@ func NewScheduler(d *Daemon) *Scheduler {
 	return &Scheduler{
 		daemon:                 d,
 		healthFailureThreshold: defaultHealthFailureThreshold,
+		recoveryHealthyReset:   defaultRecoveryHealthyReset,
 	}
 }
 
@@ -120,6 +128,8 @@ func (s *Scheduler) startLocked(refreshSec, healthSec int, onStartup, runStartup
 		s.refreshOnStartup = onStartup
 		s.recoveryBackoff = nil
 		s.consecutiveFailures = nil
+		s.consecutiveHealthy = nil
+		s.backfillBackoff = nil
 		if refreshSec > 0 {
 			s.nextRefreshAt = s.nowUTC().Add(time.Duration(refreshSec) * time.Second)
 		} else {
@@ -350,6 +360,54 @@ func (s *Scheduler) computeRecoveryCooldownLocked(failures int) time.Duration {
 	return d
 }
 
+func (s *Scheduler) healthyResetThresholdLocked() int {
+	if s.recoveryHealthyReset > 0 {
+		return s.recoveryHealthyReset
+	}
+	return defaultRecoveryHealthyReset
+}
+
+func (s *Scheduler) recordHealthyKeyLocked(k string) {
+	delete(s.consecutiveFailures, k)
+	if _, hasBackoff := s.recoveryBackoff[k]; !hasBackoff {
+		delete(s.consecutiveHealthy, k)
+		return
+	}
+	if s.consecutiveHealthy == nil {
+		s.consecutiveHealthy = make(map[string]int)
+	}
+	s.consecutiveHealthy[k]++
+	if s.consecutiveHealthy[k] >= s.healthyResetThresholdLocked() {
+		delete(s.recoveryBackoff, k)
+		delete(s.consecutiveHealthy, k)
+	}
+}
+
+func (s *Scheduler) singleStaticIPRuleSet() map[string]bool {
+	if s.daemon == nil || s.daemon.ruleStore == nil {
+		return nil
+	}
+	rules, _, _ := s.daemon.ruleStore.Snapshot()
+	out := make(map[string]bool)
+	for _, r := range rules {
+		if r.Enabled && len(r.StaticIPs) == 1 && len(r.ResolveDomains) == 0 && !r.ForceCloudflare {
+			out[r.ID] = true
+		}
+	}
+	return out
+}
+
+func computeBackfillCooldown(failures int) time.Duration {
+	d := initialBackfillCooldown
+	for i := 1; i < failures; i++ {
+		if d >= maxBackfillCooldown/2 {
+			return maxBackfillCooldown
+		}
+		d *= 2
+	}
+	return d
+}
+
 func (s *Scheduler) domainRuleMap() map[string]string {
 	m := map[string]string{}
 	if s.daemon == nil {
@@ -438,6 +496,8 @@ func (s *Scheduler) executeRefreshWithOptions(ctx context.Context, reason string
 		if len(ruleIDs) == 0 && outcome.Success && reason != "health recovery" {
 			s.recoveryBackoff = nil
 			s.consecutiveFailures = nil
+			s.consecutiveHealthy = nil
+			s.backfillBackoff = nil
 		}
 		s.recordLocked("refresh", fmt.Sprintf("%s applied %d entries (flush=%s)", label, outcome.EntryCount, outcome.Flush.Status))
 	}
@@ -495,8 +555,10 @@ func (s *Scheduler) executeHealth(ctx context.Context, refreshDur time.Duration,
 		s.lastHealthAt = s.nowUTC()
 		s.healthCount++
 		hCount := s.healthCount
-		s.recoveryBackoff = nil
 		s.consecutiveFailures = nil
+		for k := range s.recoveryBackoff {
+			s.recordHealthyKeyLocked(k)
+		}
 		s.recordLocked("healthy", fmt.Sprintf("health check ok (%d/%d healthy)", rep.Healthy, rep.Total))
 		st := s.statusLocked(running)
 		s.mu.Unlock()
@@ -564,8 +626,7 @@ func (s *Scheduler) executeHealth(ctx context.Context, refreshDur time.Duration,
 		s.healthCount++
 		hCount := s.healthCount
 		for k := range healthyKeys {
-			delete(s.recoveryBackoff, k)
-			delete(s.consecutiveFailures, k)
+			s.recordHealthyKeyLocked(k)
 		}
 		s.recordLocked("healthy", fmt.Sprintf("health check ok (%d/%d healthy, %d outside allowlist)", rep.Healthy, rep.Total, ignoredAllowlist))
 		st := s.statusLocked(running)
@@ -581,6 +642,8 @@ func (s *Scheduler) executeHealth(ctx context.Context, refreshDur time.Duration,
 	}
 	sort.Strings(sortedUnhealthy)
 
+	singleStaticRules := s.singleStaticIPRuleSet()
+
 	running := s.bg.isRunning()
 	s.mu.Lock()
 	now := s.nowUTC()
@@ -589,8 +652,7 @@ func (s *Scheduler) executeHealth(ctx context.Context, refreshDur time.Duration,
 	hCount := s.healthCount
 	for k := range healthyKeys {
 		if !unhealthyKeys[k] {
-			delete(s.recoveryBackoff, k)
-			delete(s.consecutiveFailures, k)
+			s.recordHealthyKeyLocked(k)
 		}
 	}
 	if s.consecutiveFailures == nil {
@@ -609,6 +671,7 @@ func (s *Scheduler) executeHealth(ctx context.Context, refreshDur time.Duration,
 		belowThreshold int
 	)
 	for _, k := range sortedUnhealthy {
+		delete(s.consecutiveHealthy, k)
 		if st, ok := s.recoveryBackoff[k]; ok && now.Before(st.nextAfter) {
 			cooledDown++
 			continue
@@ -659,6 +722,11 @@ func (s *Scheduler) executeHealth(ctx context.Context, refreshDur time.Duration,
 		prev := s.recoveryBackoff[k]
 		nextFailures := prev.failures + 1
 		cooldown := s.computeRecoveryCooldownLocked(nextFailures)
+		// Single-fixed-static-IP rules (no resolveDomains or CDN expansion) cannot switch to a new
+		// edge IP on transient timeouts; enforce a longer minimum cooldown to avoid recovery churn.
+		if singleStaticRules[k] && s.recoveryBaseCooldown <= 0 && cooldown < singleStaticIPRecoveryMinCooldown {
+			cooldown = singleStaticIPRecoveryMinCooldown
+		}
 		s.recoveryBackoff[k] = recoveryBackoffState{
 			failures:  nextFailures,
 			nextAfter: now.Add(cooldown),
@@ -745,30 +813,41 @@ func (s *Scheduler) maybeBackfillMissingRules(ctx context.Context, healthCount i
 	cached := s.daemon.cachedResultsByRuleID()
 	now := s.nowUTC()
 	var missingIDs []string
+	activeBefore := make(map[string]int)
 	s.mu.Lock()
 	for _, r := range allRules {
-		if !r.Enabled {
+		if !r.Enabled || len(r.Domains) == 0 {
 			continue
 		}
 		if st, ok := s.recoveryBackoff[r.ID]; ok && now.Before(st.nextAfter) {
 			continue
 		}
-		prev, hasPrev := cached[r.ID]
-		if !hasPrev || (prev.Status != "ok" && prev.Status != "reused") || prev.SNIBlocked {
+		if st, ok := s.backfillBackoff[r.ID]; ok && now.Before(st.nextAfter) {
 			continue
 		}
+		prev, hasPrev := cached[r.ID]
+		if hasPrev && prev.SNIBlocked {
+			continue
+		}
+		activeCnt := 0
 		hasMissing := false
-		for _, sel := range prev.Selections {
-			if sel.IPv4 == "" && sel.IPv6 == "" {
+		for _, dom := range r.Domains {
+			norm := strings.ToLower(strings.TrimSpace(dom))
+			if norm == "" {
 				continue
 			}
-			if !activeDomains[strings.ToLower(strings.TrimSpace(sel.Domain))] {
+			if activeDomains[norm] {
+				activeCnt++
+			} else {
 				hasMissing = true
-				break
 			}
 		}
-		if hasMissing {
+		// Backfill rules that previously succeeded (ok/reused) OR currently have partial coverage
+		// in hosts so transiently dropped subdomains are restored even after partial recovery.
+		eligible := activeCnt > 0 || (hasPrev && (prev.Status == "ok" || prev.Status == "reused"))
+		if eligible && hasMissing {
 			missingIDs = append(missingIDs, r.ID)
+			activeBefore[r.ID] = activeCnt
 		}
 	}
 	s.mu.Unlock()
@@ -780,4 +859,44 @@ func (s *Scheduler) maybeBackfillMissingRules(ctx context.Context, healthCount i
 		"ruleIds": strings.Join(missingIDs, ","),
 	})
 	s.executeRefreshWithOptions(ctx, "missing-rule backfill", missingIDs, nil)
+
+	// Apply exponential backfill backoff to rules whose active domain count did not improve,
+	// preventing permanently unreachable subdomains from triggering backfill every 6 checks.
+	if ctx.Err() != nil {
+		return
+	}
+	hsAfter := s.daemon.hostsMgr.Inspect(cfg.Hosts)
+	activeAfterDomains := make(map[string]bool, len(hsAfter.Entries))
+	for _, e := range hsAfter.Entries {
+		activeAfterDomains[strings.ToLower(strings.TrimSpace(e.Domain))] = true
+	}
+	rulesByID := rulesByIDMap(allRules)
+	afterNow := s.nowUTC()
+	s.mu.Lock()
+	if s.backfillBackoff == nil {
+		s.backfillBackoff = make(map[string]recoveryBackoffState)
+	}
+	for _, rid := range missingIDs {
+		r, ok := rulesByID[rid]
+		if !ok {
+			continue
+		}
+		afterCnt := 0
+		for _, dom := range r.Domains {
+			if norm := strings.ToLower(strings.TrimSpace(dom)); norm != "" && activeAfterDomains[norm] {
+				afterCnt++
+			}
+		}
+		if afterCnt > activeBefore[rid] {
+			delete(s.backfillBackoff, rid)
+		} else {
+			prev := s.backfillBackoff[rid]
+			nextFails := prev.failures + 1
+			s.backfillBackoff[rid] = recoveryBackoffState{
+				failures:  nextFails,
+				nextAfter: afterNow.Add(computeBackfillCooldown(nextFails)),
+			}
+		}
+	}
+	s.mu.Unlock()
 }

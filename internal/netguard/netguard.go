@@ -74,15 +74,21 @@ var allowLoopbackForTest atomic.Bool
 
 // FallbackResolverFunc resolves a hostname without using the OS system resolver.
 // SafeDialContext invokes it ONLY when system DNS returns exclusively Fake-IP
-// addresses (198.18.0.0/15). All returned IPs remain subject to Policy checks.
+// addresses (198.18.0.0/15) or when a hostname is explicitly managed as a local
+// loopback entry by NetworkHelper itself. All returned IPs remain subject to Policy checks.
 type FallbackResolverFunc func(ctx context.Context, network, host string) ([]netip.Addr, error)
+
+// ManagedLoopbackHostFunc reports whether host is currently routed to loopback
+// (127.0.0.1 / ::1) by NetworkHelper's own managed hosts / SNI Guard allowlist.
+type ManagedLoopbackHostFunc func(host string) bool
 
 type fallbackResolveCtxKey struct{}
 
 var (
-	fallbackResolverPtr atomic.Pointer[FallbackResolverFunc]
-	systemLookupPtr     atomic.Pointer[FallbackResolverFunc]
-	directDNSServersPtr atomic.Pointer[[]string]
+	fallbackResolverPtr    atomic.Pointer[FallbackResolverFunc]
+	managedLoopbackHostPtr atomic.Pointer[ManagedLoopbackHostFunc]
+	systemLookupPtr        atomic.Pointer[FallbackResolverFunc]
+	directDNSServersPtr    atomic.Pointer[[]string]
 
 	defaultDirectPublicDNSServers = []string{
 		"223.5.5.5:53",
@@ -93,7 +99,8 @@ var (
 )
 
 // SetFallbackResolver registers an out-of-band public DNS resolver (for example, raw-IP DoT/UDP)
-// used strictly to recover real public IPs when local TUN / Fake-IP system DNS returns 198.18.0.0/15.
+// used strictly to recover real public IPs when local TUN / Fake-IP system DNS returns 198.18.0.0/15
+// or when a hostname is routed to loopback by NetworkHelper itself.
 // Returns a restore closure that safely reverts only if this registration is still active.
 func SetFallbackResolver(fn FallbackResolverFunc) func() {
 	var next *FallbackResolverFunc
@@ -104,6 +111,21 @@ func SetFallbackResolver(fn FallbackResolverFunc) func() {
 	prev := fallbackResolverPtr.Swap(next)
 	return func() {
 		fallbackResolverPtr.CompareAndSwap(next, prev)
+	}
+}
+
+// SetManagedLoopbackHostChecker registers a callback identifying public DNS hostnames
+// that NetworkHelper itself has pointed to loopback (for SNI Guard), allowing SafeDialContext
+// to resolve their real public IPs out-of-band without relaxing SSRF checks for other hosts.
+func SetManagedLoopbackHostChecker(fn ManagedLoopbackHostFunc) func() {
+	var next *ManagedLoopbackHostFunc
+	if fn != nil {
+		f := fn
+		next = &f
+	}
+	prev := managedLoopbackHostPtr.Swap(next)
+	return func() {
+		managedLoopbackHostPtr.CompareAndSwap(next, prev)
 	}
 }
 
@@ -189,6 +211,66 @@ func shouldBypassFakeIP(ips []netip.Addr) bool {
 		return false
 	}
 	return hasAnyFake
+}
+
+func isManagedLoopbackHost(host string) bool {
+	if !IsValidDNSName(host) {
+		return false
+	}
+	low := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if low == "localhost" || strings.HasSuffix(low, ".localhost") || strings.HasSuffix(low, ".local") || strings.HasSuffix(low, ".internal") {
+		return false
+	}
+	fn := managedLoopbackHostPtr.Load()
+	return fn != nil && *fn != nil && (*fn)(low)
+}
+
+// shouldBypassManagedLoopback reports whether system DNS returned loopback because host is
+// explicitly routed to loopback by NetworkHelper itself (e.g. www.cloudflare.com under SNI Guard).
+// Fails closed immediately if any non-loopback, non-Fake-IP private/link-local address is present.
+func shouldBypassManagedLoopback(host string, ips []netip.Addr) bool {
+	if len(ips) == 0 || !isManagedLoopbackHost(host) {
+		return false
+	}
+	hasV4Fake := hasFakeIPv4(ips)
+	hasLoopback := false
+	for _, ip := range ips {
+		if !ip.IsValid() || ip.Zone() != "" {
+			return false
+		}
+		u := ip.Unmap()
+		if u.IsLoopback() {
+			hasLoopback = true
+			continue
+		}
+		if IsFakeIP(u) || (hasV4Fake && isFakeIPv6ULA(u)) {
+			continue
+		}
+		if IsRoutablePublicIP(u) {
+			continue
+		}
+		return false
+	}
+	return hasLoopback
+}
+
+func stripLoopbackAndFakeIPs(ips []netip.Addr) []netip.Addr {
+	if len(ips) == 0 {
+		return nil
+	}
+	hasV4Fake := hasFakeIPv4(ips)
+	out := make([]netip.Addr, 0, len(ips))
+	for _, ip := range ips {
+		if !ip.IsValid() || ip.Zone() != "" {
+			continue
+		}
+		u := ip.Unmap()
+		if u.IsLoopback() || IsFakeIP(u) || (hasV4Fake && isFakeIPv6ULA(u)) {
+			continue
+		}
+		out = append(out, u)
+	}
+	return out
 }
 
 // stripFakeIPs removes Fake-IP addresses (198.18.0.0/15, 2001:2::/48, and co-returned fc00::/18
@@ -815,16 +897,29 @@ func (p Policy) SafeDialContext(dialTimeout time.Duration) func(ctx context.Cont
 		}
 		// When a local TUN / Fake-IP transparent proxy hooks system DNS and returns
 		// synthetic 198.18.0.0/15 or 2001:2::/48 addresses (alone, paired with fc00::/18, or
-		// alongside real public records), resolve real public IPs out-of-band while still
-		// enforcing strict policy checks on every final address below.
-		var fakeIPFallbackErr error
+		// alongside real public records), OR when NetworkHelper itself has pointed host to
+		// loopback in the system hosts file for SNI Guard, resolve real public IPs out-of-band
+		// while still enforcing strict policy checks on every final address below.
+		var fallbackErr error
+		fallbackKind := ""
 		if shouldBypassFakeIP(ips) {
+			fallbackKind = "Fake-IP"
 			if resolved, ferr := resolveBypassingFakeIP(ctx, lookupNet, host); ferr == nil && len(resolved) > 0 {
 				ips = resolved
 			} else {
-				fakeIPFallbackErr = ferr
+				fallbackErr = ferr
 				// If system DNS also returned real public records alongside Fake-IP, keep only the non-Fake-IPs.
 				if stripped := stripFakeIPs(ips); len(stripped) > 0 {
+					ips = stripped
+				}
+			}
+		} else if !p.loopbackAllowed() && shouldBypassManagedLoopback(host, ips) {
+			fallbackKind = "managed-loopback"
+			if resolved, ferr := resolveBypassingFakeIP(ctx, lookupNet, host); ferr == nil && len(resolved) > 0 {
+				ips = resolved
+			} else {
+				fallbackErr = ferr
+				if stripped := stripLoopbackAndFakeIPs(ips); len(stripped) > 0 {
 					ips = stripped
 				}
 			}
@@ -832,8 +927,8 @@ func (p Policy) SafeDialContext(dialTimeout time.Duration) func(ctx context.Cont
 
 		for _, ip := range ips {
 			if !p.isPermittedDialAddr(ip) {
-				if fakeIPFallbackErr != nil {
-					return nil, fmt.Errorf("%w: hostname %q resolved to blocked IP %s (Fake-IP fallback failed: %w)", ErrBlockedAddress, host, ip.Unmap(), fakeIPFallbackErr)
+				if fallbackErr != nil {
+					return nil, fmt.Errorf("%w: hostname %q resolved to blocked IP %s (%s fallback failed: %w)", ErrBlockedAddress, host, ip.Unmap(), fallbackKind, fallbackErr)
 				}
 				return nil, fmt.Errorf("%w: hostname %q resolved to blocked IP %s", ErrBlockedAddress, host, ip.Unmap())
 			}

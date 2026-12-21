@@ -168,8 +168,8 @@ func TestDialUpstreamTLSNoBurnOnSNIRejectionAndPromotesReal(t *testing.T) {
 		t.Fatalf("expected dialUpstreamTLSInfo to recover on same IP with real SNI: %v", err)
 	}
 	_ = conn.Close()
-	if upIP != "127.0.0.1" || usedMode != "real" {
-		t.Fatalf("expected upIP=127.0.0.1 mode=real, got upIP=%s mode=%s", upIP, usedMode)
+	if upIP != "127.0.0.1" || (usedMode != "fragment" && usedMode != "real") {
+		t.Fatalf("expected upIP=127.0.0.1 mode=fragment|real, got upIP=%s mode=%s", upIP, usedMode)
 	}
 	mu.Lock()
 	defer mu.Unlock()

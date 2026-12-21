@@ -37,6 +37,7 @@ var (
 	daemonCloseCoordTimeout   = 5 * time.Second
 	daemonCloseRestoreTimeout = 5 * time.Second
 	startupRestoreTimeout     = 10 * time.Minute
+	startupRestoreNudgeSettle = 5 * time.Second
 )
 
 // DaemonOptions configures a NetworkHelper-Core Daemon runtime.
@@ -83,6 +84,7 @@ type Daemon struct {
 	startupMu               sync.Mutex
 	startupCancel           context.CancelFunc
 	startupDone             chan struct{}
+	startupNudge            chan struct{}
 	startupActive           bool
 	caCacheMu               sync.Mutex
 	caCacheKey              string
@@ -95,6 +97,7 @@ type Daemon struct {
 	dnsCascade              *resolver.Cascade
 	directIPCascade         *resolver.Cascade
 	restoreNetguardFallback func()
+	restoreNetguardLoopback func()
 	limiter                 *netprobe.Limiter
 	lastResults             []v1.RuleProbeResult
 	activeEntries           []v1.HostsEntry
@@ -261,6 +264,7 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 		}
 		return out, nil
 	})
+	d.restoreNetguardLoopback = netguard.SetManagedLoopbackHostChecker(d.isManagedLoopbackHost)
 
 	cfg, _ := cfgStore.Snapshot()
 	if cfg.Proxy.Enabled || cfg.Modes.SNIGuard {
@@ -392,6 +396,9 @@ func (d *Daemon) Close(ctx context.Context) error {
 		} else if d.proxySrv.Status().Running {
 			_ = d.proxySrv.Stop()
 		}
+	}
+	if d.restoreNetguardLoopback != nil {
+		d.restoreNetguardLoopback()
 	}
 	if d.restoreNetguardFallback != nil {
 		d.restoreNetguardFallback()
@@ -760,8 +767,32 @@ func (d *Daemon) ResetState(ctx context.Context) (v1.StateResetResponse, error) 
 	return v1.StateResetResponse{Reset: true, BackupPath: backupPath}, nil
 }
 
+// isManagedLoopbackHost reports whether host is routed to loopback by NetworkHelper itself
+// (either present as a loopback entry in activeEntries or currently allowed by SNI Guard proxy).
+func (d *Daemon) isManagedLoopbackHost(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if h == "" {
+		return false
+	}
+	if d.proxySrv != nil && d.proxySrv.Status().Running && d.proxySrv.IsDomainAllowed(h) {
+		return true
+	}
+	d.snapMu.RLock()
+	defer d.snapMu.RUnlock()
+	for _, e := range d.activeEntries {
+		if !strings.EqualFold(strings.TrimSuffix(strings.TrimSpace(e.Domain), "."), h) {
+			continue
+		}
+		if ip := net.ParseIP(strings.TrimSpace(e.IP)); ip != nil && ip.IsLoopback() {
+			return true
+		}
+	}
+	return false
+}
+
 // KickStartupRestore launches startup loopback hosts restoration if a restore is still pending
-// (e.g. after boot-time offline failure and subsequent network recovery).
+// (e.g. after boot-time offline failure and subsequent network recovery), or nudges an active
+// backoff wait so restoration retries shortly after network interfaces settle.
 func (d *Daemon) KickStartupRestore() {
 	if !d.isRestoreOnStartup() {
 		return
@@ -772,8 +803,15 @@ func (d *Daemon) KickStartupRestore() {
 	}
 	d.startupMu.Lock()
 	active := d.startupActive
+	nudge := d.startupNudge
 	d.startupMu.Unlock()
 	if active {
+		if nudge != nil {
+			select {
+			case nudge <- struct{}{}:
+			default:
+			}
+		}
 		return
 	}
 	d.startStartupRestore()
@@ -790,12 +828,14 @@ var startupRestoreBackoffs = []time.Duration{
 func (d *Daemon) startStartupRestore() {
 	sctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
+	nudge := make(chan struct{}, 1)
 	d.startupMu.Lock()
 	if d.startupCancel != nil {
 		d.startupCancel()
 	}
 	d.startupCancel = cancel
 	d.startupDone = done
+	d.startupNudge = nudge
 	d.startupActive = true
 	d.startupMu.Unlock()
 
@@ -804,6 +844,7 @@ func (d *Daemon) startStartupRestore() {
 			d.startupMu.Lock()
 			if d.startupDone == done {
 				d.startupActive = false
+				d.startupNudge = nil
 			}
 			d.startupMu.Unlock()
 			close(done)
@@ -814,14 +855,25 @@ func (d *Daemon) startStartupRestore() {
 			if sctx.Err() != nil {
 				return
 			}
+			// Drain any stale network-change nudge before launching a new probe attempt.
+			select {
+			case <-nudge:
+			default:
+			}
+			finalAttempt := attempt >= len(startupRestoreBackoffs)
 			attemptCtx, attemptCancel := context.WithTimeout(sctx, startupRestoreTimeout)
-			out, err := d.DirectApply(attemptCtx, v1.ProbeJobRequest{Fresh: false, Source: "startup-restore"}, nil)
+			out, err := d.DirectApply(attemptCtx, v1.ProbeJobRequest{
+				Fresh:  false,
+				Force:  finalAttempt,
+				Source: "startup-restore",
+			}, nil)
 			attemptCancel()
 			if err == nil {
 				d.logs.Info("daemon", fmt.Sprintf("Restored %d loopback hosts entries on startup", out.EntryCount), map[string]any{
 					"entries":            out.EntryCount,
 					"skippedNoCandidate": out.SkippedNoCandidate,
 					"attempt":            attempt + 1,
+					"forcedFinal":        finalAttempt,
 				})
 				return
 			}
@@ -841,7 +893,7 @@ func (d *Daemon) startStartupRestore() {
 				pCancel()
 				return
 			}
-			if attempt >= len(startupRestoreBackoffs) {
+			if finalAttempt {
 				// Preserve restoreOnStartup=true so a later network-change event or restart can retry.
 				return
 			}
@@ -853,6 +905,19 @@ func (d *Daemon) startStartupRestore() {
 				timer.Stop()
 				return
 			case <-timer.C:
+			case <-nudge:
+				timer.Stop()
+				// Coalesce rapid interface_change bursts (DHCP/IPv6 stabilization) before retrying.
+				settle := startupRestoreNudgeSettle
+				if settle > 0 {
+					settleTimer := time.NewTimer(settle)
+					select {
+					case <-sctx.Done():
+						settleTimer.Stop()
+						return
+					case <-settleTimer.C:
+					}
+				}
 			}
 		}
 	}()

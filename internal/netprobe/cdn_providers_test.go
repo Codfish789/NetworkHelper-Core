@@ -84,4 +84,9 @@ func TestCloudflarePoolMultiProviderStatusAndCandidates(t *testing.T) {
 	if unknown := pool.CandidatesForProvider(context.Background(), "unknown", cfg, false); len(unknown) != 0 {
 		t.Fatalf("expected empty candidates for unknown provider, got %v", unknown)
 	}
+
+	// Fastly candidates must prioritize known shared anycast edges (e.g. .52/.69) ahead of CIDR .2 samples.
+	if !slices.Contains(fastlyCands, "151.101.1.52") || !slices.Contains(fastlyCands, "151.101.1.69") {
+		t.Fatalf("expected Fastly known shared anycast edges in candidates, got %v", fastlyCands)
+	}
 }

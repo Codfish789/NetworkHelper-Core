@@ -104,6 +104,7 @@ var cdnProviders = []*cdnProviderSpec{
 			"2a04:4e42::/32",
 		},
 		builtinIPs: []string{
+			"151.101.1.52", "151.101.65.52", "151.101.129.52", "151.101.193.52",
 			"151.101.1.69", "151.101.65.69", "151.101.129.69", "151.101.193.69",
 			"151.101.1.140", "151.101.65.140", "151.101.129.140", "151.101.193.140",
 			"199.232.69.194", "199.232.193.194", "146.75.33.194", "146.75.77.194",
@@ -887,9 +888,15 @@ func (p *CloudflarePool) RefreshProvider(ctx context.Context, providerID string,
 	return p.Status(cfg)
 }
 
-// RefreshAllProviders concurrently refreshes all CDN providers with an active public HTTP(S) feed,
+// RefreshAllProviders concurrently force-refreshes all CDN providers with an active public HTTP(S) feed,
 // falling back gracefully to disk cache or built-in pools on individual network errors.
 func (p *CloudflarePool) RefreshAllProviders(ctx context.Context, cfg v1.ProbeConfig) v1.CloudflarePoolStatus {
+	return p.RefreshAllProvidersWithOptions(ctx, cfg, true)
+}
+
+// RefreshAllProvidersWithOptions concurrently refreshes all CDN providers with an active public HTTP(S) feed.
+// When forceRefresh is false, providers with a fresh cache within CloudflareCacheDays skip remote network fetches.
+func (p *CloudflarePool) RefreshAllProvidersWithOptions(ctx context.Context, cfg v1.ProbeConfig, forceRefresh bool) v1.CloudflarePoolStatus {
 	sem := make(chan struct{}, maxCDNRefreshConcurrency)
 	var wg sync.WaitGroup
 	for _, pid := range cdnProviderOrder {
@@ -910,9 +917,9 @@ func (p *CloudflarePool) RefreshAllProviders(ctx context.Context, cfg v1.ProbeCo
 				return
 			}
 			if providerID == CDNProviderCloudflare {
-				_ = p.resolveBasePool(ctx, cfg, true)
+				_ = p.resolveBasePool(ctx, cfg, forceRefresh)
 			} else {
-				_ = p.resolveProviderPool(ctx, providerID, cfg, true)
+				_ = p.resolveProviderPool(ctx, providerID, cfg, forceRefresh)
 			}
 		}(pid)
 	}
@@ -991,6 +998,13 @@ func (p *CloudflarePool) CandidatesForProvider(
 	}
 	custom := CDNProviderCustomIPs(cfg, pid)
 	base := p.resolveProviderPool(ctx, pid, cfg, forceRefresh)
+	// Fastly's public-ip-list publishes broad CIDR prefixes whose synthetic .2 host samples rarely
+	// serve shared TLS anycast maps; prioritize known shared Fastly anycast edges ahead of CIDR samples.
+	if pid == CDNProviderFastly {
+		if spec := cdnProviderByID[pid]; spec != nil && len(spec.builtinIPs) > 0 {
+			return dedupStrings(custom, spec.builtinIPs, base)
+		}
+	}
 	return dedupStrings(custom, base)
 }
 

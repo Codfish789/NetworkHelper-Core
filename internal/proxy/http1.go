@@ -78,14 +78,7 @@ func (s *Server) handleHTTPS(gen *proxyGeneration, client net.Conn) {
 	err = tlsConn.HandshakeContext(hsCtx)
 	cancel()
 	if err != nil {
-		s.setLastError(fmt.Sprintf("client TLS handshake for %s: %v", sni, err))
-		s.emitLog("warn", fmt.Sprintf("Client TLS handshake failed for %s", sni), map[string]any{
-			"host":       sni,
-			"sniMode":    gen.sniMode,
-			"outcome":    "client_tls_failed",
-			"durationMs": time.Since(start).Milliseconds(),
-			"error":      err.Error(),
-		})
+		s.recordClientTLSHandshakeFailure(gen, sni, start, err)
 		return
 	}
 	defer tlsConn.Close()
@@ -695,4 +688,122 @@ func cleanHost(hostport string) string {
 		hostport = h
 	}
 	return strings.TrimSuffix(strings.ToLower(strings.Trim(hostport, "[]")), ".")
+}
+
+const (
+	clientTLSErrLogWindow    = 60 * time.Second
+	clientTLSErrMaxBuckets   = 256
+	clientTLSEOFWarnBurstMin = 10
+)
+
+func classifyClientTLSError(err error) string {
+	if err == nil {
+		return "other"
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return "eof"
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "unknown certificate authority") ||
+		strings.Contains(msg, "bad certificate") ||
+		strings.Contains(msg, "unknown ca") {
+		return "ca_untrusted"
+	}
+	if strings.Contains(msg, "connection reset") ||
+		strings.Contains(msg, "forcibly closed") ||
+		strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "closed network connection") {
+		return "eof"
+	}
+	return "other"
+}
+
+// recordClientTLSHandshakeFailure throttles repetitive client-side TLS handshake errors per
+// (host, category) window so speculative browser preconnects or clients rejecting the local CA
+// cannot flood logs with tens of thousands of identical WARN lines.
+func (s *Server) recordClientTLSHandshakeFailure(gen *proxyGeneration, sni string, start time.Time, err error) {
+	cat := classifyClientTLSError(err)
+	if cat != "eof" {
+		s.setLastError(fmt.Sprintf("client TLS handshake for %s: %v", sni, err))
+	}
+
+	now := time.Now()
+	key := strings.ToLower(strings.TrimSpace(sni)) + "|" + cat
+	var (
+		emitLevel       string
+		emitMsg         string
+		suppressedPrior int
+		burstCount      int
+	)
+
+	if gen != nil {
+		gen.clientTLSErrMu.Lock()
+		if gen.clientTLSErrBuckets == nil {
+			gen.clientTLSErrBuckets = make(map[string]*clientTLSErrBucket)
+		} else if len(gen.clientTLSErrBuckets) >= clientTLSErrMaxBuckets {
+			for k, b := range gen.clientTLSErrBuckets {
+				if now.Sub(b.windowStart) >= clientTLSErrLogWindow {
+					delete(gen.clientTLSErrBuckets, k)
+				}
+			}
+			if len(gen.clientTLSErrBuckets) >= clientTLSErrMaxBuckets {
+				clear(gen.clientTLSErrBuckets)
+			}
+		}
+		b, ok := gen.clientTLSErrBuckets[key]
+		if !ok || now.Sub(b.windowStart) >= clientTLSErrLogWindow {
+			if ok && b.count > 1 {
+				suppressedPrior = b.count - 1
+			}
+			b = &clientTLSErrBucket{windowStart: now, count: 1}
+			gen.clientTLSErrBuckets[key] = b
+			if cat == "eof" {
+				emitLevel = "debug"
+				emitMsg = fmt.Sprintf("Client TLS handshake closed early for %s", sni)
+			} else if cat == "ca_untrusted" {
+				b.warnedInWin = true
+				emitLevel = "warn"
+				emitMsg = fmt.Sprintf("Client rejected local CA for %s (install/trust CA or configure NODE_EXTRA_CA_CERTS / SSL_CERT_FILE / git http.sslCAInfo)", sni)
+			} else {
+				b.warnedInWin = true
+				emitLevel = "warn"
+				emitMsg = fmt.Sprintf("Client TLS handshake failed for %s", sni)
+			}
+		} else {
+			b.count++
+			if cat == "eof" && !b.warnedInWin && b.count >= clientTLSEOFWarnBurstMin {
+				b.warnedInWin = true
+				burstCount = b.count
+				emitLevel = "warn"
+				emitMsg = fmt.Sprintf("Repeated client TLS handshake EOF for %s (%d+ times in %ds; client may not trust local CA or is dropping preconnects)", sni, b.count, int(clientTLSErrLogWindow/time.Second))
+			}
+		}
+		gen.clientTLSErrMu.Unlock()
+	} else {
+		emitLevel = "warn"
+		emitMsg = fmt.Sprintf("Client TLS handshake failed for %s", sni)
+	}
+
+	if emitLevel == "" {
+		return
+	}
+	sniMode := ""
+	if gen != nil {
+		sniMode = gen.sniMode
+	}
+	fields := map[string]any{
+		"host":       sni,
+		"sniMode":    sniMode,
+		"outcome":    "client_tls_failed",
+		"category":   cat,
+		"durationMs": time.Since(start).Milliseconds(),
+		"error":      err.Error(),
+	}
+	if suppressedPrior > 0 {
+		fields["suppressedPrior"] = suppressedPrior
+	}
+	if burstCount > 0 {
+		fields["burstCount"] = burstCount
+	}
+	s.emitLog(emitLevel, emitMsg, fields)
 }
