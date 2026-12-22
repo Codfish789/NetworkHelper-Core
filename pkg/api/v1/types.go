@@ -292,10 +292,11 @@ type Subscription struct {
 	LastAppliedAt     time.Time `yaml:"lastAppliedAt,omitempty" json:"lastAppliedAt,omitzero"`
 	LastETag          string    `yaml:"lastEtag,omitempty" json:"lastEtag,omitempty"`
 	LastHash          string    `yaml:"lastHash,omitempty" json:"lastHash,omitempty"`
-	RuleCount         int       `yaml:"ruleCount,omitempty" json:"ruleCount,omitempty"`
-	CachedCustomIPs   []string  `yaml:"cachedCustomIps,omitempty" json:"cachedCustomIps,omitempty"`
-	CachedIPFeeds     []string  `yaml:"cachedIpFeeds,omitempty" json:"cachedIpFeeds,omitempty"`
-	LastError         string    `yaml:"lastError,omitempty" json:"lastError,omitempty"`
+	RuleCount          int                 `yaml:"ruleCount,omitempty" json:"ruleCount,omitempty"`
+	CachedCustomIPs    []string            `yaml:"cachedCustomIps,omitempty" json:"cachedCustomIps,omitempty"`
+	CachedCDNCustomIPs map[string][]string `yaml:"cachedCDNCustomIPs,omitempty" json:"cachedCDNCustomIPs,omitempty"`
+	CachedIPFeeds      []string            `yaml:"cachedIpFeeds,omitempty" json:"cachedIpFeeds,omitempty"`
+	LastError          string              `yaml:"lastError,omitempty" json:"lastError,omitempty"`
 }
 
 // SubscriptionPatch updates selected fields of an existing subscription.

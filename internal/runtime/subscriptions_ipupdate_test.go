@@ -8,12 +8,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Codfish789/NetworkHelper-Core/internal/netguard"
+	"github.com/Codfish789/NetworkHelper-Core/internal/netprobe"
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
 )
 
@@ -221,6 +223,278 @@ rules:
 	}
 	if !hasUser || hasCloud {
 		t.Fatalf("expected user-local preserved (%v) and cloud rules deleted (%v)", hasUser, hasCloud)
+	}
+}
+
+func TestSubscriptionMultiProviderCDNCustomIPsSyncPreviewRestartAndCleanup(t *testing.T) {
+	restore := netguard.SetAllowLoopbackForTesting(true)
+	defer restore()
+
+	dir := t.TempDir()
+	hostsFile := filepath.Join(dir, "hosts")
+	if err := os.WriteFile(hostsFile, []byte("127.0.0.1 localhost\n"), 0o644); err != nil {
+		t.Fatalf("seed hosts: %v", err)
+	}
+
+	var packVersion atomic.Int32
+	packVersion.Store(1)
+
+	packSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/multi.yaml":
+			ver := packVersion.Load()
+			etag := fmt.Sprintf(`"multi-v%d"`, ver)
+			if r.Header.Get("If-None-Match") == etag {
+				w.Header().Set("ETag", etag)
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("ETag", etag)
+			w.Header().Set("Content-Type", "application/yaml")
+			if ver == 1 {
+				fmt.Fprint(w, `name: Multi CDN V1
+cloudflareCustomIPs:
+  - 104.16.210.1
+cdnCustomIPs:
+  cloudflare:
+    - 104.16.210.1
+    - 104.16.210.2
+  fastly:
+    - 151.101.1.81
+    - 127.0.0.1
+  cloudfront:
+    - 13.32.121.81
+  akamai:
+    - 23.32.240.81
+  gcore:
+    - 92.223.64.81
+  bunny:
+    - 185.152.64.81
+  unsupportedcdn:
+    - 1.1.1.1
+rules:
+  - id: multi-cdn-r1
+    name: Multi CDN Rule
+    group: CDN
+    enabled: false
+    domains: [multi-cdn.example.test]
+`)
+			} else {
+				fmt.Fprint(w, `name: Multi CDN V2
+cdnCustomIPs:
+  fastly:
+    - 151.101.1.82
+  bunny:
+    - 185.152.64.82
+rules:
+  - id: multi-cdn-r1
+    name: Multi CDN Rule
+    group: CDN
+    enabled: false
+    domains: [multi-cdn.example.test]
+`)
+			}
+		case "/other.yaml":
+			w.Header().Set("ETag", `"other-v1"`)
+			w.Header().Set("Content-Type", "application/yaml")
+			fmt.Fprint(w, `name: Other Sub
+cdnCustomIPs:
+  fastly:
+    - 151.101.1.99
+rules:
+  - id: other-cdn-r1
+    name: Other CDN Rule
+    group: CDN
+    enabled: false
+    domains: [other-cdn.example.test]
+`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer packSrv.Close()
+
+	newDaemon := func() *Daemon {
+		d, err := NewDaemon(DaemonOptions{
+			DataDir:   dir,
+			HostsPath: hostsFile,
+			Mode:      "user",
+		})
+		if err != nil {
+			t.Fatalf("NewDaemon: %v", err)
+		}
+		d.IPUpdater().Stop()
+		return d
+	}
+
+	ctx := context.Background()
+	d := newDaemon()
+	closedFirst := false
+	defer func() {
+		if !closedFirst {
+			_ = d.Close(context.Background())
+		}
+	}()
+
+	if _, _, err := d.ConfigStore().Update(ctx, nil, func(c *v1.Config) error {
+		c.Probe.CloudflareOptimize = true
+		c.Probe.CloudflareSource = "builtin"
+		c.IPAutoUpdate.Enabled = false
+		return nil
+	}); err != nil {
+		t.Fatalf("ConfigStore.Update: %v", err)
+	}
+
+	if _, err := d.Subscriptions().Upsert(ctx, v1.Subscription{
+		ID:      "sub-multi",
+		Name:    "Multi CDN",
+		URL:     packSrv.URL + "/multi.yaml",
+		Enabled: true,
+	}); err != nil {
+		t.Fatalf("Upsert sub-multi: %v", err)
+	}
+	if _, err := d.Subscriptions().Upsert(ctx, v1.Subscription{
+		ID:      "sub-other",
+		Name:    "Other CDN",
+		URL:     packSrv.URL + "/other.yaml",
+		Enabled: true,
+	}); err != nil {
+		t.Fatalf("Upsert sub-other: %v", err)
+	}
+
+	// 1. Preview counts deduplicated valid IPs across cloudflareCustomIPs + all 6 supported cdnCustomIPs providers
+	// (2 unique CF + 1 Fastly + 1 CloudFront + 1 Akamai + 1 Gcore + 1 Bunny = 7; private 127.0.0.1 and unsupportedcdn ignored).
+	prev, err := d.Subscriptions().Preview(ctx, "sub-multi")
+	if err != nil {
+		t.Fatalf("Preview: %v", err)
+	}
+	if prev.CustomIPsCount != 7 {
+		t.Fatalf("Preview.CustomIPsCount = %d, want 7", prev.CustomIPsCount)
+	}
+
+	// Capture Fastly rule probe signature before sync to verify invalidation when Fastly subscription IPs arrive.
+	cfg, _ := d.ConfigStore().Snapshot()
+	fastlyRule := v1.Rule{ID: "fastly-sig", Name: "Fastly Sig", Group: "Test", Enabled: true, Domains: []string{"fastly.example.test"}}
+	sigBefore := d.ruleProbeSignatureForProviders(fastlyRule, cfg, []string{netprobe.CDNProviderFastly})
+
+	// 2. Sync both subscriptions.
+	if res, err := d.Subscriptions().SyncOne(ctx, "sub-multi", v1.SubscriptionSyncRequest{}); err != nil || !res.Changed {
+		t.Fatalf("SyncOne sub-multi v1: res=%+v err=%v", res, err)
+	}
+	if res, err := d.Subscriptions().SyncOne(ctx, "sub-other", v1.SubscriptionSyncRequest{}); err != nil || !res.Changed {
+		t.Fatalf("SyncOne sub-other: res=%+v err=%v", res, err)
+	}
+
+	// Verify persisted CachedCDNCustomIPs on sub-multi contains all 6 providers and stripped unsupported/private entries.
+	saved, ok := d.subStore.Get("sub-multi")
+	if !ok {
+		t.Fatal("expected sub-multi in store")
+	}
+	if len(saved.CachedCustomIPs) != 1 || saved.CachedCustomIPs[0] != "104.16.210.1" {
+		t.Fatalf("unexpected CachedCustomIPs: %v", saved.CachedCustomIPs)
+	}
+	if len(saved.CachedCDNCustomIPs) != 6 {
+		t.Fatalf("expected 6 providers in CachedCDNCustomIPs, got %+v", saved.CachedCDNCustomIPs)
+	}
+	if _, hasBad := saved.CachedCDNCustomIPs["unsupportedcdn"]; hasBad {
+		t.Fatalf("unsupported provider leaked into CachedCDNCustomIPs: %+v", saved.CachedCDNCustomIPs)
+	}
+
+	// Verify all 6 providers' candidates are merged into cfPool.
+	v1Expected := map[string][]string{
+		netprobe.CDNProviderCloudflare: {"104.16.210.1", "104.16.210.2"},
+		netprobe.CDNProviderFastly:     {"151.101.1.81", "151.101.1.99"},
+		netprobe.CDNProviderCloudFront: {"13.32.121.81"},
+		netprobe.CDNProviderAkamai:     {"23.32.240.81"},
+		netprobe.CDNProviderGcore:      {"92.223.64.81"},
+		netprobe.CDNProviderBunny:      {"185.152.64.81"},
+	}
+	for pid, wantIPs := range v1Expected {
+		cands := d.cfPool.CandidatesForProvider(ctx, pid, cfg.Probe, false)
+		for _, ip := range wantIPs {
+			if !slices.Contains(cands, ip) {
+				t.Fatalf("expected %s candidates to include %s, got %v", pid, ip, cands)
+			}
+		}
+	}
+	if sigAfter := d.ruleProbeSignatureForProviders(fastlyRule, cfg, []string{netprobe.CDNProviderFastly}); sigAfter == sigBefore {
+		t.Fatal("expected Fastly ruleProbeSignature to change after multi-CDN subscription sync")
+	}
+
+	// 3. 304 Not Modified keeps all 6 providers hydrated.
+	if res304, err := d.Subscriptions().SyncOne(ctx, "sub-multi", v1.SubscriptionSyncRequest{}); err != nil || !res304.NotModified {
+		t.Fatalf("expected 304 NotModified, got res=%+v err=%v", res304, err)
+	}
+	if !slices.Contains(d.cfPool.CandidatesForProvider(ctx, netprobe.CDNProviderGcore, cfg.Probe, false), "92.223.64.81") {
+		t.Fatal("expected Gcore subscription IP to remain hydrated after 304 Not Modified")
+	}
+
+	// 4. Restart daemon on same DataDir -> all 6 providers must re-hydrate from persisted subscriptions.yaml!
+	if err := d.Close(ctx); err != nil {
+		t.Fatalf("Close first daemon: %v", err)
+	}
+	closedFirst = true
+
+	d2 := newDaemon()
+	defer d2.Close(context.Background())
+	cfg2, _ := d2.ConfigStore().Snapshot()
+	for pid, wantIPs := range v1Expected {
+		cands := d2.cfPool.CandidatesForProvider(ctx, pid, cfg2.Probe, false)
+		for _, ip := range wantIPs {
+			if !slices.Contains(cands, ip) {
+				t.Fatalf("after restart: expected %s candidates to include %s, got %v", pid, ip, cands)
+			}
+		}
+	}
+
+	// 5. Sync v2 updates Fastly/Bunny and removes old Cloudflare/CloudFront/Akamai/Gcore IPs from sub-multi.
+	packVersion.Store(2)
+	if res2, err := d2.Subscriptions().SyncOne(ctx, "sub-multi", v1.SubscriptionSyncRequest{}); err != nil || !res2.Changed {
+		t.Fatalf("SyncOne v2: res=%+v err=%v", res2, err)
+	}
+	if !slices.Contains(d2.cfPool.CandidatesForProvider(ctx, netprobe.CDNProviderFastly, cfg2.Probe, false), "151.101.1.82") ||
+		slices.Contains(d2.cfPool.CandidatesForProvider(ctx, netprobe.CDNProviderFastly, cfg2.Probe, false), "151.101.1.81") {
+		t.Fatal("expected v2 sync to replace Fastly subscription IP 151.101.1.81 -> 151.101.1.82")
+	}
+	if slices.Contains(d2.cfPool.CandidatesForProvider(ctx, netprobe.CDNProviderAkamai, cfg2.Probe, false), "23.32.240.81") ||
+		slices.Contains(d2.cfPool.CandidatesForProvider(ctx, netprobe.CDNProviderCloudFront, cfg2.Probe, false), "13.32.121.81") ||
+		slices.Contains(d2.cfPool.CandidatesForProvider(ctx, netprobe.CDNProviderGcore, cfg2.Probe, false), "92.223.64.81") ||
+		slices.Contains(d2.cfPool.CandidatesForProvider(ctx, netprobe.CDNProviderCloudflare, cfg2.Probe, false), "104.16.210.2") {
+		t.Fatal("expected removed v1 provider IPs to be pruned on v2 sync")
+	}
+	if !slices.Contains(d2.cfPool.CandidatesForProvider(ctx, netprobe.CDNProviderBunny, cfg2.Probe, false), "185.152.64.82") {
+		t.Fatal("expected v2 Bunny IP 185.152.64.82 hydrated")
+	}
+
+	// 6. Disabling sub-multi removes its CDN IPs; re-enabling restores them (while leaving sub-other untouched).
+	if _, err := d2.Subscriptions().Patch(ctx, "sub-multi", v1.SubscriptionPatch{Enabled: boolPtr(false)}); err != nil {
+		t.Fatalf("Patch disable: %v", err)
+	}
+	if slices.Contains(d2.cfPool.CandidatesForProvider(ctx, netprobe.CDNProviderFastly, cfg2.Probe, false), "151.101.1.82") ||
+		slices.Contains(d2.cfPool.CandidatesForProvider(ctx, netprobe.CDNProviderBunny, cfg2.Probe, false), "185.152.64.82") {
+		t.Fatal("expected disabled sub-multi CDN IPs cleared from pool")
+	}
+	if !slices.Contains(d2.cfPool.CandidatesForProvider(ctx, netprobe.CDNProviderFastly, cfg2.Probe, false), "151.101.1.99") {
+		t.Fatal("disabling sub-multi must not affect sub-other Fastly IP")
+	}
+	if _, err := d2.Subscriptions().Patch(ctx, "sub-multi", v1.SubscriptionPatch{Enabled: boolPtr(true)}); err != nil {
+		t.Fatalf("Patch enable: %v", err)
+	}
+	if !slices.Contains(d2.cfPool.CandidatesForProvider(ctx, netprobe.CDNProviderFastly, cfg2.Probe, false), "151.101.1.82") ||
+		!slices.Contains(d2.cfPool.CandidatesForProvider(ctx, netprobe.CDNProviderBunny, cfg2.Probe, false), "185.152.64.82") {
+		t.Fatal("expected re-enabling sub-multi to restore cached CDN IPs into pool")
+	}
+
+	// 7. Deleting sub-multi removes all of its CDN IPs while keeping sub-other's Fastly IP intact.
+	if _, err := d2.Subscriptions().Delete(ctx, "sub-multi", true); err != nil {
+		t.Fatalf("Delete sub-multi: %v", err)
+	}
+	if slices.Contains(d2.cfPool.CandidatesForProvider(ctx, netprobe.CDNProviderFastly, cfg2.Probe, false), "151.101.1.82") ||
+		slices.Contains(d2.cfPool.CandidatesForProvider(ctx, netprobe.CDNProviderBunny, cfg2.Probe, false), "185.152.64.82") {
+		t.Fatal("expected deleted sub-multi CDN IPs cleaned up from pool")
+	}
+	if !slices.Contains(d2.cfPool.CandidatesForProvider(ctx, netprobe.CDNProviderFastly, cfg2.Probe, false), "151.101.1.99") {
+		t.Fatal("deleting sub-multi must preserve sub-other Fastly IP")
 	}
 }
 

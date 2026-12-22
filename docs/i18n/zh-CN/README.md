@@ -31,7 +31,7 @@
 ### 事务性 Hosts 管理与本地反 SNI 代理
 
 - **事务性 Hosts 管理**：使用操作系统文件锁（`flock` / `LockFileEx`）串行化更新并执行原子文件替换，写入范围严格限定在 `#networkhelper-start` 与 `#networkhelper-end` 标记之间。交互式应用遵循“先预览后提交（Preview-then-Commit）”流程，一次性计划绑定配置版本、规则版本及 hosts 摘要；同时提供不可变初始基线备份、带时间戳的历史备份以及多操作系统 DNS 缓存刷新。
-- **故障关闭本地 TLS 反向代理**：仅监听本地回环地址，将白名单域名通过上游 SNI 规避策略（`auto` / `real` / `random` / `empty`）路由至目标节点，同时严格按真实目标主机名校验上游 TLS 证书。未匹配 SNI 的连接将作为原始 TCP 隧道透传而不做 TLS 终结。支持按需生成、轮换 Root CA 并安装至操作系统及 Chromium NSS 信任库。
+- **故障关闭本地 TLS 反向代理**：仅监听本地回环地址，将白名单域名通过上游 SNI 规避策略（`auto` / `real` / `random` / `empty` / `fragment`）路由至目标节点，同时严格按真实目标主机名校验上游 TLS 证书。未匹配 SNI 的连接将作为原始 TCP 隧道透传而不做 TLS 终结。支持按需生成、轮换 Root CA 并安装至操作系统及 Chromium NSS 信任库。
 
 ### 控制平面与自动化
 

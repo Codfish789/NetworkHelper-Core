@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Codfish789/NetworkHelper-Core/internal/netguard"
+	"github.com/Codfish789/NetworkHelper-Core/internal/netprobe"
 	"github.com/Codfish789/NetworkHelper-Core/internal/storage/atomic"
 	"github.com/Codfish789/NetworkHelper-Core/internal/storage/lock"
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
@@ -98,6 +99,7 @@ func normalizeSubscription(sub *v1.Subscription) {
 		}
 		sub.CachedCustomIPs = cleanIPs
 	}
+	sub.CachedCDNCustomIPs = netprobe.SanitizeCDNCustomIPs(sub.CachedCDNCustomIPs)
 	if len(sub.CachedIPFeeds) > 0 {
 		seen := make(map[string]bool, len(sub.CachedIPFeeds))
 		cleanFeeds := make([]string, 0, len(sub.CachedIPFeeds))
@@ -143,8 +145,20 @@ func OpenSubscriptionStore(path string) (*SubscriptionStore, error) {
 // Path returns the subscriptions.yaml path.
 func (s *SubscriptionStore) Path() string { return s.path }
 
+func cloneCDNIPsMap(in map[string][]string) map[string][]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string][]string, len(in))
+	for k, v := range in {
+		out[k] = append([]string(nil), v...)
+	}
+	return out
+}
+
 func cloneSubscription(s v1.Subscription) v1.Subscription {
 	s.CachedCustomIPs = append([]string(nil), s.CachedCustomIPs...)
+	s.CachedCDNCustomIPs = cloneCDNIPsMap(s.CachedCDNCustomIPs)
 	s.CachedIPFeeds = append([]string(nil), s.CachedIPFeeds...)
 	return s
 }
@@ -186,6 +200,7 @@ func (s *SubscriptionStore) Upsert(ctx context.Context, sub v1.Subscription) ([]
 	sub.LastHash = ""
 	sub.RuleCount = 0
 	sub.CachedCustomIPs = nil
+	sub.CachedCDNCustomIPs = nil
 	sub.CachedIPFeeds = nil
 	sub.LastError = ""
 
@@ -211,6 +226,7 @@ func (s *SubscriptionStore) Upsert(ctx context.Context, sub v1.Subscription) ([]
 					sub.LastHash = prev.LastHash
 					sub.RuleCount = prev.RuleCount
 					sub.CachedCustomIPs = append([]string(nil), prev.CachedCustomIPs...)
+					sub.CachedCDNCustomIPs = cloneCDNIPsMap(prev.CachedCDNCustomIPs)
 					sub.CachedIPFeeds = append([]string(nil), prev.CachedIPFeeds...)
 					sub.LastError = prev.LastError
 				}
@@ -292,6 +308,7 @@ func (s *SubscriptionStore) Patch(ctx context.Context, id string, p v1.Subscript
 				cur.LastHash = ""
 				if urlChanged {
 					cur.CachedCustomIPs = nil
+					cur.CachedCDNCustomIPs = nil
 					cur.CachedIPFeeds = nil
 				}
 			}

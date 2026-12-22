@@ -121,6 +121,7 @@ type CloudflarePool struct {
 	baseIPs        []string
 	extraFeedIPs   []string
 	subIPs         map[string][]string
+	subCDNIPs      map[string]map[string][]string
 	subFeeds       map[string][]string
 	subFeedIPs     map[string][]string
 	origin         string
@@ -203,6 +204,7 @@ func (p *CloudflarePool) DigestSnapshot() PoolDigestSnapshot {
 	}
 	base := append([]string(nil), p.baseIPs...)
 	extra, sub := p.snapshotDynamicIPsLocked()
+	provSubIPs := p.snapshotAllProviderSubIPsLocked()
 	provIPs := make(map[string][]string, len(cdnProviderOrder))
 	for _, pid := range cdnProviderOrder {
 		if rt := p.providerStates[pid]; rt != nil {
@@ -237,6 +239,8 @@ func (p *CloudflarePool) DigestSnapshot() PoolDigestSnapshot {
 		var d string
 		if pid == CDNProviderCloudflare {
 			d = hashSorted("cf", base, provIPs[pid])
+		} else if len(provSubIPs[pid]) > 0 {
+			d = hashSorted("ip:"+pid, provIPs[pid], provSubIPs[pid])
 		} else {
 			d = hashSorted("ip:"+pid, provIPs[pid])
 		}
@@ -282,6 +286,7 @@ func NewCloudflarePool(cachePath string) *CloudflarePool {
 		origin:         "builtin",
 		baseIPs:        append([]string(nil), builtinCloudflarePool...),
 		subIPs:         make(map[string][]string),
+		subCDNIPs:      make(map[string]map[string][]string),
 		subFeeds:       make(map[string][]string),
 		subFeedIPs:     make(map[string][]string),
 		providerStates: initProviderStates(cachePath),
@@ -343,6 +348,26 @@ func (p *CloudflarePool) SetSubscriptionIPs(subID string, raw []string) {
 		delete(p.subIPs, subID)
 	} else {
 		p.subIPs[subID] = cleaned
+	}
+	p.mu.Unlock()
+	p.generation.Add(1)
+}
+
+// SetSubscriptionCDNIPs registers or clears per-provider custom acceleration edge IPs owned by a cloud subscription.
+func (p *CloudflarePool) SetSubscriptionCDNIPs(subID string, raw map[string][]string) {
+	subID = strings.TrimSpace(subID)
+	if subID == "" {
+		return
+	}
+	cleaned := SanitizeCDNCustomIPs(raw)
+	p.mu.Lock()
+	if p.subCDNIPs == nil {
+		p.subCDNIPs = make(map[string]map[string][]string)
+	}
+	if len(cleaned) == 0 {
+		delete(p.subCDNIPs, subID)
+	} else {
+		p.subCDNIPs[subID] = cleaned
 	}
 	p.mu.Unlock()
 	p.generation.Add(1)
@@ -606,9 +631,14 @@ func (p *CloudflarePool) Candidates(ctx context.Context, cfg v1.ProbeConfig, for
 
 func (p *CloudflarePool) snapshotDynamicIPsLocked() (extra []string, sub []string) {
 	extra = append([]string(nil), p.extraFeedIPs...)
-	keySet := make(map[string]bool, len(p.subIPs)+len(p.subFeedIPs))
+	keySet := make(map[string]bool, len(p.subIPs)+len(p.subCDNIPs)+len(p.subFeedIPs))
 	for k := range p.subIPs {
 		keySet[k] = true
+	}
+	for k, provMap := range p.subCDNIPs {
+		if len(provMap[CDNProviderCloudflare]) > 0 {
+			keySet[k] = true
+		}
 	}
 	for k := range p.subFeedIPs {
 		keySet[k] = true
@@ -620,9 +650,58 @@ func (p *CloudflarePool) snapshotDynamicIPsLocked() (extra []string, sub []strin
 	sort.Strings(keys)
 	for _, k := range keys {
 		sub = append(sub, p.subIPs[k]...)
+		if provMap := p.subCDNIPs[k]; provMap != nil {
+			sub = append(sub, provMap[CDNProviderCloudflare]...)
+		}
 		sub = append(sub, p.subFeedIPs[k]...)
 	}
+	if len(sub) > 1 {
+		sub = dedupStrings(sub)
+	}
 	return extra, sub
+}
+
+func (p *CloudflarePool) snapshotProviderSubIPsLocked(pid string) []string {
+	if len(p.subCDNIPs) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(p.subCDNIPs))
+	for subID, provMap := range p.subCDNIPs {
+		if len(provMap[pid]) > 0 {
+			keys = append(keys, subID)
+		}
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	sort.Strings(keys)
+	var out []string
+	for _, subID := range keys {
+		out = append(out, p.subCDNIPs[subID][pid]...)
+	}
+	return dedupStrings(out)
+}
+
+func (p *CloudflarePool) snapshotProviderSubIPs(pid string) []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.snapshotProviderSubIPsLocked(pid)
+}
+
+func (p *CloudflarePool) snapshotAllProviderSubIPsLocked() map[string][]string {
+	if len(p.subCDNIPs) == 0 {
+		return nil
+	}
+	out := make(map[string][]string, len(cdnProviderOrder))
+	for _, pid := range cdnProviderOrder {
+		if ips := p.snapshotProviderSubIPsLocked(pid); len(ips) > 0 {
+			out[pid] = ips
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func (p *CloudflarePool) snapshotDynamicIPs() (extra []string, sub []string) {
@@ -636,6 +715,7 @@ func (p *CloudflarePool) Status(cfg v1.ProbeConfig) v1.CloudflarePoolStatus {
 	p.mu.Lock()
 	base := append([]string(nil), p.baseIPs...)
 	extra, sub := p.snapshotDynamicIPsLocked()
+	provSubIPs := p.snapshotAllProviderSubIPsLocked()
 	origin := p.origin
 	updated := p.updatedAt
 	lastErr := p.lastError
@@ -656,7 +736,7 @@ func (p *CloudflarePool) Status(cfg v1.ProbeConfig) v1.CloudflarePoolStatus {
 		PoolSize:  len(merged),
 		CustomIPs: custom,
 		SampleIPs: sample,
-		Providers: buildProviderStatuses(cfg, custom, merged, origin, updated, lastErr, provSnaps),
+		Providers: buildProviderStatuses(cfg, custom, merged, origin, updated, lastErr, provSnaps, provSubIPs),
 		UpdatedAt: updated,
 		LastError: lastErr,
 	}

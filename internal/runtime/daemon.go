@@ -173,6 +173,9 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 			if len(sub.CachedCustomIPs) > 0 {
 				cfPool.SetSubscriptionIPs(sub.ID, sub.CachedCustomIPs)
 			}
+			if len(sub.CachedCDNCustomIPs) > 0 {
+				cfPool.SetSubscriptionCDNIPs(sub.ID, sub.CachedCDNCustomIPs)
+			}
 			if len(sub.CachedIPFeeds) > 0 {
 				cfPool.SetSubscriptionFeeds(sub.ID, sub.CachedIPFeeds)
 			}
@@ -677,26 +680,48 @@ func (d *Daemon) MergeImportedPackPools(ctx context.Context, pack catalog.CloudP
 		for _, ip := range c.Probe.CloudflareCustomIPs {
 			seenCF[ip] = true
 		}
+		if c.Probe.CDNCustomIPs != nil {
+			for _, ip := range c.Probe.CDNCustomIPs[netprobe.CDNProviderCloudflare] {
+				if !seenCF[ip] {
+					seenCF[ip] = true
+					c.Probe.CloudflareCustomIPs = append(c.Probe.CloudflareCustomIPs, ip)
+				}
+			}
+		}
 		cfChanged := false
 		for _, ip := range pack.CloudflareCustomIPs {
-			if !seenCF[ip] {
+			if !seenCF[ip] && len(c.Probe.CloudflareCustomIPs) < netprobe.MaxCDNCustomIPsPerProvider {
 				seenCF[ip] = true
 				c.Probe.CloudflareCustomIPs = append(c.Probe.CloudflareCustomIPs, ip)
 				customIPsAdded++
 				cfChanged = true
 			}
 		}
-		if cfChanged {
-			changedProviders = append(changedProviders, netprobe.CDNProviderCloudflare)
-		}
 		if len(pack.CDNCustomIPs) > 0 {
 			if c.Probe.CDNCustomIPs == nil {
 				c.Probe.CDNCustomIPs = make(map[string][]string)
 			}
-			for rawPID, list := range pack.CDNCustomIPs {
+			rawKeys := make([]string, 0, len(pack.CDNCustomIPs))
+			for rawPID := range pack.CDNCustomIPs {
+				rawKeys = append(rawKeys, rawPID)
+			}
+			sort.Strings(rawKeys)
+			for _, rawPID := range rawKeys {
+				list := pack.CDNCustomIPs[rawPID]
 				pid, ok := netprobe.NormalizeCDNProviderID(rawPID)
 				if !ok {
 					warnings = append(warnings, fmt.Sprintf("ignored unsupported cdnCustomIPs provider %q", rawPID))
+					continue
+				}
+				if pid == netprobe.CDNProviderCloudflare {
+					for _, ip := range list {
+						if !seenCF[ip] && len(c.Probe.CloudflareCustomIPs) < netprobe.MaxCDNCustomIPsPerProvider {
+							seenCF[ip] = true
+							c.Probe.CloudflareCustomIPs = append(c.Probe.CloudflareCustomIPs, ip)
+							customIPsAdded++
+							cfChanged = true
+						}
+					}
 					continue
 				}
 				seen := make(map[string]bool, len(c.Probe.CDNCustomIPs[pid]))
@@ -705,7 +730,7 @@ func (d *Daemon) MergeImportedPackPools(ctx context.Context, pack catalog.CloudP
 				}
 				provChanged := false
 				for _, ip := range list {
-					if !seen[ip] {
+					if !seen[ip] && len(c.Probe.CDNCustomIPs[pid]) < netprobe.MaxCDNCustomIPsPerProvider {
 						seen[ip] = true
 						c.Probe.CDNCustomIPs[pid] = append(c.Probe.CDNCustomIPs[pid], ip)
 						customIPsAdded++
@@ -716,6 +741,13 @@ func (d *Daemon) MergeImportedPackPools(ctx context.Context, pack catalog.CloudP
 					changedProviders = append(changedProviders, pid)
 				}
 			}
+		}
+		if cfChanged {
+			if c.Probe.CDNCustomIPs == nil {
+				c.Probe.CDNCustomIPs = make(map[string][]string)
+			}
+			c.Probe.CDNCustomIPs[netprobe.CDNProviderCloudflare] = append([]string(nil), c.Probe.CloudflareCustomIPs...)
+			changedProviders = append(changedProviders, netprobe.CDNProviderCloudflare)
 		}
 		if len(pack.IPFeeds) > 0 {
 			seenFeed := make(map[string]bool, len(c.IPAutoUpdate.CustomFeedURLs))

@@ -31,7 +31,7 @@
 ### 交易式 Hosts 管理與本機反 SNI 代理
 
 - **交易式 Hosts 管理**：透過作業系統檔案鎖（`flock` / `LockFileEx`）序列化更新並執行原子檔案取代，寫入範圍嚴格限制於 `#networkhelper-start` 與 `#networkhelper-end` 標記之間。互動式套用遵循「先預覽後提交（Preview-then-Commit）」流程，一次性計畫綁定設定版本、規則版本與 hosts 摘要，並提供不可變的初始基準備份、帶時間戳記的歷史備份及多作業系統 DNS 快取清除。
-- **故障關閉本機 TLS 反向代理**：僅繫結本機回環介面，將允許清單中的網域透過上游 SNI 規避策略（`auto` / `real` / `random` / `empty`）轉發至上游，同時嚴格針對真實目標主機名稱驗證上游 TLS 憑證。未符合 SNI 的連線將以原始 TCP 通道透傳，不進行 TLS 終止。支援按需產生、輪替 Root CA，並安裝至作業系統與 Chromium NSS 信任存放區。
+- **故障關閉本機 TLS 反向代理**：僅繫結本機回環介面，將允許清單中的網域透過上游 SNI 規避策略（`auto` / `real` / `random` / `empty` / `fragment`）轉發至上游，同時嚴格針對真實目標主機名稱驗證上游 TLS 憑證。未符合 SNI 的連線將以原始 TCP 通道透傳，不進行 TLS 終止。支援按需產生、輪替 Root CA，並安裝至作業系統與 Chromium NSS 信任存放區。
 
 ### 控制平面與自動化
 

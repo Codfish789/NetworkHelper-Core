@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -131,8 +132,14 @@ func ParseCloudPack(raw []byte) (CloudPack, error) {
 	}
 	pack.CloudflareCustomIPs = cleanCF
 	if len(pack.CDNCustomIPs) > 0 {
+		rawKeys := make([]string, 0, len(pack.CDNCustomIPs))
+		for k := range pack.CDNCustomIPs {
+			rawKeys = append(rawKeys, k)
+		}
+		sort.Strings(rawKeys)
 		cleanCDN := make(map[string][]string, len(pack.CDNCustomIPs))
-		for rawPID, rawList := range pack.CDNCustomIPs {
+		for _, rawPID := range rawKeys {
+			rawList := pack.CDNCustomIPs[rawPID]
 			pid := strings.ToLower(strings.TrimSpace(rawPID))
 			if pid == "" {
 				continue
@@ -140,17 +147,29 @@ func ParseCloudPack(raw []byte) (CloudPack, error) {
 			if len(rawList) > MaxCustomIPsPerPack {
 				return CloudPack{}, fmt.Errorf("rule pack cdnCustomIPs[%q] contains %d IPs (limit %d)", pid, len(rawList), MaxCustomIPsPerPack)
 			}
-			var list []string
+			merged := append([]string(nil), cleanCDN[pid]...)
+			seen := make(map[string]bool, len(merged))
+			for _, ip := range merged {
+				seen[ip] = true
+			}
 			for _, rawIP := range dedupeTrim(rawList) {
-				if ip, ok := netguard.ParseRoutablePublicIP(rawIP); ok {
-					list = append(list, ip)
+				if ip, ok := netguard.ParseRoutablePublicIP(rawIP); ok && !seen[ip] {
+					if len(merged) >= MaxCustomIPsPerPack {
+						return CloudPack{}, fmt.Errorf("rule pack cdnCustomIPs[%q] exceeds limit %d", pid, MaxCustomIPsPerPack)
+					}
+					seen[ip] = true
+					merged = append(merged, ip)
 				}
 			}
-			if len(list) > 0 {
-				cleanCDN[pid] = list
+			if len(merged) > 0 {
+				cleanCDN[pid] = merged
 			}
 		}
-		pack.CDNCustomIPs = cleanCDN
+		if len(cleanCDN) > 0 {
+			pack.CDNCustomIPs = cleanCDN
+		} else {
+			pack.CDNCustomIPs = nil
+		}
 	}
 	dedupedFeeds := dedupeTrim(pack.IPFeeds)
 	if len(dedupedFeeds) > maxSubscriptionIPFeeds {

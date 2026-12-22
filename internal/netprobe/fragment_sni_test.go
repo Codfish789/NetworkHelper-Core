@@ -3,6 +3,7 @@ package netprobe
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -72,6 +73,198 @@ func TestVerifyTLSFragmentModeSingleBatchAndThroughput(t *testing.T) {
 	if bps <= 0 {
 		t.Fatalf("expected positive throughput in fragment mode, got %v", bps)
 	}
+}
+
+func TestMeasureThroughputWithSNIAutoAttemptsFragment(t *testing.T) {
+	restore := netguard.SetAllowLoopbackForTesting(true)
+	defer restore()
+
+	domain := "auto-frag.example.test"
+	cert, roots := generateTestSANCert(t, []string{domain})
+	payload := strings.Repeat("F", 16*1024)
+
+	t.Run("default auto fallback uses fragment after random and empty", func(t *testing.T) {
+		var mu sync.Mutex
+		var seenSNIs []string
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			sni := ""
+			if r.TLS != nil {
+				sni = r.TLS.ServerName
+			}
+			mu.Lock()
+			seenSNIs = append(seenSNIs, sni)
+			mu.Unlock()
+			if sni != domain {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			_, _ = io.WriteString(w, payload)
+		}))
+		srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
+		srv.StartTLS()
+		defer srv.Close()
+
+		beforeFrag := probeFragmentWrites.Load()
+		port := srv.Listener.Addr().(*net.TCPAddr).Port
+		bps := MeasureThroughputWithSNI(
+			context.Background(), NewLimiter(4), "127.0.0.1", port,
+			domain, "https://{domain}/data", 3*time.Second, 64*1024,
+			true, "auto", roots,
+		)
+		if bps <= 0 {
+			t.Fatalf("expected positive throughput via fragment in auto mode, got %v", bps)
+		}
+		if gotFrag := probeFragmentWrites.Load() - beforeFrag; gotFrag != 1 {
+			t.Fatalf("expected exactly 1 fragmented ClientHello write in auto mode, got %d", gotFrag)
+		}
+		mu.Lock()
+		gotSNIs := append([]string(nil), seenSNIs...)
+		mu.Unlock()
+		if len(gotSNIs) != 3 || !isRandomDecoySNI(gotSNIs[0]) || gotSNIs[1] != "" || gotSNIs[2] != domain {
+			t.Fatalf("expected [decoy, empty, real(fragment)] sequence, got %v", gotSNIs)
+		}
+	})
+
+	t.Run("strict SNI alert promotes fragment ahead of real and empty", func(t *testing.T) {
+		var mu sync.Mutex
+		var seenSNIs []string
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, payload)
+		}))
+		srv.TLS = &tls.Config{
+			GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+				mu.Lock()
+				seenSNIs = append(seenSNIs, hello.ServerName)
+				mu.Unlock()
+				if hello.ServerName == domain {
+					return &tls.Config{Certificates: []tls.Certificate{cert}}, nil
+				}
+				return nil, errors.New("unrecognized name")
+			},
+		}
+		srv.StartTLS()
+		defer srv.Close()
+
+		beforeFrag := probeFragmentWrites.Load()
+		port := srv.Listener.Addr().(*net.TCPAddr).Port
+		bps := MeasureThroughputWithSNI(
+			context.Background(), NewLimiter(4), "127.0.0.1", port,
+			domain, "https://{domain}/data", 3*time.Second, 64*1024,
+			true, "auto", roots,
+		)
+		if bps <= 0 {
+			t.Fatalf("expected positive throughput after promoting fragment on strict-SNI alert, got %v", bps)
+		}
+		if gotFrag := probeFragmentWrites.Load() - beforeFrag; gotFrag != 1 {
+			t.Fatalf("expected promoted attempt to use fragmented ClientHello (got %d fragment writes)", gotFrag)
+		}
+		mu.Lock()
+		gotSNIs := append([]string(nil), seenSNIs...)
+		mu.Unlock()
+		if len(gotSNIs) != 2 || !isRandomDecoySNI(gotSNIs[0]) || gotSNIs[1] != domain {
+			t.Fatalf("expected [decoy, real(fragment)] skipping empty, got %v", gotSNIs)
+		}
+	})
+
+	t.Run("non-reset fragment failure falls through to unfragmented real", func(t *testing.T) {
+		var mu sync.Mutex
+		var seenSNIs []string
+		realAttempts := 0
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			sni := ""
+			if r.TLS != nil {
+				sni = r.TLS.ServerName
+			}
+			mu.Lock()
+			seenSNIs = append(seenSNIs, sni)
+			if sni == domain {
+				realAttempts++
+			}
+			attemptNum := realAttempts
+			mu.Unlock()
+			// Reject decoy, empty, and first real-SNI (fragment) with 503; succeed on second real-SNI (unfragmented real).
+			if sni != domain || attemptNum == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			_, _ = io.WriteString(w, payload)
+		}))
+		srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
+		srv.StartTLS()
+		defer srv.Close()
+
+		beforeFrag := probeFragmentWrites.Load()
+		port := srv.Listener.Addr().(*net.TCPAddr).Port
+		bps := MeasureThroughputWithSNI(
+			context.Background(), NewLimiter(4), "127.0.0.1", port,
+			domain, "https://{domain}/data", 3*time.Second, 64*1024,
+			true, "auto", roots,
+		)
+		if bps <= 0 {
+			t.Fatalf("expected positive throughput after falling through from fragment to real, got %v", bps)
+		}
+		if gotFrag := probeFragmentWrites.Load() - beforeFrag; gotFrag != 1 {
+			t.Fatalf("expected exactly 1 fragmented ClientHello write before unfragmented real fallback, got %d", gotFrag)
+		}
+		mu.Lock()
+		gotSNIs := append([]string(nil), seenSNIs...)
+		mu.Unlock()
+		if len(gotSNIs) != 4 || !isRandomDecoySNI(gotSNIs[0]) || gotSNIs[1] != "" || gotSNIs[2] != domain || gotSNIs[3] != domain {
+			t.Fatalf("expected [decoy, empty, fragment, real] 4-step sequence, got %v", gotSNIs)
+		}
+	})
+
+	t.Run("DPI reset in fragment aborts unfragmented real", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer ln.Close()
+
+		var realHits atomic.Int32
+		go func() {
+			for {
+				rawConn, aerr := ln.Accept()
+				if aerr != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					tc := tls.Server(c, &tls.Config{
+						GetConfigForClient: func(chi *tls.ClientHelloInfo) (*tls.Config, error) {
+							if chi.ServerName == domain {
+								realHits.Add(1)
+								if tcpC, ok := c.(*net.TCPConn); ok {
+									_ = tcpC.SetLinger(0)
+								}
+								_ = c.Close()
+								return nil, io.EOF
+							}
+							return nil, errors.New("unrecognized name")
+						},
+					})
+					_ = tc.Handshake()
+				}(rawConn)
+			}
+		}()
+
+		beforeFrag := probeFragmentWrites.Load()
+		port := ln.Addr().(*net.TCPAddr).Port
+		bps := MeasureThroughputWithSNI(
+			context.Background(), NewLimiter(4), "127.0.0.1", port,
+			domain, "https://{domain}/data", 3*time.Second, 64*1024,
+			true, "auto", roots,
+		)
+		if bps != 0 {
+			t.Fatalf("expected 0 throughput on DPI reset, got %v", bps)
+		}
+		if gotFrag := probeFragmentWrites.Load() - beforeFrag; gotFrag != 1 {
+			t.Fatalf("expected 1 fragmented ClientHello attempt, got %d", gotFrag)
+		}
+		if gotReal := realHits.Load(); gotReal != 1 {
+			t.Fatalf("expected unfragmented real SNI to be aborted after fragment DPI reset (1 real-SNI attempt), got %d", gotReal)
+		}
+	})
 }
 
 func TestVerifyTLSBatchAbortsRealSNIFanoutAfterDPIReset(t *testing.T) {

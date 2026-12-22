@@ -31,7 +31,7 @@ Two composable modes can be enabled individually or together via `modes.hostsOpt
 ### Transactional Hosts & Local Anti-SNI Proxy
 
 - **Transactional Hosts Management**: Serializes updates with OS file locks (`flock` / `LockFileEx`) and atomic file replacement, scoped strictly between `#networkhelper-start` and `#networkhelper-end` markers. Interactive applies follow a Preview-then-Commit workflow with single-use plans bound to config version, rules version, and hosts digest, alongside an immutable baseline backup, timestamped point-in-time backups, and multi-OS DNS cache flushing.
-- **Fail-Closed Loopback TLS Reverse Proxy**: Binds loopback interfaces only and routes allowlisted domains through upstream SNI evasion (`auto` / `real` / `random` / `empty`) while strictly validating upstream TLS certificates against the real target hostname. Non-matching SNI connections pass through as raw TCP tunnels without TLS termination. Supports on-demand Root CA generation, rotation, and OS / Chromium NSS trust store installation.
+- **Fail-Closed Loopback TLS Reverse Proxy**: Binds loopback interfaces only and routes allowlisted domains through upstream SNI evasion (`auto` / `real` / `random` / `empty` / `fragment`) while strictly validating upstream TLS certificates against the real target hostname. Non-matching SNI connections pass through as raw TCP tunnels without TLS termination. Supports on-demand Root CA generation, rotation, and OS / Chromium NSS trust store installation.
 
 ### Control Plane & Automation
 

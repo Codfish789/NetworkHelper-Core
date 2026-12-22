@@ -195,6 +195,9 @@ func ProbeTLSWithoutSNI(ctx context.Context, lim *Limiter, ip string, port int, 
 	return dialTLS(ctx, lim, ip, port, "", true, timeout, nil)
 }
 
+// probeFragmentWrites counts fragmented ClientHello writes performed by probeFragmentingConn (observed in tests).
+var probeFragmentWrites atomic.Int64
+
 // probeFragmentingConn splits the very first outgoing Write (the TLS ClientHello record) into
 // two TCP segments at a randomized offset inside [5, 20] bytes to match proxy "fragment" mode.
 type probeFragmentingConn struct {
@@ -225,6 +228,7 @@ func (f *probeFragmentingConn) Write(p []byte) (int, error) {
 	if split < 1 {
 		split = 1
 	}
+	probeFragmentWrites.Add(1)
 	n1, err := f.Conn.Write(p[:split])
 	if err != nil || n1 < split {
 		return n1, err
@@ -827,8 +831,8 @@ func ClassifyTLSError(err error) TLSErrorKind {
 }
 
 // MeasureThroughputWithSNI measures HTTPS download throughput against ip:port while optionally
-// applying anti-SNI evasion (decoy/empty wire SNI with strict X.509 verification against domain)
-// so throughput probing succeeds on SNI-blocked targets in combined mode.
+// applying anti-SNI evasion (decoy/empty/fragmented wire SNI with strict X.509 verification
+// against domain) so throughput probing succeeds on SNI-blocked targets in combined mode.
 func MeasureThroughputWithSNI(
 	ctx context.Context,
 	lim *Limiter,
@@ -886,7 +890,7 @@ func MeasureThroughputWithSNI(
 			modes = []string{"real"}
 		default:
 			autoMode = true
-			modes = []string{"random", "empty", "real"}
+			modes = []string{"random", "empty", "fragment", "real"}
 		}
 	}
 
@@ -913,6 +917,7 @@ func MeasureThroughputWithSNI(
 			tlsCfg = &tls.Config{
 				ServerName: domain,
 				RootCAs:    rootCAs,
+				NextProtos: []string{"http/1.1"},
 				MinVersion: tls.VersionTLS12,
 			}
 		} else {
@@ -923,6 +928,7 @@ func MeasureThroughputWithSNI(
 			tlsCfg = &tls.Config{
 				ServerName:            wireSNI,
 				InsecureSkipVerify:    true,
+				NextProtos:            []string{"http/1.1"},
 				MinVersion:            tls.VersionTLS12,
 				VerifyPeerCertificate: netguard.VerifyPeerCertificateForHost(domain, rootCAs),
 			}
@@ -930,20 +936,33 @@ func MeasureThroughputWithSNI(
 
 		safeDial := netguard.SafeDialContext(modeBudget)
 		fragmentHello := mode == "fragment"
+		// Use DialTLSContext so net/http.Transport does not overwrite an intentionally empty
+		// TLS ServerName with the URL host in "empty" SNI evasion mode.
 		tr := &http.Transport{
 			Proxy:                 nil,
 			DisableKeepAlives:     true,
 			DisableCompression:    true,
 			TLSHandshakeTimeout:   modeBudget,
 			ResponseHeaderTimeout: modeBudget,
-			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-				conn, err := safeDial(ctx, "tcp", pinnedAddr)
-				if err != nil || !fragmentHello {
-					return conn, err
-				}
-				return &probeFragmentingConn{Conn: conn}, nil
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return safeDial(ctx, "tcp", pinnedAddr)
 			},
-			TLSClientConfig: tlsCfg,
+			DialTLSContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				conn, err := safeDial(ctx, "tcp", pinnedAddr)
+				if err != nil {
+					return nil, err
+				}
+				var wireConn net.Conn = conn
+				if fragmentHello {
+					wireConn = &probeFragmentingConn{Conn: conn}
+				}
+				tlsConn := tls.Client(wireConn, tlsCfg.Clone())
+				if err := tlsConn.HandshakeContext(ctx); err != nil {
+					_ = conn.Close()
+					return nil, err
+				}
+				return tlsConn, nil
+			},
 		}
 		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
 		if err != nil {
@@ -967,10 +986,13 @@ func MeasureThroughputWithSNI(
 		if err != nil {
 			tr.CloseIdleConnections()
 			cancel()
-			if autoMode && idx == 0 && mode == "random" && len(modes) == 3 {
-				kind := ClassifyTLSError(err)
+			kind := ClassifyTLSError(err)
+			if autoMode && mode == "fragment" && kind == TLSKindReset {
+				break
+			}
+			if autoMode && idx == 0 && mode == "random" && len(modes) >= 3 {
 				if kind == TLSKindCert || kind == TLSKindAlert || isStrictSNIAlertMessage(err.Error()) {
-					modes = []string{"random", "real", "empty"}
+					modes = []string{"random", "fragment", "real", "empty"}
 				}
 			}
 			continue

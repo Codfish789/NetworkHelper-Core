@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Codfish789/NetworkHelper-Core/internal/catalog"
+	"github.com/Codfish789/NetworkHelper-Core/internal/netprobe"
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
 )
 
@@ -119,13 +120,68 @@ func (m *SubscriptionManager) List() v1.SubscriptionsResponse {
 	return v1.SubscriptionsResponse{Version: ver, Subscriptions: subs}
 }
 
+func cloneCDNIPsMap(in map[string][]string) map[string][]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string][]string, len(in))
+	for k, v := range in {
+		out[k] = append([]string(nil), v...)
+	}
+	return out
+}
+
+func sanitizePackCDNCustomIPs(raw map[string][]string) (clean map[string][]string, unsupported []string) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	keys := make([]string, 0, len(raw))
+	for k := range raw {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if _, ok := netprobe.NormalizeCDNProviderID(k); !ok {
+			unsupported = append(unsupported, k)
+		}
+	}
+	return netprobe.SanitizeCDNCustomIPs(raw), unsupported
+}
+
+func countPackCustomIPs(cfIPs []string, cdnIPs map[string][]string) int {
+	total := 0
+	cfSeen := make(map[string]bool, len(cfIPs)+len(cdnIPs[netprobe.CDNProviderCloudflare]))
+	for _, ip := range netprobe.SanitizeCustomIPs(cfIPs) {
+		if !cfSeen[ip] {
+			cfSeen[ip] = true
+			total++
+		}
+	}
+	for _, pid := range netprobe.CDNProviderOrder() {
+		ips := cdnIPs[pid]
+		if pid == netprobe.CDNProviderCloudflare {
+			for _, ip := range ips {
+				if !cfSeen[ip] {
+					cfSeen[ip] = true
+					total++
+				}
+			}
+			continue
+		}
+		total += len(ips)
+	}
+	return total
+}
+
 func (m *SubscriptionManager) syncPoolFromSubscription(sub v1.Subscription) {
 	if !sub.Enabled {
 		m.daemon.cfPool.SetSubscriptionIPs(sub.ID, nil)
+		m.daemon.cfPool.SetSubscriptionCDNIPs(sub.ID, nil)
 		m.daemon.cfPool.SetSubscriptionFeeds(sub.ID, nil)
 		return
 	}
 	m.daemon.cfPool.SetSubscriptionIPs(sub.ID, sub.CachedCustomIPs)
+	m.daemon.cfPool.SetSubscriptionCDNIPs(sub.ID, sub.CachedCDNCustomIPs)
 	m.daemon.cfPool.SetSubscriptionFeeds(sub.ID, sub.CachedIPFeeds)
 }
 
@@ -201,6 +257,7 @@ func (m *SubscriptionManager) Delete(ctx context.Context, id string, removeRules
 		return v1.SubscriptionsResponse{}, v1.NewAPIError(code, err.Error(), false, nil)
 	}
 	m.daemon.cfPool.SetSubscriptionIPs(id, nil)
+	m.daemon.cfPool.SetSubscriptionCDNIPs(id, nil)
 	m.daemon.cfPool.SetSubscriptionFeeds(id, nil)
 	if removeRules {
 		rules, groups, rver, rerr := m.daemon.ruleStore.DeleteSubscriptionRules(ctx, id)
@@ -240,6 +297,7 @@ func (m *SubscriptionManager) syncOneInternal(ctx context.Context, id string, re
 	}
 	if !sub.Enabled {
 		m.daemon.cfPool.SetSubscriptionIPs(id, nil)
+		m.daemon.cfPool.SetSubscriptionCDNIPs(id, nil)
 		m.daemon.cfPool.SetSubscriptionFeeds(id, nil)
 	}
 	m.daemon.logs.Debug("subscriptions", fmt.Sprintf("Starting sync for subscription %s", id), map[string]any{
@@ -310,11 +368,15 @@ func (m *SubscriptionManager) syncOneInternal(ctx context.Context, id string, re
 			if len(sub.CachedCustomIPs) > 0 {
 				m.daemon.cfPool.SetSubscriptionIPs(id, sub.CachedCustomIPs)
 			}
+			if len(sub.CachedCDNCustomIPs) > 0 {
+				m.daemon.cfPool.SetSubscriptionCDNIPs(id, sub.CachedCDNCustomIPs)
+			}
 			if len(sub.CachedIPFeeds) > 0 {
 				_, _ = m.daemon.cfPool.RefreshSubscriptionFeeds(ctx, id, sub.CachedIPFeeds)
 			}
 		} else {
 			m.daemon.cfPool.SetSubscriptionIPs(id, nil)
+			m.daemon.cfPool.SetSubscriptionCDNIPs(id, nil)
 			m.daemon.cfPool.SetSubscriptionFeeds(id, nil)
 		}
 		res := v1.SubscriptionSyncResult{
@@ -358,6 +420,14 @@ func (m *SubscriptionManager) syncOneInternal(ctx context.Context, id string, re
 		return res, wantsApply && deferApply, nil
 	}
 
+	cleanCDNIPs, unsupportedProviders := sanitizePackCDNCustomIPs(pack.CDNCustomIPs)
+	if len(unsupportedProviders) > 0 {
+		m.daemon.logs.Warn("subscriptions", fmt.Sprintf("Subscription %s ignored unsupported cdnCustomIPs providers: %s", id, strings.Join(unsupportedProviders, ", ")), map[string]any{
+			"subscriptionId": id,
+			"providers":      unsupportedProviders,
+		})
+	}
+
 	if !sub.Enabled {
 		// Disabled subscription: fetch succeeded and metadata is cached, but skip modifying active rules or hosts.
 		recordSync(func(s *v1.Subscription) {
@@ -368,6 +438,7 @@ func (m *SubscriptionManager) syncOneInternal(ctx context.Context, id string, re
 			s.LastHash = hashHex
 			s.RuleCount = len(pack.Rules)
 			s.CachedCustomIPs = append([]string(nil), pack.CloudflareCustomIPs...)
+			s.CachedCDNCustomIPs = cloneCDNIPsMap(cleanCDNIPs)
 			s.CachedIPFeeds = append([]string(nil), pack.IPFeeds...)
 			s.LastError = ""
 		})
@@ -413,12 +484,14 @@ func (m *SubscriptionManager) syncOneInternal(ctx context.Context, id string, re
 
 	if sub.Enabled {
 		m.daemon.cfPool.SetSubscriptionIPs(id, pack.CloudflareCustomIPs)
+		m.daemon.cfPool.SetSubscriptionCDNIPs(id, cleanCDNIPs)
 		_, feedWarnings := m.daemon.cfPool.RefreshSubscriptionFeeds(ctx, id, pack.IPFeeds)
 		if len(feedWarnings) > 0 {
 			m.daemon.logs.Warn("subscriptions", fmt.Sprintf("Subscription %s ipFeeds partial warnings: %s", id, strings.Join(feedWarnings, "; ")), nil)
 		}
 	} else {
 		m.daemon.cfPool.SetSubscriptionIPs(id, nil)
+		m.daemon.cfPool.SetSubscriptionCDNIPs(id, nil)
 		m.daemon.cfPool.SetSubscriptionFeeds(id, nil)
 	}
 	m.daemon.planner.InvalidateAll()
@@ -451,6 +524,7 @@ func (m *SubscriptionManager) syncOneInternal(ctx context.Context, id string, re
 		s.LastHash = hashHex
 		s.RuleCount = len(incoming)
 		s.CachedCustomIPs = append([]string(nil), pack.CloudflareCustomIPs...)
+		s.CachedCDNCustomIPs = cloneCDNIPsMap(cleanCDNIPs)
 		s.CachedIPFeeds = append([]string(nil), pack.IPFeeds...)
 		if res.Applied {
 			s.LastAppliedAt = now
@@ -462,7 +536,8 @@ func (m *SubscriptionManager) syncOneInternal(ctx context.Context, id string, re
 	m.daemon.logs.Info("subscriptions", fmt.Sprintf("Synced subscription %s", id), map[string]any{
 		"subscriptionId": id,
 		"ruleCount":      len(incoming),
-		"customIPs":      len(pack.CloudflareCustomIPs),
+		"customIPs":      countPackCustomIPs(pack.CloudflareCustomIPs, cleanCDNIPs),
+		"cdnProviders":   len(cleanCDNIPs),
 		"ipFeeds":        len(pack.IPFeeds),
 		"changed":        true,
 		"applied":        res.Applied,
@@ -517,6 +592,7 @@ func (m *SubscriptionManager) Preview(ctx context.Context, id string) (v1.Subscr
 	sort.Strings(updated)
 	sort.Strings(removed)
 
+	cleanCDNIPs, _ := sanitizePackCDNCustomIPs(pack.CDNCustomIPs)
 	res := v1.SubscriptionPreviewResult{
 		SubscriptionID: id,
 		SHA256:         hashHex,
@@ -524,7 +600,7 @@ func (m *SubscriptionManager) Preview(ctx context.Context, id string) (v1.Subscr
 		AddedIDs:       added,
 		UpdatedIDs:     updated,
 		RemovedIDs:     removed,
-		CustomIPsCount: len(pack.CloudflareCustomIPs),
+		CustomIPsCount: countPackCustomIPs(pack.CloudflareCustomIPs, cleanCDNIPs),
 		CheckedAt:      time.Now().UTC(),
 	}
 	if sub.Ed25519PublicKey != "" {

@@ -114,3 +114,96 @@ func TestSubscriptionStoreUpsertStripsForgedMetadataAndSanitizesFeeds(t *testing
 		t.Fatalf("expected metadata cleared on URL change, got %+v", subs3[0])
 	}
 }
+
+func TestSubscriptionStoreCachedCDNCustomIPsSanitizationCloneAndClear(t *testing.T) {
+	store, err := OpenSubscriptionStore(filepath.Join(t.TempDir(), "subscriptions.yaml"))
+	if err != nil {
+		t.Fatalf("OpenSubscriptionStore: %v", err)
+	}
+	ctx := context.Background()
+
+	// 1. Upsert must strip forged CachedCDNCustomIPs.
+	subs, _, err := store.Upsert(ctx, v1.Subscription{
+		ID:      "sub-cdn",
+		Name:    "CDN Sub",
+		URL:     "https://example.com/cdn-pack.yaml",
+		Enabled: true,
+		CachedCDNCustomIPs: map[string][]string{
+			"fastly": {"151.101.1.77"},
+			"evil":   {"127.0.0.1"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	if len(subs[0].CachedCDNCustomIPs) != 0 {
+		t.Fatalf("expected forged CachedCDNCustomIPs stripped on Upsert, got %+v", subs[0].CachedCDNCustomIPs)
+	}
+
+	// 2. RecordSync validates all 6 supported providers and discards unsupported providers & non-public IPs.
+	synced, _, err := store.RecordSync(ctx, "sub-cdn", func(s *v1.Subscription) {
+		s.LastETag = `"cdn-v1"`
+		s.CachedCDNCustomIPs = map[string][]string{
+			"Cloudflare": {"104.16.201.1", "127.0.0.1"},
+			"FASTLY":     {"151.101.1.77", "10.0.0.1"},
+			"cloudfront": {"13.32.121.77"},
+			"akamai":     {"23.32.240.77"},
+			"gcore":      {"92.223.64.77"},
+			"bunny":      {"185.152.64.77"},
+			"unknowncdn": {"1.1.1.1"},
+		}
+	})
+	if err != nil {
+		t.Fatalf("RecordSync: %v", err)
+	}
+	wantProviders := map[string]string{
+		"cloudflare": "104.16.201.1",
+		"fastly":     "151.101.1.77",
+		"cloudfront": "13.32.121.77",
+		"akamai":     "23.32.240.77",
+		"gcore":      "92.223.64.77",
+		"bunny":      "185.152.64.77",
+	}
+	if len(synced.CachedCDNCustomIPs) != len(wantProviders) {
+		t.Fatalf("expected %d supported providers, got %+v", len(wantProviders), synced.CachedCDNCustomIPs)
+	}
+	for pid, wantIP := range wantProviders {
+		got := synced.CachedCDNCustomIPs[pid]
+		if len(got) != 1 || got[0] != wantIP {
+			t.Fatalf("CachedCDNCustomIPs[%q] = %v, want [%s]", pid, got, wantIP)
+		}
+	}
+
+	// 3. Preserved on unchanged URL and deep-cloned (caller mutations cannot leak into store).
+	subs2, _, err := store.Upsert(ctx, v1.Subscription{
+		ID:      "sub-cdn",
+		Name:    "CDN Sub Renamed",
+		URL:     "https://example.com/cdn-pack.yaml",
+		Enabled: true,
+		CachedCDNCustomIPs: map[string][]string{
+			"fastly": {"8.8.8.8"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Upsert same URL: %v", err)
+	}
+	if len(subs2[0].CachedCDNCustomIPs) != 6 || subs2[0].CachedCDNCustomIPs["fastly"][0] != "151.101.1.77" {
+		t.Fatalf("expected CachedCDNCustomIPs preserved on unchanged URL, got %+v", subs2[0].CachedCDNCustomIPs)
+	}
+	subs2[0].CachedCDNCustomIPs["fastly"][0] = "9.9.9.9"
+	subs2[0].CachedCDNCustomIPs["akamai"] = []string{"8.8.4.4"}
+	fromStore, _ := store.Get("sub-cdn")
+	if fromStore.CachedCDNCustomIPs["fastly"][0] != "151.101.1.77" || fromStore.CachedCDNCustomIPs["akamai"][0] != "23.32.240.77" {
+		t.Fatalf("CachedCDNCustomIPs shallow alias mutation leaked into store: %+v", fromStore.CachedCDNCustomIPs)
+	}
+
+	// 4. Patch with changed URL must clear CachedCDNCustomIPs.
+	newURL := "https://example.com/cdn-pack-v2.yaml"
+	patched, _, err := store.Patch(ctx, "sub-cdn", v1.SubscriptionPatch{URL: &newURL})
+	if err != nil {
+		t.Fatalf("Patch changed URL: %v", err)
+	}
+	if len(patched[0].CachedCDNCustomIPs) != 0 {
+		t.Fatalf("expected CachedCDNCustomIPs cleared on URL patch, got %+v", patched[0].CachedCDNCustomIPs)
+	}
+}

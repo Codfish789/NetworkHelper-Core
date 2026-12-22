@@ -997,15 +997,16 @@ func (p *CloudflarePool) CandidatesForProvider(
 		return p.Candidates(ctx, cfg, forceRefresh)
 	}
 	custom := CDNProviderCustomIPs(cfg, pid)
+	sub := p.snapshotProviderSubIPs(pid)
 	base := p.resolveProviderPool(ctx, pid, cfg, forceRefresh)
 	// Fastly's public-ip-list publishes broad CIDR prefixes whose synthetic .2 host samples rarely
 	// serve shared TLS anycast maps; prioritize known shared Fastly anycast edges ahead of CIDR samples.
 	if pid == CDNProviderFastly {
 		if spec := cdnProviderByID[pid]; spec != nil && len(spec.builtinIPs) > 0 {
-			return dedupStrings(custom, spec.builtinIPs, base)
+			return dedupStrings(custom, sub, spec.builtinIPs, base)
 		}
 	}
-	return dedupStrings(custom, base)
+	return dedupStrings(custom, sub, base)
 }
 
 type providerRuntimeSnapshot struct {
@@ -1044,6 +1045,7 @@ func (p *CloudflarePool) ProviderStatuses(cfg v1.ProbeConfig) []v1.CDNProviderSt
 	p.mu.Lock()
 	base := append([]string(nil), p.baseIPs...)
 	extra, sub := p.snapshotDynamicIPsLocked()
+	provSubIPs := p.snapshotAllProviderSubIPsLocked()
 	origin := p.origin
 	updated := p.updatedAt
 	lastErr := p.lastError
@@ -1052,7 +1054,7 @@ func (p *CloudflarePool) ProviderStatuses(cfg v1.ProbeConfig) []v1.CDNProviderSt
 
 	cfCustom := CDNProviderCustomIPs(cfg, CDNProviderCloudflare)
 	cfMerged := dedupStrings(cfCustom, sub, extra, base)
-	return buildProviderStatuses(cfg, cfCustom, cfMerged, origin, updated, lastErr, provSnaps)
+	return buildProviderStatuses(cfg, cfCustom, cfMerged, origin, updated, lastErr, provSnaps, provSubIPs)
 }
 
 func buildProviderStatuses(
@@ -1062,6 +1064,7 @@ func buildProviderStatuses(
 	cfUpdated time.Time,
 	cfLastErr string,
 	provSnaps map[string]providerRuntimeSnapshot,
+	provSubIPs map[string][]string,
 ) []v1.CDNProviderStatus {
 	cfSample := cfMerged
 	if len(cfSample) > 12 {
@@ -1096,7 +1099,7 @@ func buildProviderStatuses(
 			}
 		}
 		custom := CDNProviderCustomIPs(cfg, spec.id)
-		merged := dedupStrings(custom, snap.baseIPs)
+		merged := dedupStrings(custom, provSubIPs[spec.id], snap.baseIPs)
 		sample := merged
 		if len(sample) > 12 {
 			sample = sample[:12]
