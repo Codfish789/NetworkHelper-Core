@@ -276,22 +276,22 @@ type SpeedTestScheduleStatus struct {
 
 // Subscription defines a remote cloud acceleration source pulled periodically via HTTP(S).
 type Subscription struct {
-	ID                string    `yaml:"id" json:"id"`
-	Name              string    `yaml:"name" json:"name"`
-	URL               string    `yaml:"url" json:"url"`
-	Enabled           bool      `yaml:"enabled" json:"enabled"`
-	UpdateIntervalSec int       `yaml:"updateIntervalSec" json:"updateIntervalSec"` // 0 = manual only
-	AutoApply         bool      `yaml:"autoApply" json:"autoApply"`                 // automatically apply local hosts/upstream changes after pull
-	GroupPrefix       string    `yaml:"groupPrefix,omitempty" json:"groupPrefix,omitempty"`
-	ExpectedSHA256    string    `yaml:"expectedSha256,omitempty" json:"expectedSha256,omitempty"`
-	Ed25519PublicKey  string    `yaml:"ed25519PublicKey,omitempty" json:"ed25519PublicKey,omitempty"`
-	Signature         string    `yaml:"signature,omitempty" json:"signature,omitempty"`
-	LastSyncAt        time.Time `yaml:"lastSyncAt,omitempty" json:"lastSyncAt,omitzero"`
-	LastSuccessAt     time.Time `yaml:"lastSuccessAt,omitempty" json:"lastSuccessAt,omitzero"`
-	NextSyncAt        time.Time `yaml:"nextSyncAt,omitempty" json:"nextSyncAt,omitzero"`
-	LastAppliedAt     time.Time `yaml:"lastAppliedAt,omitempty" json:"lastAppliedAt,omitzero"`
-	LastETag          string    `yaml:"lastEtag,omitempty" json:"lastEtag,omitempty"`
-	LastHash          string    `yaml:"lastHash,omitempty" json:"lastHash,omitempty"`
+	ID                 string              `yaml:"id" json:"id"`
+	Name               string              `yaml:"name" json:"name"`
+	URL                string              `yaml:"url" json:"url"`
+	Enabled            bool                `yaml:"enabled" json:"enabled"`
+	UpdateIntervalSec  int                 `yaml:"updateIntervalSec" json:"updateIntervalSec"` // 0 = manual only
+	AutoApply          bool                `yaml:"autoApply" json:"autoApply"`                 // automatically apply local hosts/upstream changes after pull
+	GroupPrefix        string              `yaml:"groupPrefix,omitempty" json:"groupPrefix,omitempty"`
+	ExpectedSHA256     string              `yaml:"expectedSha256,omitempty" json:"expectedSha256,omitempty"`
+	Ed25519PublicKey   string              `yaml:"ed25519PublicKey,omitempty" json:"ed25519PublicKey,omitempty"`
+	Signature          string              `yaml:"signature,omitempty" json:"signature,omitempty"`
+	LastSyncAt         time.Time           `yaml:"lastSyncAt,omitempty" json:"lastSyncAt,omitzero"`
+	LastSuccessAt      time.Time           `yaml:"lastSuccessAt,omitempty" json:"lastSuccessAt,omitzero"`
+	NextSyncAt         time.Time           `yaml:"nextSyncAt,omitempty" json:"nextSyncAt,omitzero"`
+	LastAppliedAt      time.Time           `yaml:"lastAppliedAt,omitempty" json:"lastAppliedAt,omitzero"`
+	LastETag           string              `yaml:"lastEtag,omitempty" json:"lastEtag,omitempty"`
+	LastHash           string              `yaml:"lastHash,omitempty" json:"lastHash,omitempty"`
 	RuleCount          int                 `yaml:"ruleCount,omitempty" json:"ruleCount,omitempty"`
 	CachedCustomIPs    []string            `yaml:"cachedCustomIps,omitempty" json:"cachedCustomIps,omitempty"`
 	CachedCDNCustomIPs map[string][]string `yaml:"cachedCDNCustomIPs,omitempty" json:"cachedCDNCustomIPs,omitempty"`
