@@ -16,6 +16,7 @@ import (
 	"sync"
 
 	"github.com/Codfish789/NetworkHelper-Core/internal/netguard"
+	"github.com/Codfish789/NetworkHelper-Core/internal/netprobe"
 	"github.com/Codfish789/NetworkHelper-Core/internal/storage/atomic"
 	"github.com/Codfish789/NetworkHelper-Core/internal/storage/lock"
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
@@ -63,6 +64,13 @@ type OverlayRecord struct {
 	Port            *int      `yaml:"port,omitempty" json:"port,omitempty"`
 	ProbeURL        *string   `yaml:"probeUrl,omitempty" json:"probeUrl,omitempty"`
 	ForceCloudflare *bool     `yaml:"forceCloudflare,omitempty" json:"forceCloudflare,omitempty"`
+	SNIMode         *string   `yaml:"sniMode,omitempty" json:"sniMode,omitempty"`
+	Mode            *string   `yaml:"mode,omitempty" json:"mode,omitempty"`
+	PreferFamily    *string   `yaml:"preferFamily,omitempty" json:"preferFamily,omitempty"`
+	TLSCheck        *bool     `yaml:"tlsCheck,omitempty" json:"tlsCheck,omitempty"`
+	CDNProvider     *string   `yaml:"cdnProvider,omitempty" json:"cdnProvider,omitempty"`
+	CustomSNI       *string   `yaml:"customSni,omitempty" json:"customSni,omitempty"`
+	ExcludeDomains  *[]string `yaml:"excludeDomains,omitempty" json:"excludeDomains,omitempty"`
 	Note            *string   `yaml:"note,omitempty" json:"note,omitempty"`
 	SubscriptionID  *string   `yaml:"subscriptionId,omitempty" json:"subscriptionId,omitempty"`
 }
@@ -106,6 +114,11 @@ func cloneRule(r v1.Rule) v1.Rule {
 	r.Domains = append([]string(nil), r.Domains...)
 	r.ResolveDomains = append([]string(nil), r.ResolveDomains...)
 	r.StaticIPs = append([]string(nil), r.StaticIPs...)
+	r.ExcludeDomains = append([]string(nil), r.ExcludeDomains...)
+	if r.TLSCheck != nil {
+		v := *r.TLSCheck
+		r.TLSCheck = &v
+	}
 	return r
 }
 
@@ -126,6 +139,7 @@ func Signature(r v1.Rule) string {
 	writeSlice("d:", r.Domains)
 	writeSlice("r:", r.ResolveDomains)
 	writeSlice("s:", r.StaticIPs)
+	writeSlice("ex:", r.ExcludeDomains)
 	_, _ = h.Write([]byte("p:" + strconv.Itoa(EffectivePort(r)) + "\n"))
 	_, _ = h.Write([]byte("u:" + strings.TrimSpace(r.ProbeURL) + "\n"))
 	if r.ForceCloudflare {
@@ -133,6 +147,20 @@ func Signature(r v1.Rule) string {
 	} else {
 		_, _ = h.Write([]byte("cf:0\n"))
 	}
+	_, _ = h.Write([]byte("sni:" + strings.ToLower(strings.TrimSpace(r.SNIMode)) + "\n"))
+	_, _ = h.Write([]byte("mode:" + strings.ToLower(strings.TrimSpace(r.Mode)) + "\n"))
+	_, _ = h.Write([]byte("fam:" + strings.ToLower(strings.TrimSpace(r.PreferFamily)) + "\n"))
+	if r.TLSCheck != nil {
+		if *r.TLSCheck {
+			_, _ = h.Write([]byte("tls:1\n"))
+		} else {
+			_, _ = h.Write([]byte("tls:0\n"))
+		}
+	} else {
+		_, _ = h.Write([]byte("tls:\n"))
+	}
+	_, _ = h.Write([]byte("cdn:" + strings.ToLower(strings.TrimSpace(r.CDNProvider)) + "\n"))
+	_, _ = h.Write([]byte("csni:" + strings.ToLower(strings.TrimSpace(r.CustomSNI)) + "\n"))
 	return hex.EncodeToString(h.Sum(nil))[:24]
 }
 
@@ -144,23 +172,96 @@ func EffectivePort(r v1.Rule) int {
 	return r.Port
 }
 
-// EffectiveResolveDomains returns ResolveDomains when specified, otherwise Domains.
+// IsWildcardDomain reports whether d is a wildcard pattern starting with "*.".
+func IsWildcardDomain(d string) bool {
+	d = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(d)), ".")
+	return strings.HasPrefix(d, "*.")
+}
+
+// MatchDomainPattern reports whether concrete hostname domain matches exact or "*.example.com" pattern.
+func MatchDomainPattern(domain, pattern string) bool {
+	domain = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
+	pattern = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(pattern)), ".")
+	if domain == "" || pattern == "" {
+		return false
+	}
+	if domain == pattern {
+		return true
+	}
+	if strings.HasPrefix(pattern, "*.") {
+		suffix := pattern[1:] // ".example.com"
+		return len(domain) > len(suffix) && strings.HasSuffix(domain, suffix)
+	}
+	return false
+}
+
+// RuleMatchesDomain reports whether concrete hostname domain matches r.Domains while not excluded by r.ExcludeDomains.
+func RuleMatchesDomain(r v1.Rule, domain string) bool {
+	domain = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
+	if domain == "" {
+		return false
+	}
+	for _, ex := range r.ExcludeDomains {
+		if MatchDomainPattern(domain, ex) {
+			return false
+		}
+	}
+	for _, pat := range r.Domains {
+		if MatchDomainPattern(domain, pat) {
+			return true
+		}
+	}
+	return false
+}
+
+// EffectiveResolveDomains returns ResolveDomains when specified, otherwise exact domains from Domains
+// (falling back to stripped base domains of wildcard patterns when no exact domain is listed).
 func EffectiveResolveDomains(r v1.Rule) []string {
 	if len(r.ResolveDomains) > 0 {
 		return r.ResolveDomains
 	}
-	return r.Domains
+	var exact []string
+	var wildcardBases []string
+	seen := make(map[string]bool, len(r.Domains))
+	for _, raw := range r.Domains {
+		d := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(raw)), ".")
+		if d == "" {
+			continue
+		}
+		if strings.HasPrefix(d, "*.") {
+			base := d[2:]
+			if base != "" && !seen[base] {
+				wildcardBases = append(wildcardBases, base)
+			}
+			continue
+		}
+		if !seen[d] {
+			seen[d] = true
+			exact = append(exact, d)
+		}
+	}
+	if len(exact) > 0 {
+		return exact
+	}
+	var out []string
+	for _, b := range wildcardBases {
+		if !seen[b] {
+			seen[b] = true
+			out = append(out, b)
+		}
+	}
+	return out
 }
 
-// ValidateDomain checks whether d is a safe exact DNS hostname (aligned with netguard.IsValidDNSName:
-// no wildcards, no IP or legacy numeric IPv4 literals, no underscores, no whitespace/control chars).
-func ValidateDomain(d string) error {
+// ValidateExactDomain checks whether d is a safe concrete DNS hostname (no wildcards,
+// no IP or legacy numeric IPv4 literals, no underscores, no whitespace/control chars, no reserved local domains).
+func ValidateExactDomain(d string) error {
 	d = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(d)), ".")
 	if d == "" || len(d) > 253 {
 		return fmt.Errorf("invalid domain %q: empty or exceeds 253 characters", d)
 	}
 	if strings.Contains(d, "*") {
-		return fmt.Errorf("invalid domain %q: wildcards are not permitted in hosts rules", d)
+		return fmt.Errorf("invalid domain %q: wildcards are not permitted here", d)
 	}
 	if net.ParseIP(d) != nil {
 		return fmt.Errorf("invalid domain %q: IP literals are not valid domains", d)
@@ -172,6 +273,27 @@ func ValidateDomain(d string) error {
 		return fmt.Errorf("invalid domain %q: must be a valid RFC 1035/1123 DNS hostname", d)
 	}
 	return nil
+}
+
+// ValidateDomain checks whether d is either a safe concrete DNS hostname or a strictly
+// controlled wildcard pattern of the form "*.<valid-domain-with-at-least-2-labels>"
+// (forbidding bare "*", "*.com", mid-string "*", and "**").
+func ValidateDomain(d string) error {
+	d = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(d)), ".")
+	if d == "" || len(d) > 253 {
+		return fmt.Errorf("invalid domain %q: empty or exceeds 253 characters", d)
+	}
+	if strings.Contains(d, "*") {
+		if strings.Count(d, "*") != 1 || !strings.HasPrefix(d, "*.") {
+			return fmt.Errorf("invalid wildcard domain %q: must be strictly *.example.com", d)
+		}
+		base := d[2:]
+		if err := ValidateExactDomain(base); err != nil {
+			return fmt.Errorf("invalid wildcard domain %q: %w", d, err)
+		}
+		return nil
+	}
+	return ValidateExactDomain(d)
 }
 
 // ValidateRule enforces complete schema and safety checks on a rule.
@@ -201,14 +323,22 @@ func ValidateRule(r v1.Rule) error {
 	if len(r.StaticIPs) > MaxStaticIPsPerRule {
 		return fmt.Errorf("rule %q defines %d staticIPs (limit %d)", id, len(r.StaticIPs), MaxStaticIPsPerRule)
 	}
+	if len(r.ExcludeDomains) > MaxDomainsPerRule {
+		return fmt.Errorf("rule %q defines %d excludeDomains (limit %d)", id, len(r.ExcludeDomains), MaxDomainsPerRule)
+	}
 	for _, d := range r.Domains {
 		if err := ValidateDomain(d); err != nil {
 			return fmt.Errorf("rule %q: %w", id, err)
 		}
 	}
 	for _, d := range r.ResolveDomains {
-		if err := ValidateDomain(d); err != nil {
+		if err := ValidateExactDomain(d); err != nil {
 			return fmt.Errorf("rule %q resolveDomain: %w", id, err)
+		}
+	}
+	for _, d := range r.ExcludeDomains {
+		if err := ValidateDomain(d); err != nil {
+			return fmt.Errorf("rule %q excludeDomain: %w", id, err)
 		}
 	}
 	for _, ip := range r.StaticIPs {
@@ -229,6 +359,37 @@ func ValidateRule(r v1.Rule) error {
 	if r.Port < 0 || r.Port > 65535 {
 		return fmt.Errorf("rule %q port %d out of range [0..65535]", id, r.Port)
 	}
+	if sm := strings.ToLower(strings.TrimSpace(r.SNIMode)); sm != "" {
+		switch sm {
+		case "auto", "real", "random", "empty", "fragment", "passthrough":
+		default:
+			return fmt.Errorf("rule %q has invalid sniMode %q (use auto, real, random, empty, fragment, or passthrough)", id, r.SNIMode)
+		}
+	}
+	if md := strings.ToLower(strings.TrimSpace(r.Mode)); md != "" {
+		switch md {
+		case "hosts_optimize", "sni_guard", "combined":
+		default:
+			return fmt.Errorf("rule %q has invalid mode %q (use hosts_optimize, sni_guard, or combined)", id, r.Mode)
+		}
+	}
+	if pf := strings.ToLower(strings.TrimSpace(r.PreferFamily)); pf != "" {
+		switch pf {
+		case "auto", "dual", "ipv4", "ipv6", "ipv4_only", "ipv6_only":
+		default:
+			return fmt.Errorf("rule %q has invalid preferFamily %q (use auto, ipv4, ipv6, ipv4_only, or ipv6_only)", id, r.PreferFamily)
+		}
+	}
+	if cp := strings.ToLower(strings.TrimSpace(r.CDNProvider)); cp != "" {
+		if _, ok := netprobe.NormalizeCDNProviderID(cp); !ok {
+			return fmt.Errorf("rule %q has unsupported cdnProvider %q (supported: %s)", id, r.CDNProvider, strings.Join(netprobe.CDNProviderOrder(), ", "))
+		}
+	}
+	if cs := strings.TrimSpace(r.CustomSNI); cs != "" {
+		if err := ValidateExactDomain(cs); err != nil {
+			return fmt.Errorf("rule %q customSni: %w", id, err)
+		}
+	}
 	return nil
 }
 
@@ -244,6 +405,7 @@ func normalizeRule(r *v1.Rule) {
 	}
 	r.Domains = dedupeLower(r.Domains)
 	r.ResolveDomains = dedupeLower(r.ResolveDomains)
+	r.ExcludeDomains = dedupeLower(r.ExcludeDomains)
 	rawStatic := dedupeTrim(r.StaticIPs)
 	if len(rawStatic) > 0 {
 		normStatic := make([]string, 0, len(rawStatic))
@@ -262,6 +424,11 @@ func normalizeRule(r *v1.Rule) {
 		r.StaticIPs = nil
 	}
 	r.ProbeURL = strings.TrimSpace(r.ProbeURL)
+	r.SNIMode = strings.ToLower(strings.TrimSpace(r.SNIMode))
+	r.Mode = strings.ToLower(strings.TrimSpace(r.Mode))
+	r.PreferFamily = strings.ToLower(strings.TrimSpace(r.PreferFamily))
+	r.CDNProvider = strings.ToLower(strings.TrimSpace(r.CDNProvider))
+	r.CustomSNI = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(r.CustomSNI)), ".")
 	r.Note = strings.TrimSpace(r.Note)
 	r.SubscriptionID = strings.TrimSpace(r.SubscriptionID)
 }
@@ -850,6 +1017,28 @@ func applyOverlay(r *v1.Rule, ov OverlayRecord) {
 	if ov.ForceCloudflare != nil {
 		r.ForceCloudflare = *ov.ForceCloudflare
 	}
+	if ov.SNIMode != nil {
+		r.SNIMode = *ov.SNIMode
+	}
+	if ov.Mode != nil {
+		r.Mode = *ov.Mode
+	}
+	if ov.PreferFamily != nil {
+		r.PreferFamily = *ov.PreferFamily
+	}
+	if ov.TLSCheck != nil {
+		v := *ov.TLSCheck
+		r.TLSCheck = &v
+	}
+	if ov.CDNProvider != nil {
+		r.CDNProvider = *ov.CDNProvider
+	}
+	if ov.CustomSNI != nil {
+		r.CustomSNI = *ov.CustomSNI
+	}
+	if ov.ExcludeDomains != nil {
+		r.ExcludeDomains = append([]string(nil), (*ov.ExcludeDomains)...)
+	}
 	if ov.Note != nil {
 		r.Note = *ov.Note
 	}
@@ -885,6 +1074,28 @@ func applyRulePatch(r *v1.Rule, p v1.RulePatch) {
 	}
 	if p.ForceCloudflare != nil {
 		r.ForceCloudflare = *p.ForceCloudflare
+	}
+	if p.SNIMode != nil {
+		r.SNIMode = *p.SNIMode
+	}
+	if p.Mode != nil {
+		r.Mode = *p.Mode
+	}
+	if p.PreferFamily != nil {
+		r.PreferFamily = *p.PreferFamily
+	}
+	if p.TLSCheck != nil {
+		v := *p.TLSCheck
+		r.TLSCheck = &v
+	}
+	if p.CDNProvider != nil {
+		r.CDNProvider = *p.CDNProvider
+	}
+	if p.CustomSNI != nil {
+		r.CustomSNI = *p.CustomSNI
+	}
+	if p.ExcludeDomains != nil {
+		r.ExcludeDomains = append([]string(nil), (*p.ExcludeDomains)...)
 	}
 	if p.Note != nil {
 		r.Note = *p.Note
@@ -928,6 +1139,34 @@ func applyRulePatchToOverlay(ov *OverlayRecord, normalized v1.Rule, p v1.RulePat
 		v := normalized.ForceCloudflare
 		ov.ForceCloudflare = &v
 	}
+	if p.SNIMode != nil {
+		v := normalized.SNIMode
+		ov.SNIMode = &v
+	}
+	if p.Mode != nil {
+		v := normalized.Mode
+		ov.Mode = &v
+	}
+	if p.PreferFamily != nil {
+		v := normalized.PreferFamily
+		ov.PreferFamily = &v
+	}
+	if p.TLSCheck != nil && normalized.TLSCheck != nil {
+		v := *normalized.TLSCheck
+		ov.TLSCheck = &v
+	}
+	if p.CDNProvider != nil {
+		v := normalized.CDNProvider
+		ov.CDNProvider = &v
+	}
+	if p.CustomSNI != nil {
+		v := normalized.CustomSNI
+		ov.CustomSNI = &v
+	}
+	if p.ExcludeDomains != nil {
+		v := append([]string{}, normalized.ExcludeDomains...)
+		ov.ExcludeDomains = &v
+	}
 	if p.Note != nil {
 		v := normalized.Note
 		ov.Note = &v
@@ -945,6 +1184,41 @@ func fullOverlayFromRule(r v1.Rule) OverlayRecord {
 	probeURL := r.ProbeURL
 	forceCF := r.ForceCloudflare
 	note := r.Note
+	var sniModePtr *string
+	if r.SNIMode != "" {
+		v := r.SNIMode
+		sniModePtr = &v
+	}
+	var modePtr *string
+	if r.Mode != "" {
+		v := r.Mode
+		modePtr = &v
+	}
+	var preferFamPtr *string
+	if r.PreferFamily != "" {
+		v := r.PreferFamily
+		preferFamPtr = &v
+	}
+	var tlsCheckPtr *bool
+	if r.TLSCheck != nil {
+		v := *r.TLSCheck
+		tlsCheckPtr = &v
+	}
+	var cdnProvPtr *string
+	if r.CDNProvider != "" {
+		v := r.CDNProvider
+		cdnProvPtr = &v
+	}
+	var customSNIPtr *string
+	if r.CustomSNI != "" {
+		v := r.CustomSNI
+		customSNIPtr = &v
+	}
+	var excludePtr *[]string
+	if len(r.ExcludeDomains) > 0 {
+		v := append([]string(nil), r.ExcludeDomains...)
+		excludePtr = &v
+	}
 	var subPtr *string
 	if strings.TrimSpace(r.SubscriptionID) != "" {
 		subID := strings.TrimSpace(r.SubscriptionID)
@@ -961,6 +1235,13 @@ func fullOverlayFromRule(r v1.Rule) OverlayRecord {
 		Port:            &port,
 		ProbeURL:        &probeURL,
 		ForceCloudflare: &forceCF,
+		SNIMode:         sniModePtr,
+		Mode:            modePtr,
+		PreferFamily:    preferFamPtr,
+		TLSCheck:        tlsCheckPtr,
+		CDNProvider:     cdnProvPtr,
+		CustomSNI:       customSNIPtr,
+		ExcludeDomains:  excludePtr,
 		Note:            &note,
 		SubscriptionID:  subPtr,
 	}
@@ -978,10 +1259,7 @@ func builtinIDMap() map[string]bool {
 func cloneRules(in []v1.Rule) []v1.Rule {
 	out := make([]v1.Rule, len(in))
 	for i, r := range in {
-		r.Domains = append([]string(nil), r.Domains...)
-		r.ResolveDomains = append([]string(nil), r.ResolveDomains...)
-		r.StaticIPs = append([]string(nil), r.StaticIPs...)
-		out[i] = r
+		out[i] = cloneRule(r)
 	}
 	return out
 }

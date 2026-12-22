@@ -227,12 +227,14 @@ func probeConfigDigest(cfg v1.Config) string {
 }
 
 func ruleProbeSignature(rule v1.Rule, cfg v1.Config) string {
-	return fmt.Sprintf("%s|mode=%s|fam=%s|tls=%v|sni=%s|cfg=%s|v=2",
+	return fmt.Sprintf("%s|mode=%s|fam=%s|tls=%v|sni=%s|csni=%s|cdn=%s|cfg=%s|v=3",
 		catalog.Signature(rule),
-		config.EffectiveMode(cfg.Modes),
-		cfg.Probe.PreferFamily,
-		cfg.Probe.TLSCheck,
-		cfg.Proxy.SNIMode,
+		effectiveRuleMode(rule, cfg),
+		effectiveRulePreferFamily(rule, cfg),
+		effectiveRuleTLSCheck(rule, cfg),
+		effectiveRuleSNIMode(rule, cfg),
+		effectiveRuleCustomSNI(rule),
+		effectiveRuleCDNProvider(rule),
 		probeConfigDigest(cfg),
 	)
 }
@@ -247,8 +249,8 @@ func (d *Daemon) ruleProbeSignatureForProviders(rule v1.Rule, cfg v1.Config, pro
 		return base
 	}
 	provs := append([]string(nil), providers...)
-	if rule.ForceCloudflare && !slices.Contains(provs, netprobe.CDNProviderCloudflare) {
-		provs = append(provs, netprobe.CDNProviderCloudflare)
+	if forcedCDN := effectiveRuleCDNProvider(rule); forcedCDN != "" && !slices.Contains(provs, forcedCDN) {
+		provs = append(provs, forcedCDN)
 	}
 	if len(provs) == 0 {
 		return base
@@ -343,7 +345,13 @@ func (d *Daemon) evaluateSingleRule(
 	timeout := time.Duration(cfg.Probe.TimeoutMs) * time.Millisecond
 	icmpTimeout := time.Duration(cfg.Probe.ICMPTimeoutMs) * time.Millisecond
 	lim := d.currentLimiter()
-	useSNIEvasion := cfg.Modes.SNIGuard
+	effMode := effectiveRuleMode(rule, cfg)
+	effSNIMode := effectiveRuleSNIMode(rule, cfg)
+	effFamily := effectiveRulePreferFamily(rule, cfg)
+	effTLSCheck := effectiveRuleTLSCheck(rule, cfg)
+	effCDN := effectiveRuleCDNProvider(rule)
+	effCustomSNI := effectiveRuleCustomSNI(rule)
+	useSNIEvasion := effMode == "sni_guard" || effMode == "combined"
 
 	var (
 		metrics    []v1.CandidateMetric
@@ -351,9 +359,9 @@ func (d *Daemon) evaluateSingleRule(
 		staticDone bool
 		preStatic  []v1.CandidateMetric
 	)
-	// Fast path: when explicit staticIPs are pinned (without resolveDomains or forceCloudflare),
+	// Fast path: when explicit staticIPs are pinned (without resolveDomains or forced CDN),
 	// probe them first and skip DNS/CDN expansion if they satisfy every domain in the rule.
-	if len(seeds) > 0 && len(rule.ResolveDomains) == 0 && !rule.ForceCloudflare && len(rule.Domains) > 0 {
+	if len(seeds) > 0 && len(rule.ResolveDomains) == 0 && effCDN == "" && len(rule.Domains) > 0 {
 		staticMetrics := d.measureSeedBatch(ctx, lim, seeds, port, cfg.Probe, timeout, icmpTimeout)
 		if ctx.Err() != nil {
 			res.Status = "failed"
@@ -366,8 +374,8 @@ func (d *Daemon) evaluateSingleRule(
 			}
 			return staticMetrics[i].TCPLatencyMs < staticMetrics[j].TCPLatencyMs
 		})
-		if cfg.Probe.TLSCheck {
-			d.verifyTLSBatchForDomains(ctx, lim, staticMetrics, rule.Domains, nil, port, len(staticMetrics), timeout, useSNIEvasion, cfg.Proxy.SNIMode)
+		if effTLSCheck {
+			d.verifyTLSBatchForDomainsCustom(ctx, lim, staticMetrics, rule.Domains, rule.ResolveDomains, nil, port, len(staticMetrics), timeout, useSNIEvasion, effSNIMode, effCustomSNI)
 			if ctx.Err() != nil {
 				res.Status = "failed"
 				res.Reason = "canceled"
@@ -384,9 +392,9 @@ func (d *Daemon) evaluateSingleRule(
 			})
 		}
 		allCovered := true
-		needV6 := cfg.Probe.PreferFamily == "ipv6" || cfg.Probe.PreferFamily == "ipv6_only"
+		needV6 := effFamily == "ipv6" || effFamily == "ipv6_only"
 		for _, dom := range rule.Domains {
-			sel := netprobe.SelectBestForDomain(dom, staticMetrics, cfg.Probe.PreferFamily, cfg.Probe.TLSCheck)
+			sel := netprobe.SelectBestForDomain(dom, staticMetrics, effFamily, effTLSCheck)
 			if sel.IPv4 == "" && sel.IPv6 == "" {
 				allCovered = false
 				break
@@ -407,8 +415,8 @@ func (d *Daemon) evaluateSingleRule(
 	if !staticDone {
 		cas := d.currentResolver()
 		detectedProviders := map[string]bool{}
-		if rule.ForceCloudflare {
-			detectedProviders[netprobe.CDNProviderCloudflare] = true
+		if effCDN != "" {
+			detectedProviders[effCDN] = true
 		}
 		resolveDoms := catalog.EffectiveResolveDomains(rule)
 		type domOutcome struct {
@@ -528,11 +536,12 @@ func (d *Daemon) evaluateSingleRule(
 			}
 		}
 		affinity = &domainAffinity{
-			restrictByDomain: len(rule.ResolveDomains) == 0 && len(rule.Domains) > 1,
-			forceCloudflare:  rule.ForceCloudflare,
-			ipDomains:        ipDomains,
-			domainHasOwnDNS:  domainHasOwnDNS,
-			domainCDNs:       domainCDNs,
+			restrictByDomain:  len(rule.ResolveDomains) == 0 && len(rule.Domains) > 1,
+			forceCloudflare:   rule.ForceCloudflare,
+			forcedCDNProvider: effCDN,
+			ipDomains:         ipDomains,
+			domainHasOwnDNS:   domainHasOwnDNS,
+			domainCDNs:        domainCDNs,
 		}
 
 		if len(preStatic) > 0 {
@@ -582,10 +591,10 @@ func (d *Daemon) evaluateSingleRule(
 		// so SNI-blocked targets still discover their fastest legitimate edge IPs for accelerated proxying.
 		// When the TCP batch exhibits synthetic local TUN SYN-ACKs, expand TLS verification across all
 		// TCP-reachable candidates in metrics (bounded by global Limiter) so blackholed IPs cannot starve live edges.
-		if cfg.Probe.TLSCheck {
+		if effTLSCheck {
 			if len(metrics) > 0 {
 				tlsBudget := effectiveTLSProbeLimit(metrics, cfg.Probe.MaxTLSProbes)
-				d.verifyTLSBatchForDomains(ctx, lim, metrics, rule.Domains, affinity, port, tlsBudget, timeout, useSNIEvasion, cfg.Proxy.SNIMode)
+				d.verifyTLSBatchForDomainsCustom(ctx, lim, metrics, rule.Domains, rule.ResolveDomains, affinity, port, tlsBudget, timeout, useSNIEvasion, effSNIMode, effCustomSNI)
 			}
 			if ctx.Err() != nil {
 				res.Status = "failed"
@@ -609,7 +618,7 @@ func (d *Daemon) evaluateSingleRule(
 						res.Reason = "canceled"
 						return res
 					}
-					d.verifyTLSBatchForDomains(ctx, lim, extra, rule.Domains, affinity, port, rescueCap, timeout, false, cfg.Proxy.SNIMode)
+					d.verifyTLSBatchForDomainsCustom(ctx, lim, extra, rule.Domains, rule.ResolveDomains, affinity, port, rescueCap, timeout, false, effSNIMode, effCustomSNI)
 					if ctx.Err() != nil {
 						res.Status = "failed"
 						res.Reason = "canceled"
@@ -684,12 +693,13 @@ func (d *Daemon) evaluateSingleRule(
 
 	// 5. Optional concurrent HTTP download throughput measurement on top TLS-valid candidates,
 	// honoring anti-SNI evasion when combined mode is active.
-	if speedEnabled {
+	if speedEnabled && len(rule.Domains) > 0 {
 		probeURL := rule.ProbeURL
 		if probeURL == "" {
 			probeURL = cfg.Speed.ProbeURL
 		}
 		budget := time.Duration(cfg.Speed.Seconds) * time.Second
+		speedDomain := probeHostnameForPattern(rule.Domains[0], rule.ResolveDomains)
 		var speedIdxs []int
 		for i := range metrics {
 			if len(speedIdxs) >= 3 {
@@ -698,11 +708,11 @@ func (d *Daemon) evaluateSingleRule(
 			if !metrics[i].TCPReachable {
 				continue
 			}
-			if cfg.Probe.TLSCheck {
+			if effTLSCheck {
 				if !metrics[i].TLSValid {
 					continue
 				}
-				if len(rule.Domains) > 0 && len(metrics[i].DomainTLSValid) > 0 && !metrics[i].DomainTLSValid[rule.Domains[0]] {
+				if len(metrics[i].DomainTLSValid) > 0 && !metrics[i].DomainTLSValid[rule.Domains[0]] {
 					continue
 				}
 			}
@@ -716,9 +726,9 @@ func (d *Daemon) evaluateSingleRule(
 				if ctx.Err() != nil {
 					return
 				}
-				metrics[idx].SpeedBytesSec = netprobe.MeasureThroughputWithSNI(
-					ctx, lim, metrics[idx].IP, port, rule.Domains[0], probeURL, budget, cfg.Speed.MaxBytes,
-					useSNIEvasion, cfg.Proxy.SNIMode, nil,
+				metrics[idx].SpeedBytesSec = netprobe.MeasureThroughputWithSNICustom(
+					ctx, lim, metrics[idx].IP, port, speedDomain, probeURL, budget, cfg.Speed.MaxBytes,
+					useSNIEvasion, effSNIMode, effCustomSNI, nil,
 				)
 			}(i)
 		}
@@ -734,7 +744,7 @@ func (d *Daemon) evaluateSingleRule(
 	var selections []v1.DomainSelection
 	for _, dom := range rule.Domains {
 		domMetrics := filterMetricsForDomain(metrics, dom, affinity)
-		sel := netprobe.SelectBestForDomain(dom, domMetrics, cfg.Probe.PreferFamily, cfg.Probe.TLSCheck)
+		sel := netprobe.SelectBestForDomain(dom, domMetrics, effFamily, effTLSCheck)
 		if sel.IPv4 != "" || sel.IPv6 != "" {
 			selections = append(selections, sel)
 		}
@@ -795,6 +805,17 @@ func (d *Daemon) measureSeedBatch(
 			m.TCPReachable = tcpRes.Reachable
 			m.TCPLatencyMs = tcpRes.MedianMs
 			m.JitterMs = tcpRes.JitterMs
+			m.TCPSuccesses = tcpRes.Successes
+			m.TCPAttempts = tcpRes.Attempts
+			if tcpRes.Attempts > 0 {
+				loss := float64(tcpRes.Attempts-tcpRes.Successes) / float64(tcpRes.Attempts)
+				if loss < 0 {
+					loss = 0
+				} else if loss > 1 {
+					loss = 1
+				}
+				m.PacketLoss = loss
+			}
 			// Run optional ICMP only for TCP-reachable candidates under the daemon-wide ICMP cap,
 			// preventing dead IPs across many rules from spawning OS ping storms.
 			if pCfg.ICMP && m.TCPReachable && ctx.Err() == nil {
@@ -979,11 +1000,12 @@ func selectTLSProbeIndices(metrics []v1.CandidateMetric, domains []string, ipDom
 }
 
 type domainAffinity struct {
-	restrictByDomain bool
-	forceCloudflare  bool
-	ipDomains        map[string][]string
-	domainHasOwnDNS  map[string]bool
-	domainCDNs       map[string]map[string]bool
+	restrictByDomain  bool
+	forceCloudflare   bool
+	forcedCDNProvider string
+	ipDomains         map[string][]string
+	domainHasOwnDNS   map[string]bool
+	domainCDNs        map[string]map[string]bool
 }
 
 func (a *domainAffinity) eligible(m v1.CandidateMetric, dom string) bool {
@@ -999,7 +1021,19 @@ func (a *domainAffinity) eligible(m v1.CandidateMetric, dom string) bool {
 		// in a multi-domain rule, even if the target domain had a transient DNS timeout
 		// (e.g., codeload.github.com or github.com VIP serving *.github.com returns
 		// HTTP 400 Bad Request for Host: api.github.com).
+		if catalog.IsWildcardDomain(normDom) {
+			base := normDom[2:]
+			for _, rd := range a.ipDomains[m.IP] {
+				if rd == base || catalog.MatchDomainPattern(rd, normDom) {
+					return true
+				}
+			}
+			return false
+		}
 		return slices.Contains(a.ipDomains[m.IP], normDom)
+	}
+	if a.forcedCDNProvider != "" && m.Source == a.forcedCDNProvider {
+		return true
 	}
 	if m.Source == netprobe.CDNProviderCloudflare && a.forceCloudflare {
 		return true
@@ -1047,6 +1081,22 @@ func (d *Daemon) verifyTLSBatchForDomains(
 	useSNIEvasion bool,
 	sniMode string,
 ) {
+	d.verifyTLSBatchForDomainsCustom(ctx, lim, metrics, domains, nil, affinity, port, maxProbes, timeout, useSNIEvasion, sniMode, "")
+}
+
+func (d *Daemon) verifyTLSBatchForDomainsCustom(
+	ctx context.Context,
+	lim *netprobe.Limiter,
+	metrics []v1.CandidateMetric,
+	domains []string,
+	resolveDomains []string,
+	affinity *domainAffinity,
+	port, maxProbes int,
+	timeout time.Duration,
+	useSNIEvasion bool,
+	sniMode string,
+	customSNI string,
+) {
 	var ipDomains map[string][]string
 	if affinity != nil {
 		ipDomains = affinity.ipDomains
@@ -1062,19 +1112,23 @@ func (d *Daemon) verifyTLSBatchForDomains(
 			m.DomainTLSValid = make(map[string]bool, len(domains))
 			domResults := make([]netprobe.TLSResult, len(domains))
 			probed := make([]bool, len(domains))
-			if useSNIEvasion {
+			if useSNIEvasion || customSNI != "" {
 				eligibleIdxs := make([]int, 0, len(domains))
-				eligibleDoms := make([]string, 0, len(domains))
+				eligibleHosts := make([]string, 0, len(domains))
 				for j, dom := range domains {
 					if !affinity.eligible(*m, dom) {
 						continue
 					}
 					probed[j] = true
 					eligibleIdxs = append(eligibleIdxs, j)
-					eligibleDoms = append(eligibleDoms, dom)
+					eligibleHosts = append(eligibleHosts, probeHostnameForPattern(dom, resolveDomains))
 				}
-				if len(eligibleDoms) > 0 && ctx.Err() == nil {
-					batchRes := netprobe.VerifyTLSBatchWithSNIEvasion(ctx, lim, m.IP, port, eligibleDoms, sniMode, timeout, nil)
+				if len(eligibleHosts) > 0 && ctx.Err() == nil {
+					modeForProbe := sniMode
+					if !useSNIEvasion {
+						modeForProbe = "real"
+					}
+					batchRes := netprobe.VerifyTLSBatchWithSNIEvasionCustom(ctx, lim, m.IP, port, eligibleHosts, modeForProbe, customSNI, timeout, nil)
 					for k, dIdx := range eligibleIdxs {
 						if k < len(batchRes) {
 							domResults[dIdx] = batchRes[k]
@@ -1088,14 +1142,15 @@ func (d *Daemon) verifyTLSBatchForDomains(
 						continue
 					}
 					probed[j] = true
+					probeHost := probeHostnameForPattern(dom, resolveDomains)
 					domWG.Add(1)
-					go func(dIdx int, domain string) {
+					go func(dIdx int, host string) {
 						defer domWG.Done()
 						if ctx.Err() != nil {
 							return
 						}
-						domResults[dIdx] = netprobe.VerifyTLS(ctx, lim, m.IP, port, domain, timeout, nil)
-					}(j, dom)
+						domResults[dIdx] = netprobe.VerifyTLS(ctx, lim, m.IP, port, host, timeout, nil)
+					}(j, probeHost)
 				}
 				domWG.Wait()
 			}
@@ -1108,6 +1163,9 @@ func (d *Daemon) verifyTLSBatchForDomains(
 				}
 				tr := domResults[j]
 				m.DomainTLSValid[dom] = tr.OK
+				if tr.HTTPStatus > 0 && (m.HTTPStatus == 0 || !tr.OK) {
+					m.HTTPStatus = tr.HTTPStatus
+				}
 				if tr.OK {
 					anyValid = true
 					if tr.LatencyMs > 0 && (bestTLSLatency == 0 || tr.LatencyMs < bestTLSLatency) {

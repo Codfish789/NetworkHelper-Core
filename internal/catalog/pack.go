@@ -118,6 +118,9 @@ func ParseCloudPack(raw []byte) (CloudPack, error) {
 		if len(pack.Rules[i].StaticIPs) > MaxStaticIPsPerRule {
 			return CloudPack{}, fmt.Errorf("rule[%d] defines %d staticIPs (limit %d)", i, len(pack.Rules[i].StaticIPs), MaxStaticIPsPerRule)
 		}
+		if len(pack.Rules[i].ExcludeDomains) > MaxDomainsPerRule {
+			return CloudPack{}, fmt.Errorf("rule[%d] defines %d excludeDomains (limit %d)", i, len(pack.Rules[i].ExcludeDomains), MaxDomainsPerRule)
+		}
 		normalizeRule(&pack.Rules[i])
 		if err := ValidateRule(pack.Rules[i]); err != nil {
 			return CloudPack{}, fmt.Errorf("rule[%d]: %w", i, err)

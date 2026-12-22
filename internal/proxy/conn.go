@@ -2,11 +2,12 @@ package proxy
 
 import (
 	"bufio"
-	"crypto/rand"
 	"io"
 	"net"
 	"sync"
 	"time"
+
+	"github.com/Codfish789/NetworkHelper-Core/internal/netguard"
 )
 
 const halfCloseDrainTimeout = 2 * time.Second
@@ -30,8 +31,16 @@ func bidirectionalCopy(a, b net.Conn) {
 	wg.Wait()
 }
 
-// fragmentingConn splits the very first outgoing Write (the TLS ClientHello record) into two
-// TCP writes at a randomized offset inside [5, 20] bytes to disrupt simple single-packet SNI DPI.
+// SplitTLSClientHelloAtSNI parses a single TLSPlaintext ClientHello record, locates the SNI
+// extension hostname byte range, and splits it into 2-3 valid TLSPlaintext records cutting
+// directly across the SNI hostname. Returns nil when hello is not a single splittable ClientHello.
+func SplitTLSClientHelloAtSNI(hello []byte) [][]byte {
+	return netguard.SplitTLSClientHelloAtSNI(hello)
+}
+
+// fragmentingConn splits the very first outgoing Write (the TLS ClientHello record) using
+// SNI-aware TLSPlaintext record + TCP segmentation with TCP_NODELAY (falling back safely to
+// multi-segment TCP splitting if the ClientHello is already partial/fragmented or has no SNI).
 type fragmentingConn struct {
 	net.Conn
 	mu   sync.Mutex
@@ -48,24 +57,7 @@ func (f *fragmentingConn) Write(p []byte) (int, error) {
 	if alreadyDone || len(p) <= 6 {
 		return f.Conn.Write(p)
 	}
-	if tc, ok := f.Conn.(interface{ SetNoDelay(bool) error }); ok {
-		_ = tc.SetNoDelay(true)
-	}
-	var rb [1]byte
-	_, _ = rand.Read(rb[:])
-	split := 5 + int(rb[0])%16 // [5, 20]
-	if split >= len(p) {
-		split = len(p) / 2
-	}
-	if split < 1 {
-		split = 1
-	}
-	n1, err := f.Conn.Write(p[:split])
-	if err != nil || n1 < split {
-		return n1, err
-	}
-	n2, err := f.Conn.Write(p[split:])
-	return n1 + n2, err
+	return netguard.WriteFragmentedClientHello(f.Conn, p)
 }
 
 // singleConnListener hands a single accepted net.Conn to an http.Server (used for ALPN h2).
@@ -215,6 +207,13 @@ func (i *idleConn) Write(p []byte) (int, error) {
 func (i *idleConn) CloseWrite() error {
 	if cw, ok := i.Conn.(interface{ CloseWrite() error }); ok {
 		return cw.CloseWrite()
+	}
+	return nil
+}
+
+func (i *idleConn) SetNoDelay(noDelay bool) error {
+	if tc, ok := i.Conn.(interface{ SetNoDelay(bool) error }); ok {
+		return tc.SetNoDelay(noDelay)
 	}
 	return nil
 }

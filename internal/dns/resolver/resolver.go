@@ -61,6 +61,7 @@ var (
 type Result struct {
 	Domain         string
 	IPs            []string
+	TTL            time.Duration
 	SystemFallback bool
 	Stats          []v1.ResolverNodeResult
 	FromCache      bool
@@ -69,6 +70,7 @@ type Result struct {
 type cacheEntry struct {
 	result    Result
 	nxdomain  bool
+	storedAt  time.Time
 	expiresAt time.Time
 }
 
@@ -332,6 +334,13 @@ func (c *Cascade) Resolve(ctx context.Context, domain string) (Result, error) {
 	if ent, ok := c.cache[domain]; ok && time.Now().Before(ent.expiresAt) {
 		res := cloneResult(ent.result)
 		res.FromCache = true
+		if res.TTL > 0 && !ent.storedAt.IsZero() {
+			rem := res.TTL - time.Since(ent.storedAt)
+			if rem < time.Second {
+				rem = time.Second
+			}
+			res.TTL = rem
+		}
 		isNX := ent.nxdomain
 		c.mu.Unlock()
 		if isNX {
@@ -416,6 +425,7 @@ func (c *Cascade) putCacheLocked(domain string, res Result, ttl time.Duration, n
 	c.cache[domain] = cacheEntry{
 		result:    cloneResult(res),
 		nxdomain:  nxdomain,
+		storedAt:  now,
 		expiresAt: now.Add(clampTTL(ttl)),
 	}
 }
@@ -495,7 +505,7 @@ func (c *Cascade) resolveUncached(ctx context.Context, domain string) (Result, t
 		ips, stats, ttl, allNX := c.queryTier(ctx, encrypted, domain)
 		allStats = append(allStats, stats...)
 		if len(ips) > 0 {
-			return Result{Domain: domain, IPs: ips, Stats: allStats}, ttl, false, nil
+			return Result{Domain: domain, IPs: ips, TTL: ttl, Stats: allStats}, ttl, false, nil
 		}
 		unanimousNX = allNX
 	}
@@ -504,7 +514,7 @@ func (c *Cascade) resolveUncached(ctx context.Context, domain string) (Result, t
 		ips, stats, ttl, allNX := c.queryTier(ctx, plaintext, domain)
 		allStats = append(allStats, stats...)
 		if len(ips) > 0 {
-			return Result{Domain: domain, IPs: ips, Stats: allStats}, ttl, false, nil
+			return Result{Domain: domain, IPs: ips, TTL: ttl, Stats: allStats}, ttl, false, nil
 		}
 		if !anyTierChecked {
 			anyTierChecked = true
@@ -530,7 +540,7 @@ func (c *Cascade) resolveUncached(ctx context.Context, domain string) (Result, t
 		}
 		allStats = append(allStats, stat)
 		if len(ips) > 0 {
-			return Result{Domain: domain, IPs: ips, SystemFallback: true, Stats: allStats}, ttl, false, nil
+			return Result{Domain: domain, IPs: ips, TTL: ttl, SystemFallback: true, Stats: allStats}, ttl, false, nil
 		}
 		if err != nil {
 			var dnsErr *net.DNSError
@@ -1128,4 +1138,341 @@ func cloneResult(r Result) Result {
 	r.IPs = append([]string(nil), r.IPs...)
 	r.Stats = append([]v1.ResolverNodeResult(nil), r.Stats...)
 	return r
+}
+
+// ForwardRaw forwards an arbitrary RFC 1035 DNS wire query (e.g. CNAME, TXT, SRV, MX, PTR,
+// NS, SOA, CAA, HTTPS, SVCB) through the configured encrypted (DoH/DoT) and plaintext (UDP/TCP)
+// upstream tiers, swapping transaction IDs safely and restoring the client's original TxID.
+func (c *Cascade) ForwardRaw(ctx context.Context, rawQuery []byte) ([]byte, error) {
+	if c == nil {
+		return nil, errResolverClosed
+	}
+	if len(rawQuery) < 12 || len(rawQuery) > maxDNSBodySize {
+		return nil, fmt.Errorf("%w: query size %d out of bounds", wire.ErrMalformedPacket, len(rawQuery))
+	}
+	q, err := wire.ParseQuery(rawQuery)
+	if err != nil {
+		return nil, err
+	}
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, errResolverClosed
+	}
+	c.mu.Unlock()
+
+	var encrypted, plaintext []v1.ResolverConfig
+	for _, r := range c.resolvers {
+		if !isResolverEnabled(r) {
+			continue
+		}
+		switch strings.ToLower(r.Type) {
+		case "doh", "dot":
+			encrypted = append(encrypted, r)
+		case "udp":
+			plaintext = append(plaintext, r)
+		}
+	}
+	if len(encrypted) == 0 && len(plaintext) == 0 {
+		return nil, fmt.Errorf("no upstream DNS resolvers configured for raw forwarding")
+	}
+
+	upTxID, err := randomTxID()
+	if err != nil {
+		return nil, err
+	}
+	outQuery := append([]byte(nil), rawQuery...)
+	binary.BigEndian.PutUint16(outQuery[0:2], upTxID)
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stopClose := context.AfterFunc(c.closeCtx, cancel)
+	defer stopClose()
+
+	var (
+		fallbackResp []byte
+		lastErr      error
+	)
+	for _, tier := range [][]v1.ResolverConfig{encrypted, plaintext} {
+		if len(tier) == 0 {
+			continue
+		}
+		resp, rcode, terr := c.forwardTierRaw(runCtx, tier, outQuery, upTxID)
+		if terr == nil && len(resp) >= 12 {
+			if rcode == wire.RCodeNoError || rcode == wire.RCodeNXDomain {
+				out := append([]byte(nil), resp...)
+				binary.BigEndian.PutUint16(out[0:2], q.TxID)
+				return out, nil
+			}
+			if fallbackResp == nil {
+				fallbackResp = resp
+			}
+		} else if terr != nil {
+			lastErr = terr
+		}
+	}
+	if len(fallbackResp) >= 12 {
+		out := append([]byte(nil), fallbackResp...)
+		binary.BigEndian.PutUint16(out[0:2], q.TxID)
+		return out, nil
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, fmt.Errorf("upstream raw DNS forward failed")
+}
+
+func (c *Cascade) forwardTierRaw(ctx context.Context, nodes []v1.ResolverConfig, pkt []byte, expectedTxID uint16) ([]byte, uint8, error) {
+	tierCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	type rawOut struct {
+		resp  []byte
+		rcode uint8
+		err   error
+	}
+	ch := make(chan rawOut, len(nodes))
+	for _, n := range nodes {
+		go func(node v1.ResolverConfig) {
+			select {
+			case c.sem <- struct{}{}:
+				defer func() { <-c.sem }()
+			case <-tierCtx.Done():
+				return
+			}
+			resp, rcode, err := c.forwardNodeRaw(tierCtx, node, pkt, expectedTxID)
+			select {
+			case ch <- rawOut{resp: resp, rcode: rcode, err: err}:
+			case <-tierCtx.Done():
+			}
+		}(n)
+	}
+
+	var (
+		fallbackResp  []byte
+		fallbackRCode uint8
+		lastErr       error
+	)
+	for i := 0; i < len(nodes); i++ {
+		select {
+		case out := <-ch:
+			if out.err != nil {
+				lastErr = out.err
+				continue
+			}
+			if out.rcode == wire.RCodeNoError || out.rcode == wire.RCodeNXDomain {
+				cancel()
+				return out.resp, out.rcode, nil
+			}
+			if fallbackResp == nil {
+				fallbackResp = out.resp
+				fallbackRCode = out.rcode
+			}
+		case <-ctx.Done():
+			cancel()
+			if fallbackResp != nil {
+				return fallbackResp, fallbackRCode, nil
+			}
+			return nil, 0, ctx.Err()
+		}
+	}
+	if fallbackResp != nil {
+		return fallbackResp, fallbackRCode, nil
+	}
+	if lastErr != nil {
+		return nil, 0, lastErr
+	}
+	return nil, 0, fmt.Errorf("no upstream resolver answered raw DNS query")
+}
+
+func (c *Cascade) forwardNodeRaw(ctx context.Context, node v1.ResolverConfig, pkt []byte, expectedTxID uint16) ([]byte, uint8, error) {
+	qctx, cancel := context.WithTimeout(ctx, c.nodeTimeout)
+	defer cancel()
+	switch strings.ToLower(node.Type) {
+	case "doh":
+		return c.forwardRawDoH(qctx, node.Address, pkt, expectedTxID)
+	case "dot":
+		return c.forwardRawDoT(qctx, node.Address, node.ServerName, pkt, expectedTxID)
+	case "udp":
+		return c.forwardRawUDP(qctx, node.Address, pkt, expectedTxID)
+	default:
+		return nil, 0, fmt.Errorf("unsupported raw forward resolver type %q", node.Type)
+	}
+}
+
+func validateRawDNSResponse(raw []byte, expectedTxID uint16) (uint8, bool, error) {
+	if len(raw) < 12 {
+		return 0, false, fmt.Errorf("%w: length %d < 12", wire.ErrMalformedPacket, len(raw))
+	}
+	if txID := binary.BigEndian.Uint16(raw[0:2]); txID != expectedTxID {
+		return 0, false, fmt.Errorf("%w: got %d want %d", wire.ErrTxIDMismatch, txID, expectedTxID)
+	}
+	flags := binary.BigEndian.Uint16(raw[2:4])
+	if flags&0x8000 == 0 {
+		return 0, false, wire.ErrNotResponse
+	}
+	return uint8(flags & 0x000F), flags&0x0200 != 0, nil
+}
+
+func (c *Cascade) forwardRawDoH(ctx context.Context, endpoint string, pkt []byte, expectedTxID uint16) ([]byte, uint8, error) {
+	if !c.customHTTP {
+		if _, err := c.policy.ValidateOutboundURL(endpoint, c.policy.AllowLoopback); err != nil {
+			return nil, 0, fmt.Errorf("blocked DoH endpoint %q: %w", endpoint, err)
+		}
+	}
+	req, err := http.NewRequestWithContext(stripContextValues(ctx), http.MethodPost, endpoint, bytes.NewReader(pkt))
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("Content-Type", "application/dns-message")
+	req.Header.Set("Accept", "application/dns-message")
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, 0, fmt.Errorf("DoH HTTP %d", resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxDNSBodySize+1))
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(raw) > maxDNSBodySize {
+		return nil, 0, fmt.Errorf("DoH response exceeds %d byte cap", maxDNSBodySize)
+	}
+	rcode, _, err := validateRawDNSResponse(raw, expectedTxID)
+	if err != nil {
+		return nil, 0, err
+	}
+	return raw, rcode, nil
+}
+
+func (c *Cascade) forwardRawDoT(ctx context.Context, addr, serverName string, pkt []byte, expectedTxID uint16) ([]byte, uint8, error) {
+	addr = ensureHostPort(addr, "853")
+	host, _, _ := net.SplitHostPort(addr)
+	if serverName == "" {
+		serverName = host
+	}
+	poolKey := addr + "|" + strings.ToLower(serverName)
+
+	if reused := c.getDoTConn(poolKey); reused != nil {
+		unbind := bindConnToContext(ctx, reused)
+		raw, rcode, rerr := exchangeStreamRawDNS(reused, pkt, expectedTxID)
+		unbind()
+		if rerr == nil {
+			c.putDoTConn(poolKey, reused)
+			return raw, rcode, nil
+		}
+		_ = reused.Close()
+		if ctx.Err() != nil {
+			return nil, 0, ctx.Err()
+		}
+	}
+
+	var tlsCfg *tls.Config
+	if c.dotTLSConfig != nil {
+		tlsCfg = c.dotTLSConfig.Clone()
+		if tlsCfg.ServerName == "" {
+			tlsCfg.ServerName = serverName
+		}
+	} else {
+		tlsCfg = &tls.Config{ServerName: serverName, MinVersion: tls.VersionTLS12}
+	}
+	rawConn, err := c.dialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil, 0, err
+	}
+	tlsConn := tls.Client(rawConn, tlsCfg)
+	unbind := bindConnToContext(ctx, tlsConn)
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		unbind()
+		_ = tlsConn.Close()
+		if ctx.Err() != nil {
+			return nil, 0, ctx.Err()
+		}
+		return nil, 0, err
+	}
+	raw, rcode, err := exchangeStreamRawDNS(tlsConn, pkt, expectedTxID)
+	unbind()
+	if err != nil {
+		_ = tlsConn.Close()
+		if ctx.Err() != nil {
+			return nil, 0, ctx.Err()
+		}
+		return nil, 0, err
+	}
+	c.putDoTConn(poolKey, tlsConn)
+	return raw, rcode, nil
+}
+
+func (c *Cascade) forwardRawUDP(ctx context.Context, addr string, pkt []byte, expectedTxID uint16) ([]byte, uint8, error) {
+	addr = ensureHostPort(addr, "53")
+	conn, err := c.dialContext(ctx, "udp", addr)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer conn.Close()
+	unbind := bindConnToContext(ctx, conn)
+	defer unbind()
+	if _, err := conn.Write(pkt); err != nil {
+		if ctx.Err() != nil {
+			return nil, 0, ctx.Err()
+		}
+		return nil, 0, err
+	}
+	buf := make([]byte, 4096)
+	n, err := conn.Read(buf)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, 0, ctx.Err()
+		}
+		return nil, 0, err
+	}
+	raw := append([]byte(nil), buf[:n]...)
+	rcode, truncated, err := validateRawDNSResponse(raw, expectedTxID)
+	if err != nil {
+		return nil, 0, err
+	}
+	if truncated {
+		tcpConn, terr := c.dialContext(ctx, "tcp", addr)
+		if terr != nil {
+			if ctx.Err() != nil {
+				return nil, 0, ctx.Err()
+			}
+			return nil, 0, fmt.Errorf("DNS TCP fallback after truncated UDP response failed: %w", terr)
+		}
+		defer tcpConn.Close()
+		unbindTCP := bindConnToContext(ctx, tcpConn)
+		defer unbindTCP()
+		return exchangeStreamRawDNS(tcpConn, pkt, expectedTxID)
+	}
+	return raw, rcode, nil
+}
+
+func exchangeStreamRawDNS(conn net.Conn, pkt []byte, expectedTxID uint16) ([]byte, uint8, error) {
+	framed := make([]byte, 2+len(pkt))
+	binary.BigEndian.PutUint16(framed[0:2], uint16(len(pkt)))
+	copy(framed[2:], pkt)
+	if _, err := conn.Write(framed); err != nil {
+		return nil, 0, err
+	}
+	var lenBuf [2]byte
+	if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
+		return nil, 0, err
+	}
+	respLen := int(binary.BigEndian.Uint16(lenBuf[:]))
+	if respLen == 0 || respLen > maxDNSBodySize {
+		return nil, 0, fmt.Errorf("invalid DNS stream response length %d", respLen)
+	}
+	raw := make([]byte, respLen)
+	if _, err := io.ReadFull(conn, raw); err != nil {
+		return nil, 0, err
+	}
+	rcode, _, err := validateRawDNSResponse(raw, expectedTxID)
+	if err != nil {
+		return nil, 0, err
+	}
+	return raw, rcode, nil
 }

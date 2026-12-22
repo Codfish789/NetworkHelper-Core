@@ -64,6 +64,69 @@ func (s *Server) handleHTTPS(gen *proxyGeneration, client net.Conn) {
 		return
 	}
 
+	effSNIMode, _, _ := s.effectiveSNIModeForHost(gen, sni)
+	if effSNIMode == "passthrough" {
+		// Zero-MITM fragmenting passthrough: bypass local TLS termination & CA signing entirely,
+		// dial the optimized upstream IP, fragment the peeked ClientHello across the SNI hostname,
+		// and transparently relay encrypted TLS bytes end-to-end.
+		s.httpsRequests.Add(1)
+		s.tunneledConns.Add(1)
+		upConn, upIP, err := s.dialUpstreamTCPWithGen(gen, gen.ctx, sni, s.targetHTTPSPort(sni), nil)
+		if err != nil {
+			s.setLastError(fmt.Sprintf("passthrough %s failed: %v", sni, err))
+			s.emitLog("warn", fmt.Sprintf("HTTPS passthrough dial failed for %s", sni), map[string]any{
+				"host":       sni,
+				"sniMode":    "passthrough",
+				"outcome":    "passthrough_dial_failed",
+				"durationMs": time.Since(start).Milliseconds(),
+				"error":      err.Error(),
+			})
+			return
+		}
+		trackedUp, closeUp := s.trackUpstream(gen, upConn)
+		defer closeUp()
+		gen.setLastHostIP(sni, upIP)
+
+		fragUp := &fragmentingConn{Conn: trackedUp}
+		_ = trackedUp.SetWriteDeadline(time.Now().Add(upstreamTLSHandshakeTimeout))
+		_, werr := fragUp.Write(replay)
+		_ = trackedUp.SetWriteDeadline(time.Time{})
+		if werr != nil {
+			gen.markIPUnhealthy(upIP, unhealthyIPCooldown)
+			s.setLastError(fmt.Sprintf("passthrough write ClientHello %s failed: %v", sni, werr))
+			s.emitLog("warn", fmt.Sprintf("HTTPS passthrough ClientHello write failed for %s", sni), map[string]any{
+				"host":       sni,
+				"upstream":   upIP,
+				"sniMode":    "passthrough",
+				"outcome":    "passthrough_write_failed",
+				"durationMs": time.Since(start).Milliseconds(),
+				"error":      werr.Error(),
+			})
+			return
+		}
+
+		bidirectionalCopy(client, trackedUp)
+		s.emitLog("debug", fmt.Sprintf("HTTPS fragmenting passthrough completed for %s", sni), map[string]any{
+			"host":       sni,
+			"upstream":   upIP,
+			"sniMode":    "passthrough",
+			"outcome":    "passthrough_fragmented",
+			"durationMs": time.Since(start).Milliseconds(),
+		})
+		return
+	}
+
+	if gen.leafCache == nil {
+		s.setLastError(fmt.Sprintf("local CA not initialized for MITM host %s", sni))
+		s.emitLog("warn", fmt.Sprintf("Local CA unavailable for MITM host %s", sni), map[string]any{
+			"host":       sni,
+			"sniMode":    effSNIMode,
+			"outcome":    "ca_unavailable",
+			"durationMs": time.Since(start).Milliseconds(),
+		})
+		return
+	}
+
 	tlsConn := tls.Server(wrapped, &tls.Config{
 		MinVersion: tls.VersionTLS12,
 		NextProtos: []string{"h2", "http/1.1"},
@@ -199,6 +262,56 @@ func shouldEvictUpstream(err error, clientBodyFailed bool) bool {
 	return true
 }
 
+func isRetryableUpstreamTransportErr(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "http2: client connection lost") ||
+		strings.Contains(low, "http2: server sent goaway") ||
+		strings.Contains(low, "refused_stream") ||
+		strings.Contains(low, "use of closed network connection") ||
+		strings.Contains(low, "connection reset by peer") ||
+		strings.Contains(low, "forcibly closed") ||
+		strings.Contains(low, "broken pipe")
+}
+
+func canRetrySafeRequest(r *http.Request, bodyTrack *clientBodyTracker, err error) bool {
+	if r == nil || !isRetryableUpstreamTransportErr(err) {
+		return false
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	if r.ContentLength != 0 || len(r.TransferEncoding) > 0 {
+		return false
+	}
+	if bodyTrack != nil && bodyTrack.failed.Load() {
+		return false
+	}
+	return true
+}
+
+func cloneSafeRetryRequest(r *http.Request, ctx context.Context, scheme, host string) *http.Request {
+	outReq := r.Clone(ctx)
+	outReq.RequestURI = ""
+	outReq.URL.Scheme = scheme
+	outReq.URL.Host = host
+	outReq.URL.Opaque = ""
+	outReq.URL.User = nil
+	if r.Host != "" {
+		outReq.Host = r.Host
+	}
+	stripHopByHopHeaders(outReq.Header)
+	outReq.Header.Del("Expect")
+	outReq.Body = http.NoBody
+	outReq.ContentLength = 0
+	return outReq
+}
+
 func (s *Server) serveHTTP2OverConn(gen *proxyGeneration, tlsConn *tls.Conn, tlsSNI string) {
 	var protos http.Protocols
 	protos.SetHTTP2(true)
@@ -270,24 +383,46 @@ func (s *Server) serveHTTP2Request(gen *proxyGeneration, tlsSNI string, w http.R
 	resp, err := tr.RoundTrip(outReq)
 	if err != nil {
 		failedIP := tracker.get()
-		if shouldEvictUpstream(err, bodyTrack != nil && bodyTrack.failed.Load()) {
-			s.evictTransport(gen, host, "https", failedIP)
+		evicted := shouldEvictUpstream(err, bodyTrack != nil && bodyTrack.failed.Load())
+		if evicted {
+			s.evictTransport(gen, host, "https", failedIP, tr)
 		}
-		if !errors.Is(err, context.Canceled) {
-			s.setLastError(fmt.Sprintf("upstream https %s: %v", host, err))
-			s.emitLog("warn", fmt.Sprintf("Upstream https request failed for %s", host), map[string]any{
-				"host":       host,
-				"scheme":     "https",
-				"proto":      "h2",
-				"upstream":   failedIP,
-				"sniMode":    gen.sniMode,
-				"outcome":    "upstream_error",
-				"durationMs": time.Since(reqStart).Milliseconds(),
-				"error":      err.Error(),
-			})
+		if evicted && r.Context().Err() == nil && canRetrySafeRequest(r, bodyTrack, err) {
+			retryCtx, retryTracker := attachUpstreamTrace(r.Context())
+			retryReq := cloneSafeRetryRequest(r, retryCtx, "https", host)
+			retryTr := s.transportForHost(gen, host, "https")
+			retryResp, retryErr := retryTr.RoundTrip(retryReq)
+			if retryErr == nil {
+				resp, err = retryResp, nil
+				tracker = retryTracker
+			} else {
+				retryFailedIP := retryTracker.get()
+				if shouldEvictUpstream(retryErr, false) {
+					s.evictTransport(gen, host, "https", retryFailedIP, retryTr)
+				}
+				err = retryErr
+				if retryFailedIP != "" {
+					failedIP = retryFailedIP
+				}
+			}
 		}
-		w.WriteHeader(http.StatusBadGateway)
-		return
+		if err != nil {
+			if !errors.Is(err, context.Canceled) {
+				s.setLastError(fmt.Sprintf("upstream https %s: %v", host, err))
+				s.emitLog("warn", fmt.Sprintf("Upstream https request failed for %s", host), map[string]any{
+					"host":       host,
+					"scheme":     "https",
+					"proto":      "h2",
+					"upstream":   failedIP,
+					"sniMode":    gen.sniMode,
+					"outcome":    "upstream_error",
+					"durationMs": time.Since(reqStart).Milliseconds(),
+					"error":      err.Error(),
+				})
+			}
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
 	}
 	defer resp.Body.Close()
 
@@ -461,25 +596,47 @@ func (s *Server) serveHTTP1OverConn(gen *proxyGeneration, conn net.Conn, br *buf
 		reqStart := time.Now()
 		resp, err := tr.RoundTrip(outReq)
 		if err != nil {
-			reqCancel()
 			failedIP := tracker.get()
-			if shouldEvictUpstream(err, bodyTrack != nil && bodyTrack.failed.Load()) {
-				s.evictTransport(gen, host, scheme, failedIP)
+			evicted := shouldEvictUpstream(err, bodyTrack != nil && bodyTrack.failed.Load())
+			if evicted {
+				s.evictTransport(gen, host, scheme, failedIP, tr)
 			}
-			if !errors.Is(err, context.Canceled) {
-				s.setLastError(fmt.Sprintf("upstream %s %s: %v", scheme, host, err))
-				s.emitLog("warn", fmt.Sprintf("Upstream %s request failed for %s", scheme, host), map[string]any{
-					"host":       host,
-					"scheme":     scheme,
-					"upstream":   failedIP,
-					"sniMode":    gen.sniMode,
-					"outcome":    "upstream_error",
-					"durationMs": time.Since(reqStart).Milliseconds(),
-					"error":      err.Error(),
-				})
+			if evicted && reqCtx.Err() == nil && canRetrySafeRequest(req, bodyTrack, err) {
+				retryCtx, retryTracker := attachUpstreamTrace(reqCtx)
+				retryReq := cloneSafeRetryRequest(req, retryCtx, scheme, host)
+				retryTr := s.transportForHost(gen, host, scheme)
+				retryResp, retryErr := retryTr.RoundTrip(retryReq)
+				if retryErr == nil {
+					resp, err = retryResp, nil
+					tracker = retryTracker
+				} else {
+					retryFailedIP := retryTracker.get()
+					if shouldEvictUpstream(retryErr, false) {
+						s.evictTransport(gen, host, scheme, retryFailedIP, retryTr)
+					}
+					err = retryErr
+					if retryFailedIP != "" {
+						failedIP = retryFailedIP
+					}
+				}
 			}
-			_, _ = io.WriteString(conn, "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
-			return
+			if err != nil {
+				reqCancel()
+				if !errors.Is(err, context.Canceled) {
+					s.setLastError(fmt.Sprintf("upstream %s %s: %v", scheme, host, err))
+					s.emitLog("warn", fmt.Sprintf("Upstream %s request failed for %s", scheme, host), map[string]any{
+						"host":       host,
+						"scheme":     scheme,
+						"upstream":   failedIP,
+						"sniMode":    gen.sniMode,
+						"outcome":    "upstream_error",
+						"durationMs": time.Since(reqStart).Milliseconds(),
+						"error":      err.Error(),
+					})
+				}
+				_, _ = io.WriteString(conn, "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+				return
+			}
 		}
 
 		upstreamIP := tracker.get()

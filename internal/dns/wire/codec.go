@@ -10,9 +10,18 @@ import (
 
 const (
 	TypeA             uint16 = 1
+	TypeNS            uint16 = 2
 	TypeCNAME         uint16 = 5
+	TypeSOA           uint16 = 6
+	TypePTR           uint16 = 12
+	TypeMX            uint16 = 15
+	TypeTXT           uint16 = 16
 	TypeAAAA          uint16 = 28
+	TypeSRV           uint16 = 33
 	TypeOPT           uint16 = 41
+	TypeSVCB          uint16 = 64
+	TypeHTTPS         uint16 = 65
+	TypeCAA           uint16 = 257
 	ClassIN           uint16 = 1
 	EDNS0PayloadSize  uint16 = 1232
 	RCodeNoError      uint8  = 0

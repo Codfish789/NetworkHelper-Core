@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: NetworkHelper-Core Control API
-  version: "1.5.4"
+  version: "1.6.0"
   description: >
     Canonical machine-readable Control API v1 contract for NetworkHelper-Core.
     All clients (NetworkHelper-Desktop, NetworkHelper-TUI, and CLI/automation tooling)
@@ -94,6 +94,15 @@ components:
         port: { type: integer, minimum: 0, maximum: 65535 }
         probeUrl: { type: string }
         forceCloudflare: { type: boolean }
+        sniMode: { type: string, enum: [auto, real, random, empty, fragment, passthrough] }
+        mode: { type: string, enum: [hosts_optimize, sni_guard, combined] }
+        preferFamily: { type: string, enum: [auto, dual, ipv4, ipv6, ipv4_only, ipv6_only] }
+        tlsCheck: { type: boolean }
+        cdnProvider: { type: string, enum: [cloudflare, fastly, cloudfront, akamai, gcore, bunny] }
+        customSni: { type: string }
+        excludeDomains:
+          type: array
+          items: { type: string }
         note: { type: string }
         subscriptionId: { type: string }
         builtin: { type: boolean }
@@ -250,7 +259,7 @@ components:
         proxyEnabled: { type: boolean }
         proxyListen: { type: string }
         proxyHttpListen: { type: string }
-        proxySniMode: { type: string, enum: [auto, real, random, empty, fragment] }
+        proxySniMode: { type: string, enum: [auto, real, random, empty, fragment, passthrough] }
         proxyAllowAll: { type: boolean }
         proxyAllowedDomains: { type: array, items: { type: string } }
         controlAllowedOrigins: { type: array, items: { type: string } }
@@ -351,6 +360,49 @@ components:
         ed25519PublicKey: { type: string }
         signature: { type: string }
         allowOverwrite: { type: boolean }
+    DomainDiagnoseRequest:
+      type: object
+      additionalProperties: false
+      required: [domain]
+      properties:
+        domain: { type: string }
+        fresh: { type: boolean }
+    DomainStrategyCheck:
+      type: object
+      required: [strategy, ok]
+      properties:
+        strategy: { type: string, enum: [real, random, empty, fragment, passthrough] }
+        ok: { type: boolean }
+        latencyMs: { type: number }
+        errorKind: { type: string }
+        error: { type: string }
+    DomainDiagnoseReport:
+      type: object
+      required: [domain, effectiveMode, effectiveSniMode, resolvedIps, strategies, verdict, summary, durationMs]
+      properties:
+        domain: { type: string }
+        matchedRuleId: { type: string }
+        matchedRuleName: { type: string }
+        effectiveMode: { type: string }
+        effectiveSniMode: { type: string }
+        hostsMappedIp: { type: string }
+        resolvedIps:
+          type: array
+          items: { type: string }
+        selectedIp: { type: string }
+        tcpLatencyMs: { type: number }
+        strategies:
+          type: array
+          items: { $ref: "#/components/schemas/DomainStrategyCheck" }
+        httpStatus: { type: integer }
+        verdict:
+          type: string
+          enum: [healthy, sni_blocked, dns_failed, tcp_unreachable, http_error, no_candidate]
+        recommendedAction:
+          type: string
+          enum: [none, enable_sni_guard, use_passthrough, use_fragment, refresh_cdn_pool, check_network]
+        summary: { type: string }
+        durationMs: { type: integer, format: int64 }
     RulesResponse:
       type: object
       required: [version, rules, groups]
@@ -959,6 +1011,22 @@ paths:
           schema: { type: string }
       responses:
         "200": { description: DoctorReport }
+  /api/v1/diagnostics/domain:
+    post:
+      summary: Execute bounded end-to-end single-domain DNS, TCP, and SNI strategy diagnostics
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/DomainDiagnoseRequest" }
+      responses:
+        "200":
+          description: DomainDiagnoseReport
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DomainDiagnoseReport" }
+        "400": { description: Invalid or non-public domain rejected (VALIDATION_FAILED) }
+        "429": { description: Rate limited }
   /api/v1/logs:
     get:
       summary: Query recent structured daemon logs with level, severity threshold, component, and search filters

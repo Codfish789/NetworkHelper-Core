@@ -3,9 +3,15 @@ package runtime
 import (
 	"context"
 	"fmt"
+	"net"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/Codfish789/NetworkHelper-Core/internal/catalog"
+	"github.com/Codfish789/NetworkHelper-Core/internal/config"
+	"github.com/Codfish789/NetworkHelper-Core/internal/netguard"
+	"github.com/Codfish789/NetworkHelper-Core/internal/netprobe"
 	"github.com/Codfish789/NetworkHelper-Core/internal/redact"
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
 )
@@ -213,4 +219,313 @@ func (d *Daemon) RenderMetrics(ctx context.Context) string {
 		d.auditLog.WriteErrors(),
 		logSt.TotalLogged,
 	)
+}
+
+const (
+	diagnoseMaxTimeout       = 8 * time.Second
+	diagnoseDNSTimeout       = 2500 * time.Millisecond
+	diagnoseTCPTimeout       = 1800 * time.Millisecond
+	diagnoseStrategyTimeout  = 3000 * time.Millisecond
+	diagnoseMaxTCPCandidates = 4
+)
+
+var diagnoseStrategyOrder = []string{"real", "random", "empty", "fragment", "passthrough"}
+
+// DiagnoseDomain executes a bounded (~8s max) end-to-end single-domain diagnostic:
+// rule matching, hosts state inspection, DNS resolution, TCP reachability, and concurrent
+// SNI evasion strategy probing (real, random, empty, fragment, passthrough).
+func (d *Daemon) DiagnoseDomain(ctx context.Context, req v1.DomainDiagnoseRequest) (v1.DomainDiagnoseReport, error) {
+	dom := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(req.Domain)), ".")
+	if dom == "" || net.ParseIP(dom) != nil {
+		return v1.DomainDiagnoseReport{}, v1.NewAPIError(v1.ErrCodeValidationFailed, fmt.Sprintf("invalid domain %q: expected a public DNS hostname", req.Domain), false, nil)
+	}
+	if err := catalog.ValidateExactDomain(dom); err != nil {
+		return v1.DomainDiagnoseReport{}, v1.NewAPIError(v1.ErrCodeValidationFailed, fmt.Sprintf("invalid domain %q: %v", req.Domain, err), false, nil)
+	}
+
+	start := time.Now()
+	diagCtx, cancel := context.WithTimeout(ctx, diagnoseMaxTimeout)
+	defer cancel()
+
+	cfg, _ := d.cfgStore.Snapshot()
+	rules, _, _ := d.ruleStore.Snapshot()
+	hStatus := d.hostsMgr.Inspect(cfg.Hosts)
+
+	report := v1.DomainDiagnoseReport{
+		Domain:           dom,
+		EffectiveMode:    config.EffectiveMode(cfg.Modes),
+		EffectiveSNIMode: strings.ToLower(strings.TrimSpace(cfg.Proxy.SNIMode)),
+		ResolvedIPs:      []string{},
+		Strategies:       []v1.DomainStrategyCheck{},
+	}
+	if report.EffectiveSNIMode == "" {
+		report.EffectiveSNIMode = "auto"
+	}
+
+	port := 443
+	customSNI := ""
+	matchedRule, _, hasRule := findMatchingRule(rules, dom)
+	if hasRule {
+		report.MatchedRuleID = matchedRule.ID
+		report.MatchedRuleName = matchedRule.Name
+		report.EffectiveMode = effectiveRuleMode(matchedRule, cfg)
+		report.EffectiveSNIMode = effectiveRuleSNIMode(matchedRule, cfg)
+		port = catalog.EffectivePort(matchedRule)
+		customSNI = effectiveRuleCustomSNI(matchedRule)
+	}
+	if d.healthUpstreamPort > 0 {
+		port = d.healthUpstreamPort
+	}
+
+	for _, ent := range hStatus.Entries {
+		if strings.EqualFold(strings.TrimSuffix(strings.TrimSpace(ent.Domain), "."), dom) {
+			report.HostsMappedIP = ent.IP
+			break
+		}
+	}
+
+	// 1. Resolve candidate IPs (bounded sub-timeout).
+	seenIP := make(map[string]bool)
+	var candidateIPs []string
+	addIP := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
+		}
+		var norm string
+		if pub, ok := netguard.ParseRoutablePublicIP(raw); ok {
+			norm = pub
+		} else if d.diagnoseAllowLoopback {
+			if parsed := net.ParseIP(raw); parsed != nil && parsed.IsLoopback() {
+				norm = parsed.String()
+			}
+		}
+		if norm == "" || seenIP[norm] {
+			return
+		}
+		seenIP[norm] = true
+		candidateIPs = append(candidateIPs, norm)
+	}
+
+	dnsCtx, dnsCancel := context.WithTimeout(diagCtx, diagnoseDNSTimeout)
+	var dnsErr error
+	if d.diagnoseResolveFn != nil {
+		ips, err := d.diagnoseResolveFn(dnsCtx, dom, req.Fresh)
+		dnsErr = err
+		for _, ip := range ips {
+			addIP(ip)
+		}
+	} else if cas := d.currentResolver(); cas != nil {
+		if req.Fresh {
+			if res, err := cas.ResolveFresh(dnsCtx, dom); err == nil {
+				for _, ip := range res.IPs {
+					addIP(ip)
+				}
+			} else {
+				dnsErr = err
+			}
+		} else {
+			if res, err := cas.Resolve(dnsCtx, dom); err == nil {
+				for _, ip := range res.IPs {
+					addIP(ip)
+				}
+			} else {
+				dnsErr = err
+			}
+		}
+	}
+	dnsCancel()
+
+	// Supplement with matched rule static IPs if DNS yielded none.
+	if len(candidateIPs) == 0 && hasRule {
+		for _, sip := range matchedRule.StaticIPs {
+			addIP(sip)
+		}
+	}
+	report.ResolvedIPs = candidateIPs
+
+	if len(candidateIPs) == 0 {
+		if dnsErr != nil {
+			report.Verdict = "dns_failed"
+			report.RecommendedAction = "check_network"
+			report.Summary = fmt.Sprintf("DNS resolution failed for %s: %s", dom, scrubTextSecrets(dnsErr.Error()))
+		} else {
+			report.Verdict = "no_candidate"
+			report.RecommendedAction = "check_network"
+			report.Summary = fmt.Sprintf("No routable public IP addresses resolved for %s", dom)
+		}
+		report.DurationMs = time.Since(start).Milliseconds()
+		return report, nil
+	}
+
+	// 2. TCP probe top candidate IPs concurrently to select fastest reachable edge IP.
+	probeList := candidateIPs
+	if len(probeList) > diagnoseMaxTCPCandidates {
+		probeList = probeList[:diagnoseMaxTCPCandidates]
+	}
+	lim := d.currentLimiter()
+	tcpResults := make([]netprobe.TCPMeasurement, len(probeList))
+	var tcpWG sync.WaitGroup
+	for i, ip := range probeList {
+		tcpWG.Add(1)
+		go func(idx int, targetIP string) {
+			defer tcpWG.Done()
+			if diagCtx.Err() != nil {
+				return
+			}
+			if d.diagnoseTCPFn != nil {
+				tcpResults[idx] = d.diagnoseTCPFn(diagCtx, targetIP, port, diagnoseTCPTimeout)
+				return
+			}
+			tcpResults[idx] = netprobe.MeasureTCP(diagCtx, lim, targetIP, port, 2, 1, diagnoseTCPTimeout)
+		}(i, ip)
+	}
+	tcpWG.Wait()
+
+	bestIdx := -1
+	for i, tr := range tcpResults {
+		if !tr.Reachable {
+			continue
+		}
+		if bestIdx < 0 || tr.MedianMs < tcpResults[bestIdx].MedianMs {
+			bestIdx = i
+		}
+	}
+
+	isCDN := hasRule && effectiveRuleCDNProvider(matchedRule) != ""
+	if !isCDN && d.cfPool != nil {
+		for _, ip := range candidateIPs {
+			if d.cfPool.DetectCDNProvider(ip) != "" {
+				isCDN = true
+				break
+			}
+		}
+	}
+
+	if bestIdx < 0 {
+		report.Verdict = "tcp_unreachable"
+		if isCDN {
+			report.RecommendedAction = "refresh_cdn_pool"
+		} else {
+			report.RecommendedAction = "check_network"
+		}
+		report.Summary = fmt.Sprintf("TCP port %d unreachable on all %d tested IP(s) for %s", port, len(probeList), dom)
+		report.DurationMs = time.Since(start).Milliseconds()
+		return report, nil
+	}
+
+	report.SelectedIP = probeList[bestIdx]
+	report.TCPLatencyMs = tcpResults[bestIdx].MedianMs
+
+	// 3. Probe all 5 SNI strategies concurrently against the selected IP.
+	stratBudget := diagnoseStrategyTimeout
+	if dl, ok := diagCtx.Deadline(); ok {
+		if rem := time.Until(dl); rem > 0 && rem < stratBudget {
+			stratBudget = rem
+		}
+	}
+	stratCtx, stratCancel := context.WithTimeout(diagCtx, stratBudget)
+	defer stratCancel()
+
+	stratRes := make([]netprobe.TLSResult, len(diagnoseStrategyOrder))
+	var stratWG sync.WaitGroup
+	for i, strat := range diagnoseStrategyOrder {
+		stratWG.Add(1)
+		go func(idx int, strategy string) {
+			defer stratWG.Done()
+			if stratCtx.Err() != nil {
+				stratRes[idx] = netprobe.TLSResult{Kind: netprobe.TLSKindTimeout, Error: stratCtx.Err().Error()}
+				return
+			}
+			if d.diagnoseStrategyFn != nil {
+				stratRes[idx] = d.diagnoseStrategyFn(stratCtx, report.SelectedIP, port, dom, strategy, customSNI, stratBudget)
+				return
+			}
+			stratRes[idx] = netprobe.ProbeSingleStrategy(stratCtx, lim, report.SelectedIP, port, dom, strategy, customSNI, stratBudget, d.healthTLSRootCAs)
+		}(i, strat)
+	}
+	stratWG.Wait()
+
+	checks := make([]v1.DomainStrategyCheck, len(diagnoseStrategyOrder))
+	okByStrat := make(map[string]bool, len(diagnoseStrategyOrder))
+	anyHTTPErr := false
+	httpErrStatus := 0
+	okHTTPStatus := 0
+	var workingEvasions []string
+
+	for i, strat := range diagnoseStrategyOrder {
+		tr := stratRes[i]
+		checks[i] = v1.DomainStrategyCheck{
+			Strategy:  strat,
+			OK:        tr.OK,
+			LatencyMs: tr.LatencyMs,
+			ErrorKind: string(tr.Kind),
+			Error:     scrubTextSecrets(tr.Error),
+		}
+		okByStrat[strat] = tr.OK
+		if tr.OK {
+			if strat != "real" {
+				workingEvasions = append(workingEvasions, strat)
+			}
+			if okHTTPStatus == 0 && tr.HTTPStatus > 0 {
+				okHTTPStatus = tr.HTTPStatus
+			}
+		} else if tr.Kind == netprobe.TLSKindHTTP {
+			anyHTTPErr = true
+			if httpErrStatus == 0 && tr.HTTPStatus > 0 {
+				httpErrStatus = tr.HTTPStatus
+			}
+		}
+	}
+	report.Strategies = checks
+	if okHTTPStatus > 0 {
+		report.HTTPStatus = okHTTPStatus
+	} else if httpErrStatus > 0 {
+		report.HTTPStatus = httpErrStatus
+	}
+
+	// 4. Compute deterministic verdict and machine-readable recommendedAction.
+	switch {
+	case okByStrat["real"]:
+		report.Verdict = "healthy"
+		report.RecommendedAction = "none"
+		report.Summary = fmt.Sprintf("%s is directly reachable via %s (TCP %.1fms, TLS OK)", dom, report.SelectedIP, report.TCPLatencyMs)
+
+	case len(workingEvasions) > 0:
+		report.Verdict = "sni_blocked"
+		sniGuardActive := cfg.Modes.SNIGuard || (hasRule && ruleNeedsLoopback(matchedRule, cfg))
+		switch {
+		case !sniGuardActive:
+			report.RecommendedAction = "enable_sni_guard"
+		case okByStrat["passthrough"]:
+			report.RecommendedAction = "use_passthrough"
+		case okByStrat["fragment"]:
+			report.RecommendedAction = "use_fragment"
+		default:
+			report.RecommendedAction = "enable_sni_guard"
+		}
+		report.Summary = fmt.Sprintf("Real SNI blocked on %s (%s), but evasion succeeded with: %s",
+			dom, report.SelectedIP, strings.Join(workingEvasions, ", "))
+
+	case anyHTTPErr:
+		report.Verdict = "http_error"
+		if isCDN {
+			report.RecommendedAction = "refresh_cdn_pool"
+		} else {
+			report.RecommendedAction = "check_network"
+		}
+		report.Summary = fmt.Sprintf("TLS connected to %s for %s, but upstream returned HTTP %d", report.SelectedIP, dom, report.HTTPStatus)
+
+	default:
+		report.Verdict = "no_candidate"
+		if isCDN {
+			report.RecommendedAction = "refresh_cdn_pool"
+		} else {
+			report.RecommendedAction = "check_network"
+		}
+		report.Summary = fmt.Sprintf("TCP connected to %s (%.1fms) for %s, but all TLS/SNI strategies failed", report.SelectedIP, report.TCPLatencyMs, dom)
+	}
+
+	report.DurationMs = time.Since(start).Milliseconds()
+	return report, nil
 }

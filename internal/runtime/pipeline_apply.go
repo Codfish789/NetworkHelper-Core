@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Codfish789/NetworkHelper-Core/internal/catalog"
 	"github.com/Codfish789/NetworkHelper-Core/internal/config"
 	"github.com/Codfish789/NetworkHelper-Core/internal/hosts"
 	"github.com/Codfish789/NetworkHelper-Core/internal/netprobe"
@@ -25,7 +26,7 @@ type applyOptions struct {
 
 func isBackgroundApplySource(src string) bool {
 	return src == "scheduler" || src == "speed-scheduler" || src == "ip-auto-update" ||
-		src == "startup-restore" || strings.HasPrefix(src, "subscription:")
+		src == "startup-restore" || src == "netwatch" || strings.HasPrefix(src, "subscription:")
 }
 
 const drasticDropMinExistingEntries = 10
@@ -54,59 +55,62 @@ func (d *Daemon) computeApplyPlanWithOptions(ctx context.Context, req v1.ProbeJo
 	}
 
 	selectedRules := filterRules(allRules, req.RuleIDs)
+	ruleByID := rulesByIDMap(allRules)
+	var probeRules []v1.Rule
+	var sniOnlyRules []v1.Rule
+	anyLoopback := len(selectedRules) == 0 && cfg.Modes.SNIGuard
+	for _, r := range selectedRules {
+		switch effectiveRuleMode(r, cfg) {
+		case "sni_guard":
+			sniOnlyRules = append(sniOnlyRules, r)
+			anyLoopback = true
+		case "combined":
+			probeRules = append(probeRules, r)
+			anyLoopback = true
+		default: // "hosts_optimize"
+			probeRules = append(probeRules, r)
+		}
+	}
+
+	if anyLoopback {
+		if err := d.ensureProxyReadyForLoopback(); err != nil {
+			return computedPlan{}, err
+		}
+	}
+
 	var freshEntries []v1.HostsEntry
 	var results []v1.RuleProbeResult
 
-	switch modeStatus.EffectiveMode {
-	case "sni_guard":
-		// Anti-SNI blocking ONLY — no latency probing, no speed optimization.
-		if err := d.ensureProxyReadyForLoopback(); err != nil {
-			return computedPlan{}, err
-		}
-		freshEntries = loopbackEntriesForRules(selectedRules, cfg.Hosts.LoopbackIP)
-
-	case "combined":
-		// BOTH acceleration AND anti-SNI blocking:
-		// 1. Verify local proxy is ready for loopback routing.
-		// 2. Run full optimization pipeline (with SNI evasion) to pick fastest upstream edge IPs.
-		// 3. Route ONLY verified domains (with valid reachable/TLS candidates) to loopbackIP so
-		//    unreachable/no_candidate rules stay enabled for future retries without being hijacked
-		//    to 127.0.0.1 (where they would return 502 or loop health recovery).
-		if err := d.ensureProxyReadyForLoopback(); err != nil {
-			return computedPlan{}, err
+	if len(probeRules) > 0 {
+		var probeIDs []string
+		if len(req.RuleIDs) > 0 || len(probeRules) != len(selectedRules) {
+			probeIDs = make([]string, len(probeRules))
+			for i, r := range probeRules {
+				probeIDs[i] = r.ID
+			}
 		}
 		var err error
-		results, err = d.evaluateRulesInternal(ctx, req.RuleIDs, req.Fresh, req.WithSpeed, opts.background, rep)
+		results, err = d.evaluateRulesInternal(ctx, probeIDs, req.Fresh, req.WithSpeed, opts.background, rep)
 		if err != nil {
 			return computedPlan{}, err
 		}
-		freshEntries = loopbackEntriesFromResults(results, cfg.Hosts.LoopbackIP)
-		if len(selectedRules) > 0 && len(freshEntries) == 0 {
-			if preserved := countPreservedEntriesOnZeroCandidates(hostsStatus.Entries, selectedRules, len(req.RuleIDs) > 0); preserved > 0 {
-				return computedPlan{}, zeroCandidatesPreserveError(preserved)
-			}
-			if req.Source == "startup-restore" && d.hasOptimizedUpstreams() {
-				return computedPlan{}, zeroCandidatesPreserveError(d.optimizedUpstreamsCount())
-			}
-		}
-		if req.Source == "startup-restore" && len(req.RuleIDs) == 0 && !req.Force && len(hostsStatus.Entries) == 0 {
-			if expected := d.expectedStartupRestoreCount(selectedRules); expected >= drasticDropMinExistingEntries && len(freshEntries)*2 < expected {
-				return computedPlan{}, partialStartupRestoreError(len(freshEntries), expected)
-			}
-		}
+		freshEntries = entriesForResultsByRuleMode(results, ruleByID, cfg)
+	}
+	if len(sniOnlyRules) > 0 {
+		freshEntries = appendUniqueHostsEntries(freshEntries, loopbackEntriesForRules(sniOnlyRules, cfg.Hosts.LoopbackIP))
+	}
 
-	default: // "hosts_optimize"
-		// Hosts Optimize ONLY — writes fastest verified IPs directly to hosts.
-		var err error
-		results, err = d.evaluateRulesInternal(ctx, req.RuleIDs, req.Fresh, req.WithSpeed, opts.background, rep)
-		if err != nil {
-			return computedPlan{}, err
+	if len(probeRules) > 0 && len(sniOnlyRules) == 0 && len(freshEntries) == 0 && !anyResultHasSelections(results) {
+		if preserved := countPreservedEntriesOnZeroCandidates(hostsStatus.Entries, selectedRules, len(req.RuleIDs) > 0); preserved > 0 {
+			return computedPlan{}, zeroCandidatesPreserveError(preserved)
 		}
-		freshEntries = entriesFromResults(results)
-		if len(selectedRules) > 0 && len(freshEntries) == 0 {
-			if preserved := countPreservedEntriesOnZeroCandidates(hostsStatus.Entries, selectedRules, len(req.RuleIDs) > 0); preserved > 0 {
-				return computedPlan{}, zeroCandidatesPreserveError(preserved)
-			}
+		if anyLoopback && req.Source == "startup-restore" && d.hasOptimizedUpstreams() {
+			return computedPlan{}, zeroCandidatesPreserveError(d.optimizedUpstreamsCount())
+		}
+	}
+	if req.Source == "startup-restore" && len(req.RuleIDs) == 0 && !req.Force && len(probeRules) > 0 && len(hostsStatus.Entries) == 0 {
+		if expected := d.expectedStartupRestoreCount(selectedRules); expected >= drasticDropMinExistingEntries && len(freshEntries)*2 < expected {
+			return computedPlan{}, partialStartupRestoreError(len(freshEntries), expected)
 		}
 	}
 
@@ -119,7 +123,7 @@ func (d *Daemon) computeApplyPlanWithOptions(ctx context.Context, req v1.ProbeJo
 		} else {
 			entries = mergeSubsetEntries(hostsStatus.Entries, selectedRules, freshEntries)
 		}
-	} else if len(req.RuleIDs) == 0 && !req.Force && modeRequiresVerifiedCandidates(modeStatus.EffectiveMode) && len(hostsStatus.Entries) > 0 {
+	} else if len(req.RuleIDs) == 0 && !req.Force && len(probeRules) > 0 && len(hostsStatus.Entries) > 0 {
 		if protected, preservedCount, existingEnabled := applyDrasticDropProtection(hostsStatus.Entries, selectedRules, freshEntries); preservedCount > 0 {
 			entries = protected
 			warn := fmt.Sprintf("full apply yielded %d/%d entries (>50%% drop); preserved %d existing entries for transient no_candidate rules (pass force=true to shrink)",
@@ -128,7 +132,7 @@ func (d *Daemon) computeApplyPlanWithOptions(ctx context.Context, req v1.ProbeJo
 		}
 	}
 
-	skippedRules := skippedCandidateRulesFromResults(modeStatus.EffectiveMode, results)
+	skippedRules := skippedCandidateRulesForRules(cfg, ruleByID, results)
 	diff, summary := hosts.ComputeDiff(hostsStatus.Entries, entries)
 	plan := v1.ApplyPlan{
 		Mode:               cfg.Hosts.Mode,
@@ -190,7 +194,7 @@ func (d *Daemon) commitPreviewPlanLocked(ctx context.Context, planID, actor stri
 	cfg, cfgVer := d.cfgStore.Snapshot()
 	allRules, _, rulesVer := d.ruleStore.Snapshot()
 
-	if cfg.Modes.SNIGuard {
+	if anyRulesNeedLoopback(allRules, cfg) {
 		// Enforce lock hierarchy coordinator -> proxyOpMu so proxy stop/restart cannot race with loopback writes.
 		d.proxyOpMu.Lock()
 		defer d.proxyOpMu.Unlock()
@@ -209,8 +213,8 @@ func (d *Daemon) commitPreviewPlanLocked(ctx context.Context, planID, actor stri
 		d.auditLog.Record("hosts.apply", actor, "error", hosts.ErrDigestMismatch.Error(), nil)
 		return v1.ApplyOutcome{}, v1.NewAPIError(v1.ErrCodePlanConflict, "hosts file changed externally since preview; generate a fresh preview", true, nil)
 	}
-	effMode := config.EffectiveMode(cfg.Modes)
-	if modeRequiresVerifiedCandidates(effMode) && len(plan.Results) > 0 && len(verifiedEntriesFromResults(effMode, plan.Results, cfg.Hosts.LoopbackIP)) == 0 {
+	ruleByID := rulesByIDMap(allRules)
+	if len(plan.Results) > 0 && len(entriesForResultsByRuleMode(plan.Results, ruleByID, cfg)) == 0 && !anyResultHasSelections(plan.Results) {
 		probedRules := rulesForProbeResults(allRules, plan.Results)
 		preserved := countExistingEntriesForRules(liveHosts.Entries, probedRules)
 		if preserved == 0 && len(plan.Entries) == 0 {
@@ -223,15 +227,15 @@ func (d *Daemon) commitPreviewPlanLocked(ctx context.Context, planID, actor stri
 
 	onHostsCommitted := func() {
 		d.planner.MarkConsumed(planID)
-		if cfg.Modes.HostsOptimize && cfg.Modes.SNIGuard {
-			d.mergeOptimizedUpstreams(plan.Entries, optimizedUpstreamsFromResults(plan.Results, cfg.Probe.TLSCheck, rulesByIDMap(allRules)))
-		} else if !cfg.Modes.HostsOptimize && cfg.Modes.SNIGuard {
+		if anyRulesUseOptimization(allRules, cfg) {
+			d.mergeOptimizedUpstreams(plan.Entries, allRules, optimizedUpstreamsFromResults(plan.Results, cfg.Probe.TLSCheck, ruleByID))
+		} else if cfg.Modes.SNIGuard {
 			// SNI Guard only: explicitly clear optimized acceleration routing.
 			d.setOptimizedUpstreams(nil)
 		}
 	}
 
-	return d.commitEntries(ctx, cfg, plan.Entries, plan.HostsDigest, plan.PlanID, plan.Results, actor, onHostsCommitted)
+	return d.commitEntries(ctx, cfg, allRules, plan.Entries, plan.HostsDigest, plan.PlanID, plan.Results, actor, onHostsCommitted)
 }
 
 // DirectApply probes outside the mutation lock without storing an intermediate entry in the
@@ -280,7 +284,8 @@ func (d *Daemon) directApplyWithOptions(ctx context.Context, req v1.ProbeJobRequ
 				"currentLoopbackIP": cfg.Hosts.LoopbackIP,
 			})
 		}
-		if cfg.Modes.SNIGuard {
+		needLoopback := anyRulesNeedLoopback(cp.selectedRules, cfg) || (len(cp.selectedRules) == 0 && cfg.Modes.SNIGuard)
+		if needLoopback {
 			// Enforce lock hierarchy coordinator -> proxyOpMu so proxy stop/restart cannot race with loopback writes.
 			d.proxyOpMu.Lock()
 			defer d.proxyOpMu.Unlock()
@@ -290,9 +295,10 @@ func (d *Daemon) directApplyWithOptions(ctx context.Context, req v1.ProbeJobRequ
 		}
 
 		liveHosts := d.hostsMgr.Inspect(cfg.Hosts)
+		anyProbed := len(cp.plan.Results) > 0 || modeRequiresVerifiedCandidates(curMode)
 		// Under hosts_optimize and combined, never wipe existing managed hosts entries when all
 		// probed rules yielded zero valid candidates (e.g. during a transient DNS/network outage).
-		if modeRequiresVerifiedCandidates(curMode) && len(cp.selectedRules) > 0 && len(cp.freshEntries) == 0 {
+		if anyProbed && len(cp.selectedRules) > 0 && len(cp.freshEntries) == 0 && !anyResultHasSelections(cp.plan.Results) {
 			if preserved := countPreservedEntriesOnZeroCandidates(liveHosts.Entries, cp.selectedRules, len(req.RuleIDs) > 0); preserved > 0 {
 				return zeroCandidatesPreserveError(preserved)
 			}
@@ -300,7 +306,7 @@ func (d *Daemon) directApplyWithOptions(ctx context.Context, req v1.ProbeJobRequ
 				return zeroCandidatesPreserveError(d.optimizedUpstreamsCount())
 			}
 		}
-		if src == "startup-restore" && len(req.RuleIDs) == 0 && !req.Force && modeRequiresVerifiedCandidates(curMode) && len(liveHosts.Entries) == 0 {
+		if src == "startup-restore" && len(req.RuleIDs) == 0 && !req.Force && anyProbed && len(liveHosts.Entries) == 0 {
 			if expected := d.expectedStartupRestoreCount(cp.selectedRules); expected >= drasticDropMinExistingEntries && len(cp.freshEntries)*2 < expected {
 				return partialStartupRestoreError(len(cp.freshEntries), expected)
 			}
@@ -315,7 +321,7 @@ func (d *Daemon) directApplyWithOptions(ctx context.Context, req v1.ProbeJobRequ
 			} else {
 				entries = mergeSubsetEntries(liveHosts.Entries, cp.selectedRules, cp.freshEntries)
 			}
-		} else if len(req.RuleIDs) == 0 && !req.Force && modeRequiresVerifiedCandidates(curMode) && len(liveHosts.Entries) > 0 {
+		} else if len(req.RuleIDs) == 0 && !req.Force && anyProbed && len(liveHosts.Entries) > 0 {
 			if protected, preservedCount, existingEnabled := applyDrasticDropProtection(liveHosts.Entries, cp.selectedRules, cp.freshEntries); preservedCount > 0 {
 				entries = protected
 				warn := fmt.Sprintf("full apply yielded %d/%d entries (>50%% drop); preserved %d existing entries for transient no_candidate rules (pass force=true to shrink)",
@@ -331,15 +337,15 @@ func (d *Daemon) directApplyWithOptions(ctx context.Context, req v1.ProbeJobRequ
 		}
 
 		onHostsCommitted := func() {
-			if cfg.Modes.HostsOptimize && cfg.Modes.SNIGuard {
-				d.mergeOptimizedUpstreams(entries, optimizedUpstreamsFromResults(cp.plan.Results, cfg.Probe.TLSCheck, rulesByIDMap(allRules)))
-			} else if !cfg.Modes.HostsOptimize && cfg.Modes.SNIGuard {
+			if anyRulesUseOptimization(allRules, cfg) {
+				d.mergeOptimizedUpstreams(entries, allRules, optimizedUpstreamsFromResults(cp.plan.Results, cfg.Probe.TLSCheck, rulesByIDMap(allRules)))
+			} else if cfg.Modes.SNIGuard {
 				d.setOptimizedUpstreams(nil)
 			}
 		}
 
 		var cerr error
-		out, cerr = d.commitEntries(ctx, cfg, entries, "", "", cp.plan.Results, src, onHostsCommitted)
+		out, cerr = d.commitEntries(ctx, cfg, allRules, entries, "", "", cp.plan.Results, src, onHostsCommitted)
 		if len(extraWarnings) > 0 {
 			out.Warnings = append(out.Warnings, extraWarnings...)
 		}
@@ -389,7 +395,7 @@ func (d *Daemon) commitEvaluatedResults(
 				"currentLoopbackIP": cfg.Hosts.LoopbackIP,
 			})
 		}
-		if cfg.Modes.SNIGuard {
+		if anyRulesNeedLoopback(allRules, cfg) {
 			d.proxyOpMu.Lock()
 			defer d.proxyOpMu.Unlock()
 			if err := d.ensureProxyReadyForLoopback(); err != nil {
@@ -397,11 +403,21 @@ func (d *Daemon) commitEvaluatedResults(
 			}
 		}
 
+		ruleByID := rulesByIDMap(allRules)
 		var entries []v1.HostsEntry
-		if modeRequiresVerifiedCandidates(curMode) {
-			entries = verifiedEntriesFromResults(curMode, results, cfg.Hosts.LoopbackIP)
+		if anyRulesUseOptimization(allRules, cfg) {
+			entries = entriesForResultsByRuleMode(results, ruleByID, cfg)
+			var sniOnly []v1.Rule
+			for _, r := range filterRules(allRules, nil) {
+				if effectiveRuleMode(r, cfg) == "sni_guard" {
+					sniOnly = append(sniOnly, r)
+				}
+			}
+			if len(sniOnly) > 0 {
+				entries = appendUniqueHostsEntries(entries, loopbackEntriesForRules(sniOnly, cfg.Hosts.LoopbackIP))
+			}
 			liveHosts := d.hostsMgr.Inspect(cfg.Hosts)
-			if len(results) > 0 && len(entries) == 0 && len(liveHosts.Entries) > 0 {
+			if len(results) > 0 && len(entries) == 0 && !anyResultHasSelections(results) && len(liveHosts.Entries) > 0 {
 				return zeroCandidatesPreserveError(len(liveHosts.Entries))
 			}
 		} else {
@@ -410,15 +426,15 @@ func (d *Daemon) commitEvaluatedResults(
 		}
 
 		onHostsCommitted := func() {
-			if cfg.Modes.HostsOptimize && cfg.Modes.SNIGuard {
-				d.mergeOptimizedUpstreams(entries, optimizedUpstreamsFromResults(results, cfg.Probe.TLSCheck, rulesByIDMap(allRules)))
-			} else if !cfg.Modes.HostsOptimize && cfg.Modes.SNIGuard {
+			if anyRulesUseOptimization(allRules, cfg) {
+				d.mergeOptimizedUpstreams(entries, allRules, optimizedUpstreamsFromResults(results, cfg.Probe.TLSCheck, ruleByID))
+			} else if cfg.Modes.SNIGuard {
 				d.setOptimizedUpstreams(nil)
 			}
 		}
 
 		var cerr error
-		out, cerr = d.commitEntries(ctx, cfg, entries, "", "", results, actor, onHostsCommitted)
+		out, cerr = d.commitEntries(ctx, cfg, allRules, entries, "", "", results, actor, onHostsCommitted)
 		return cerr
 	})
 	return out, err
@@ -427,6 +443,7 @@ func (d *Daemon) commitEvaluatedResults(
 func (d *Daemon) commitEntries(
 	ctx context.Context,
 	cfg v1.Config,
+	allRules []v1.Rule,
 	entries []v1.HostsEntry,
 	expectedDigest string,
 	planID string,
@@ -437,7 +454,7 @@ func (d *Daemon) commitEntries(
 	start := time.Now()
 	beforeHosts := d.hostsMgr.Inspect(cfg.Hosts)
 	_, diffSummary := hosts.ComputeDiff(beforeHosts.Entries, entries)
-	skippedRules := skippedCandidateRulesFromResults(config.EffectiveMode(cfg.Modes), results)
+	skippedRules := skippedCandidateRulesForRules(cfg, rulesByIDMap(allRules), results)
 	outcome := v1.ApplyOutcome{
 		Action:             "apply",
 		PlanID:             planID,
@@ -449,7 +466,7 @@ func (d *Daemon) commitEntries(
 	}
 
 	var caWarning string
-	if cfg.Modes.SNIGuard {
+	if (cfg.Modes.SNIGuard || anyEntriesAreLoopback(entries)) && anyRuleRequiresMITM(allRules, cfg) {
 		ca := d.CAStatus(ctx)
 		if ca.SystemUntrusted {
 			msg := "local Root CA is explicitly distrusted in the OS trust store; refusing to commit loopback hosts"
@@ -632,8 +649,9 @@ func (d *Daemon) WriteHostsRaw(ctx context.Context, req v1.HostsRawWriteRequest)
 
 		inspected := d.hostsMgr.Inspect(cfg.Hosts)
 		outcome.EntryCount = inspected.EntryCount
-		if cfg.Modes.HostsOptimize && cfg.Modes.SNIGuard {
-			d.mergeOptimizedUpstreams(inspected.Entries, nil)
+		allRules, _, _ := d.ruleStore.Snapshot()
+		if anyRulesUseOptimization(allRules, cfg) {
+			d.mergeOptimizedUpstreams(inspected.Entries, allRules, nil)
 		}
 
 		if flushDNS {
@@ -803,6 +821,55 @@ func verifiedEntriesFromResults(mode string, results []v1.RuleProbeResult, loopb
 	return entriesFromResults(results)
 }
 
+func entriesForResultsByRuleMode(results []v1.RuleProbeResult, ruleByID map[string]v1.Rule, cfg v1.Config) []v1.HostsEntry {
+	var out []v1.HostsEntry
+	for _, r := range results {
+		rule := ruleByID[r.RuleID]
+		if effectiveRuleMode(rule, cfg) == "combined" {
+			out = appendUniqueHostsEntries(out, loopbackEntriesFromResults([]v1.RuleProbeResult{r}, cfg.Hosts.LoopbackIP))
+		} else {
+			out = appendUniqueHostsEntries(out, entriesFromResults([]v1.RuleProbeResult{r}))
+		}
+	}
+	return out
+}
+
+func appendUniqueHostsEntries(dst, extra []v1.HostsEntry) []v1.HostsEntry {
+	if len(extra) == 0 {
+		return dst
+	}
+	seen := make(map[string]bool, len(dst)+len(extra))
+	for _, e := range dst {
+		key := strings.ToLower(strings.TrimSpace(e.Domain)) + "|" + netprobe.IPFamily(e.IP)
+		seen[key] = true
+	}
+	for _, e := range extra {
+		if catalog.IsWildcardDomain(e.Domain) {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(e.Domain)) + "|" + netprobe.IPFamily(e.IP)
+		if !seen[key] {
+			seen[key] = true
+			dst = append(dst, e)
+		}
+	}
+	return dst
+}
+
+func anyResultHasSelections(results []v1.RuleProbeResult) bool {
+	for _, r := range results {
+		if r.SNIBlocked || (r.Status != "" && r.Status != "ok" && r.Status != "reused") {
+			continue
+		}
+		for _, sel := range r.Selections {
+			if sel.IPv4 != "" || sel.IPv6 != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func loopbackEntriesFromResults(results []v1.RuleProbeResult, loopbackIP string) []v1.HostsEntry {
 	var out []v1.HostsEntry
 	seen := map[string]bool{}
@@ -815,7 +882,7 @@ func loopbackEntriesFromResults(results []v1.RuleProbeResult, loopbackIP string)
 				continue
 			}
 			norm := strings.ToLower(strings.TrimSpace(sel.Domain))
-			if norm == "" || seen[norm] {
+			if norm == "" || catalog.IsWildcardDomain(norm) || seen[norm] {
 				continue
 			}
 			seen[norm] = true
@@ -849,13 +916,36 @@ func skippedCandidateRulesFromResults(mode string, results []v1.RuleProbeResult)
 	return out
 }
 
+func skippedCandidateRulesForRules(cfg v1.Config, ruleByID map[string]v1.Rule, results []v1.RuleProbeResult) []string {
+	if len(results) == 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, r := range results {
+		if !modeRequiresVerifiedCandidates(effectiveRuleMode(ruleByID[r.RuleID], cfg)) {
+			continue
+		}
+		if r.Status != "no_candidate" && r.Status != "sni_blocked" {
+			continue
+		}
+		if r.RuleID == "" || seen[r.RuleID] {
+			continue
+		}
+		seen[r.RuleID] = true
+		out = append(out, r.RuleID)
+	}
+	sort.Strings(out)
+	return out
+}
+
 func loopbackEntriesForRules(selected []v1.Rule, loopbackIP string) []v1.HostsEntry {
 	var entries []v1.HostsEntry
 	seenDom := map[string]bool{}
 	for _, r := range selected {
 		for _, dom := range r.Domains {
 			norm := strings.ToLower(strings.TrimSpace(dom))
-			if norm != "" && !seenDom[norm] {
+			if norm != "" && !catalog.IsWildcardDomain(norm) && !seenDom[norm] {
 				seenDom[norm] = true
 				entries = append(entries, v1.HostsEntry{
 					Domain: dom,
@@ -885,6 +975,10 @@ func optimizedUpstreamsFromResults(results []v1.RuleProbeResult, tlsCheck bool, 
 	out := make(map[string][]string)
 	for _, r := range results {
 		rule := rulesByID[r.RuleID]
+		ruleTLSCheck := tlsCheck
+		if rule.TLSCheck != nil {
+			ruleTLSCheck = *rule.TLSCheck
+		}
 		restrictAffinity := rule.ID != "" && len(rule.ResolveDomains) == 0 && len(rule.Domains) > 1
 		for _, sel := range r.Selections {
 			dom := strings.ToLower(strings.TrimSpace(sel.Domain))
@@ -913,7 +1007,7 @@ func optimizedUpstreamsFromResults(results []v1.RuleProbeResult, tlsCheck bool, 
 					if !c.TCPReachable || seen[c.IP] {
 						continue
 					}
-					if tlsCheck {
+					if ruleTLSCheck {
 						if c.DomainTLSValid != nil {
 							if !c.DomainTLSValid[sel.Domain] && !c.DomainTLSValid[dom] {
 								continue
@@ -978,7 +1072,7 @@ func entriesFromResults(results []v1.RuleProbeResult) []v1.HostsEntry {
 		}
 		for _, sel := range r.Selections {
 			norm := strings.ToLower(strings.TrimSpace(sel.Domain))
-			if norm == "" {
+			if norm == "" || catalog.IsWildcardDomain(norm) {
 				continue
 			}
 			if sel.IPv4 != "" {
@@ -1000,15 +1094,27 @@ func entriesFromResults(results []v1.RuleProbeResult) []v1.HostsEntry {
 	return out
 }
 
-func (d *Daemon) mergeOptimizedUpstreams(activeEntries []v1.HostsEntry, fresh map[string][]string) {
+func (d *Daemon) mergeOptimizedUpstreams(activeEntries []v1.HostsEntry, allRules []v1.Rule, fresh map[string][]string) {
 	activeDomains := make(map[string]bool, len(activeEntries))
 	for _, e := range activeEntries {
 		activeDomains[strings.ToLower(strings.TrimSpace(e.Domain))] = true
 	}
+	enabledWildcards := make(map[string]bool)
+	for _, r := range allRules {
+		if !r.Enabled {
+			continue
+		}
+		for _, dom := range r.Domains {
+			norm := strings.ToLower(strings.TrimSpace(dom))
+			if catalog.IsWildcardDomain(norm) {
+				enabledWildcards[norm] = true
+			}
+		}
+	}
 	d.snapMu.Lock()
-	merged := make(map[string][]string, len(activeDomains))
+	merged := make(map[string][]string, len(activeDomains)+len(enabledWildcards))
 	for dom, ips := range d.optimizedUpstreams {
-		if activeDomains[dom] {
+		if activeDomains[dom] || enabledWildcards[dom] {
 			merged[dom] = append([]string(nil), ips...)
 		}
 	}

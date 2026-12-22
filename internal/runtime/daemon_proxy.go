@@ -34,8 +34,8 @@ func (d *Daemon) SyncProxyAllowlist() {
 		return
 	}
 	cfg, _ := d.cfgStore.Snapshot()
-	allowed := d.effectiveProxyAllowlist(cfg)
-	d.proxySrv.UpdateAllowlist(cfg.Proxy.AllowAll, allowed)
+	explicit, ruleEntries := d.effectiveProxyAllowlistSpec(cfg)
+	d.proxySrv.UpdateAllowlistRules(cfg.Proxy.AllowAll, explicit, ruleEntries)
 }
 
 // StartProxy launches the local reverse proxy with the effective domain allowlist.
@@ -53,13 +53,13 @@ func (d *Daemon) startProxyLocked() error {
 		}
 		return nil
 	}
-	allowed := d.effectiveProxyAllowlist(cfg)
+	explicit, ruleEntries := d.effectiveProxyAllowlistSpec(cfg)
 	caDir, proxyCfg := resolveEffectiveCA(d.mode, d.dataDir, cfg)
 	// Never allow plain "real" SNI when SNI Guard is enabled.
 	if cfg.Modes.SNIGuard && proxyCfg.SNIMode == "real" {
 		proxyCfg.SNIMode = "auto"
 	}
-	if err := d.proxySrv.Start(proxyCfg, caDir, allowed); err != nil {
+	if err := d.proxySrv.StartWithRules(proxyCfg, caDir, explicit, ruleEntries); err != nil {
 		return v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), false, nil)
 	}
 	st := d.proxySrv.Status()
@@ -415,6 +415,24 @@ func (d *Daemon) CloudflareRefresh(ctx context.Context, providerID string) (v1.C
 
 func (d *Daemon) BenchmarkResolvers(ctx context.Context, domain string) []v1.ResolverNodeResult {
 	return d.currentResolver().Benchmark(ctx, domain)
+}
+
+func (d *Daemon) effectiveProxyAllowlistSpec(cfg v1.Config) ([]string, []proxy.AllowlistRule) {
+	if len(cfg.Proxy.AllowedDomains) > 0 {
+		return cfg.Proxy.AllowedDomains, nil
+	}
+	rules, _, _ := d.ruleStore.Snapshot()
+	out := make([]proxy.AllowlistRule, 0, len(rules))
+	for _, r := range rules {
+		if !r.Enabled {
+			continue
+		}
+		out = append(out, proxy.AllowlistRule{
+			Domains:        r.Domains,
+			ExcludeDomains: r.ExcludeDomains,
+		})
+	}
+	return nil, out
 }
 
 func (d *Daemon) effectiveProxyAllowlist(cfg v1.Config) []string {

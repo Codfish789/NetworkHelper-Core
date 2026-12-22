@@ -62,11 +62,14 @@ func RunReadOnlyDoctor(ctx context.Context, opts ReadOnlyDoctorOptions) (v1.Doct
 			subsErr = err
 		}
 	}
+	var rules []v1.Rule
 	var rulesErr error
 	rulesPath := filepath.Join(absDir, "rules.yaml")
 	if _, serr := os.Stat(rulesPath); serr == nil {
-		if _, err := catalog.OpenStore(rulesPath); err != nil {
+		if rs, err := catalog.OpenStore(rulesPath); err != nil {
 			rulesErr = err
+		} else {
+			rules, _, _ = rs.Snapshot()
 		}
 	}
 
@@ -90,6 +93,7 @@ func RunReadOnlyDoctor(ctx context.Context, opts ReadOnlyDoctorOptions) (v1.Doct
 		mode:         mode,
 		hostsMgr:     hostsMgr,
 		proxyStatus:  v1.ProxyStatus{Running: false, Listen: cfg.Proxy.Listen, SNIMode: cfg.Proxy.SNIMode},
+		rules:        rules,
 		subs:         subs,
 		rulesErr:     rulesErr,
 		subsErr:      subsErr,
@@ -118,6 +122,7 @@ func (d *Daemon) runDoctorWithHostsStatus(ctx context.Context, hostsStatus *v1.H
 
 func (d *Daemon) runDoctorInternal(ctx context.Context, explicitLang, acceptLang string, hostsStatus *v1.HostsStatus) v1.DoctorReport {
 	cfg, _ := d.cfgStore.Snapshot()
+	rules, _, _ := d.ruleStore.Snapshot()
 	subs, _ := d.subStore.Snapshot()
 	return buildDoctorReport(ctx, doctorInput{
 		cfg:              cfg,
@@ -127,6 +132,7 @@ func (d *Daemon) runDoctorInternal(ctx context.Context, explicitLang, acceptLang
 		hostsStatus:      hostsStatus,
 		proxyStatus:      d.proxySrv.Status(),
 		redirectStatusFn: d.checkRedirectStatus,
+		rules:            rules,
 		subs:             subs,
 		ipStatus:         d.ipUpdater.Status(),
 		auditWriteErrs:   d.auditLog.WriteErrors(),
@@ -145,6 +151,7 @@ type doctorInput struct {
 	hostsStatus      *v1.HostsStatus
 	proxyStatus      v1.ProxyStatus
 	redirectStatusFn func(context.Context, v1.Config) v1.RedirectStatus
+	rules            []v1.Rule
 	subs             []v1.Subscription
 	rulesErr         error
 	subsErr          error
@@ -315,14 +322,24 @@ func buildDoctorReport(ctx context.Context, in doctorInput) v1.DoctorReport {
 	// 5. Local Root CA (Strictly read-only, respecting service-mode confinement)
 	caDir, effProxy := resolveEffectiveCA(in.mode, in.dataDir, cfg)
 	caSt := proxy.InspectCA(ctx, caDir, effProxy)
+	passthroughOnly := strings.EqualFold(strings.TrimSpace(cfg.Proxy.SNIMode), "passthrough") && !anyRuleRequiresMITM(in.rules, cfg)
 	if !caSt.Exists {
 		st := "skip"
-		if cfg.Hosts.Mode == "loopback" || cfg.Proxy.Enabled {
+		detail := tr("doctor.ca_files.not_init")
+		hint := tr("doctor.ca_files.not_init_hint")
+		if passthroughOnly {
+			detail = "Local Root CA not initialized (not required in zero-MITM passthrough mode)"
+			hint = ""
+		} else if cfg.Hosts.Mode == "loopback" || cfg.Proxy.Enabled {
 			st = "warn"
 		}
-		add("ca-files", tr("doctor.ca_files.name"), st, tr("doctor.ca_files.not_init"), tr("doctor.ca_files.not_init_hint"))
+		add("ca-files", tr("doctor.ca_files.name"), st, detail, hint)
 	} else if !caSt.Valid {
-		add("ca-files", tr("doctor.ca_files.name"), "fail", caSt.Error, tr("doctor.ca_files.invalid_hint"))
+		st := "fail"
+		if passthroughOnly {
+			st = "skip"
+		}
+		add("ca-files", tr("doctor.ca_files.name"), st, caSt.Error, tr("doctor.ca_files.invalid_hint"))
 	} else {
 		add("ca-files", tr("doctor.ca_files.name"), "ok", tr("doctor.ca_files.valid", shortFingerprint(caSt.FingerprintSHA256)), "")
 		if !caSt.NotAfter.IsZero() && time.Until(caSt.NotAfter) < 30*24*time.Hour {
@@ -330,7 +347,9 @@ func buildDoctorReport(ctx context.Context, in doctorInput) v1.DoctorReport {
 				tr("doctor.ca_expiry.detail", caSt.NotAfter.Format(time.RFC3339)),
 				tr("doctor.ca_expiry.hint"))
 		}
-		if caSt.SystemUntrusted {
+		if passthroughOnly {
+			add("ca-trust", tr("doctor.ca_trust.name"), "skip", "Zero-MITM passthrough mode active; OS Root CA trust is not required", "")
+		} else if caSt.SystemUntrusted {
 			add("ca-trust", tr("doctor.ca_trust.name"), "fail", caSt.SystemTrustDetail, tr("doctor.ca_trust.untrusted_hint"))
 		} else if caSt.SystemTrusted {
 			add("ca-trust", tr("doctor.ca_trust.name"), "ok", caSt.SystemTrustDetail, "")
@@ -341,7 +360,7 @@ func buildDoctorReport(ctx context.Context, in doctorInput) v1.DoctorReport {
 			}
 			add("ca-trust", tr("doctor.ca_trust.name"), st, caSt.SystemTrustDetail, tr("doctor.ca_trust.install_hint"))
 		}
-		if caSt.CertPath != "" && (cfg.Modes.SNIGuard || cfg.Proxy.Enabled) {
+		if !passthroughOnly && caSt.CertPath != "" && (cfg.Modes.SNIGuard || cfg.Proxy.Enabled) {
 			add("ca-runtimes", "Non-System CA Runtimes", "ok",
 				fmt.Sprintf("Root CA PEM: %s", caSt.CertPath),
 				fmt.Sprintf("Clients ignoring the OS trust store need explicit CA configuration: Python (REQUESTS_CA_BUNDLE=%s / SSL_CERT_FILE=%s), Node.js (NODE_EXTRA_CA_CERTS=%s), Git (git config --global http.sslCAInfo %s), Firefox (policies.json ImportEnterpriseRoots=true).",

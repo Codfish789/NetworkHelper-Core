@@ -558,7 +558,7 @@ func normalize(c *v1.Config) {
 	}
 	c.Proxy.SNIMode = strings.ToLower(strings.TrimSpace(c.Proxy.SNIMode))
 	switch c.Proxy.SNIMode {
-	case "auto", "real", "random", "empty", "fragment":
+	case "auto", "real", "random", "empty", "fragment", "passthrough":
 	default:
 		c.Proxy.SNIMode = "auto"
 	}

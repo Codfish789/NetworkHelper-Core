@@ -102,17 +102,28 @@ func ReplaceManagedBlock(raw []byte, tag string, entries []v1.HostsEntry) ([]byt
 	if trimmedTag := strings.TrimSpace(tag); trimmedTag != "" && !safeIdentifierRe.MatchString(trimmedTag) {
 		return nil, fmt.Errorf("invalid hosts tag %q: must match ^[A-Za-z0-9._-]{1,64}$", tag)
 	}
+	var exactEntries []v1.HostsEntry
 	for _, e := range entries {
 		if net.ParseIP(strings.TrimSpace(e.IP)) == nil {
 			return nil, fmt.Errorf("invalid hosts IP %q", e.IP)
 		}
-		if err := catalog.ValidateDomain(e.Domain); err != nil {
+		// OS hosts files cannot express wildcards: strictly skip valid wildcard patterns
+		// while rejecting malformed wildcard syntax and non-DNS hostnames.
+		if catalog.IsWildcardDomain(e.Domain) {
+			if err := catalog.ValidateDomain(e.Domain); err != nil {
+				return nil, fmt.Errorf("invalid hosts domain %q: %w", e.Domain, err)
+			}
+			continue
+		}
+		if err := catalog.ValidateExactDomain(e.Domain); err != nil {
 			return nil, fmt.Errorf("invalid hosts domain %q: %w", e.Domain, err)
 		}
 		if e.RuleID != "" && !safeIdentifierRe.MatchString(e.RuleID) {
 			return nil, fmt.Errorf("invalid hosts ruleId %q: must match ^[A-Za-z0-9._-]{1,64}$", e.RuleID)
 		}
+		exactEntries = append(exactEntries, e)
 	}
+	entries = exactEntries
 
 	hasBOM := strings.HasPrefix(string(raw), "\xef\xbb\xbf")
 	body := strings.TrimPrefix(string(raw), "\xef\xbb\xbf")

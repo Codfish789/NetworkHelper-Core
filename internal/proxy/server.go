@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -30,6 +31,18 @@ type FreshUpstreamResolver interface {
 // target HTTPS/TLS port overrides (e.g. from rule.Port). Return <= 0 to use default 443.
 type UpstreamPortResolver interface {
 	UpstreamPortForDomain(domain string) int
+}
+
+// DomainPolicy holds optional per-domain proxy SNI overrides sourced from matching rules.
+type DomainPolicy struct {
+	SNIMode   string // "" (inherit) | auto | real | random | empty | fragment | passthrough
+	CustomSNI string // optional decoy upstream SNI hostname for MITM mode
+}
+
+// DomainPolicyResolver is an optional extension of UpstreamResolver supplying per-domain
+// SNI mode and custom decoy SNI overrides.
+type DomainPolicyResolver interface {
+	DomainPolicyForDomain(domain string) DomainPolicy
 }
 
 const (
@@ -138,6 +151,15 @@ func (g *proxyGeneration) isIPUnhealthy(ip string) bool {
 	return ok
 }
 
+func (g *proxyGeneration) clearIPUnhealthy(ip string) {
+	if g == nil || ip == "" {
+		return
+	}
+	g.unhealthyMu.Lock()
+	delete(g.unhealthyIPs, ip)
+	g.unhealthyMu.Unlock()
+}
+
 func (g *proxyGeneration) clearUnhealthyIPs() {
 	if g == nil {
 		return
@@ -226,9 +248,13 @@ func validateListenAddrs(cfg v1.ProxyConfig) error {
 
 // ValidateStartConfig verifies loopback listen addresses, port validity, listener collisions,
 // and ensures the local CA is valid before stopping an active proxy listener during a restart.
+// When proxy.sniMode is "passthrough", local CA initialization is not required.
 func ValidateStartConfig(cfg v1.ProxyConfig, caDir string) error {
 	if err := validateListenAddrs(cfg); err != nil {
 		return err
+	}
+	if strings.EqualFold(strings.TrimSpace(cfg.SNIMode), "passthrough") {
+		return nil
 	}
 	if _, err := InitCA(caDir); err != nil {
 		return fmt.Errorf("initialize local CA: %w", err)
@@ -236,8 +262,15 @@ func ValidateStartConfig(cfg v1.ProxyConfig, caDir string) error {
 	return nil
 }
 
-// Start binds loopback listeners, loads/initializes the local CA, and begins serving.
+// Start binds loopback listeners, loads/initializes the local CA (unless sniMode=="passthrough"),
+// and begins serving.
 func (s *Server) Start(cfg v1.ProxyConfig, caDir string, effectiveAllowed []string) error {
+	return s.StartWithRules(cfg, caDir, effectiveAllowed, nil)
+}
+
+// StartWithRules binds loopback listeners and initializes the proxy with explicit allowlist
+// entries and/or rule-scoped allowlist patterns (honoring per-rule ExcludeDomains).
+func (s *Server) StartWithRules(cfg v1.ProxyConfig, caDir string, explicitAllowed []string, rules []AllowlistRule) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -250,11 +283,24 @@ func (s *Server) Start(cfg v1.ProxyConfig, caDir string, effectiveAllowed []stri
 		return err
 	}
 
-	caPair, err := InitCA(caDir)
-	if err != nil {
-		startErr := fmt.Errorf("initialize local CA: %w", err)
-		s.setLastError(startErr.Error())
-		return startErr
+	isPassthrough := strings.EqualFold(strings.TrimSpace(cfg.SNIMode), "passthrough")
+	var caPair *CAPair
+	if isPassthrough {
+		// Passthrough mode does not terminate TLS or require a local Root CA; load/init best-effort
+		// only if caDir is provided so per-rule MITM overrides can still work when a CA exists.
+		if strings.TrimSpace(caDir) != "" {
+			if pair, caErr := InitCA(caDir); caErr == nil {
+				caPair = pair
+			}
+		}
+	} else {
+		var err error
+		caPair, err = InitCA(caDir)
+		if err != nil {
+			startErr := fmt.Errorf("initialize local CA: %w", err)
+			s.setLastError(startErr.Error())
+			return startErr
+		}
 	}
 
 	httpsLn, err := net.Listen("tcp", cfg.Listen)
@@ -293,6 +339,11 @@ func (s *Server) Start(cfg v1.ProxyConfig, caDir string, effectiveAllowed []stri
 		respHeaderTimeout = time.Duration(cfg.ResponseHeaderTimeoutSec) * time.Second
 	}
 
+	var leafCache *LeafCertCache
+	if caPair != nil {
+		leafCache = NewLeafCertCache(caPair, maxLeafCache)
+	}
+
 	gen := &proxyGeneration{
 		ctx:                   ctx,
 		cancel:                cancel,
@@ -303,7 +354,7 @@ func (s *Server) Start(cfg v1.ProxyConfig, caDir string, effectiveAllowed []stri
 		unhealthyIPs:          make(map[string]time.Time),
 		sniMode:               cfg.SNIMode,
 		sniStrategy:           NewSNIStrategy(cfg.SNIMode, cfg.InsecureUpstream, s.upstreamRootCAs),
-		leafCache:             NewLeafCertCache(caPair, maxLeafCache),
+		leafCache:             leafCache,
 		idle:                  idle,
 		responseHeaderTimeout: respHeaderTimeout,
 		transports:            make(map[string]*list.Element),
@@ -319,7 +370,7 @@ func (s *Server) Start(cfg v1.ProxyConfig, caDir string, effectiveAllowed []stri
 	}
 	s.httpListenErr = httpListenErr
 	s.caDir = caDir
-	s.allowlistPtr.Store(NewAllowlist(cfg.AllowAll, effectiveAllowed))
+	s.allowlistPtr.Store(NewAllowlistFromRules(cfg.AllowAll, explicitAllowed, rules))
 	s.gen = gen
 	s.startedAt = time.Now().UTC()
 	s.restartRequired = false
@@ -392,12 +443,18 @@ func (s *Server) Stop() error {
 	return nil
 }
 
-// UpdateAllowlist atomically hot-reloads the effective MITM allowlist while the proxy is running.
+// UpdateAllowlist atomically hot-reloads the effective allowlist while the proxy is running.
 func (s *Server) UpdateAllowlist(allowAll bool, effectiveAllowed []string) {
+	s.UpdateAllowlistRules(allowAll, effectiveAllowed, nil)
+}
+
+// UpdateAllowlistRules atomically hot-reloads explicit allowlist entries and rule-scoped patterns
+// (with per-rule ExcludeDomains) while the proxy is running.
+func (s *Server) UpdateAllowlistRules(allowAll bool, explicitAllowed []string, rules []AllowlistRule) {
 	s.mu.Lock()
 	s.cfg.AllowAll = allowAll
 	s.mu.Unlock()
-	s.allowlistPtr.Store(NewAllowlist(allowAll, effectiveAllowed))
+	s.allowlistPtr.Store(NewAllowlistFromRules(allowAll, explicitAllowed, rules))
 }
 
 // CloseIdleUpstreams closes all cached upstream idle connections, clears per-host transports,
@@ -437,8 +494,12 @@ func (s *Server) ReloadCA(caDir string) error {
 	s.mu.Lock()
 	gen := s.gen
 	running := s.running
-	if running && gen != nil && gen.leafCache != nil {
-		gen.leafCache.ReloadCA(pair)
+	if running && gen != nil {
+		if gen.leafCache != nil {
+			gen.leafCache.ReloadCA(pair)
+		} else {
+			gen.leafCache = NewLeafCertCache(pair, maxLeafCache)
+		}
 		s.restartRequired = false
 	}
 	s.mu.Unlock()
@@ -464,6 +525,30 @@ func (s *Server) targetHTTPSPort(domain string) int {
 		}
 	}
 	return 443
+}
+
+func (s *Server) domainPolicyForHost(domain string) DomainPolicy {
+	if dr, ok := s.upstreamResolver.(DomainPolicyResolver); ok {
+		return dr.DomainPolicyForDomain(domain)
+	}
+	return DomainPolicy{}
+}
+
+func (s *Server) effectiveSNIModeForHost(gen *proxyGeneration, domain string) (mode string, customSNI string, hasExplicitMode bool) {
+	pol := s.domainPolicyForHost(domain)
+	customSNI = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(pol.CustomSNI)), ".")
+	if customSNI != "" && !netguard.IsValidDNSName(customSNI) {
+		customSNI = ""
+	}
+	if m := strings.ToLower(strings.TrimSpace(pol.SNIMode)); m != "" {
+		return m, customSNI, true
+	}
+	if gen != nil {
+		if m := strings.ToLower(strings.TrimSpace(gen.sniMode)); m != "" {
+			return m, customSNI, false
+		}
+	}
+	return "auto", customSNI, false
 }
 
 func (s *Server) activeGeneration() *proxyGeneration {

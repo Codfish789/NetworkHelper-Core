@@ -2,10 +2,14 @@ package runtime
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"sort"
 	"strings"
+	"sync"
 	"time"
+
+	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
 )
 
 const (
@@ -13,22 +17,51 @@ const (
 	netWatchWakeJumpLimit = 60 * time.Second
 )
 
+// Overridable in package tests for fast deterministic verification.
+var (
+	netWatchReprobeDebounce = 5 * time.Second
+	netWatchReprobeCooldown = 60 * time.Second
+	netWatchReprobeTimeout  = 5 * time.Minute
+)
+
 // networkWatcher periodically detects non-loopback network interface address changes and
-// system sleep/wake wall-clock jumps, flushing stale idle connections and DNS caches and
-// kicking any pending startup hosts restoration.
+// system sleep/wake wall-clock jumps, flushing stale idle connections and DNS caches,
+// kicking any pending startup hosts restoration, and triggering a debounced cooldown-guarded
+// background re-probe/apply when acceleration is active.
 type networkWatcher struct {
 	daemon *Daemon
 	bg     bgLoop
+
+	mu             sync.Mutex
+	stopped        bool
+	reprobeCtx     context.Context
+	reprobeCancel  context.CancelFunc
+	debounceTimer  *time.Timer
+	lastReprobeAt  time.Time
+	reprobeRunning bool
+	reprobeWG      sync.WaitGroup
+	reprobeFn      func(context.Context, string) // injectable hook for unit tests
 }
 
 func newNetworkWatcher(d *Daemon) *networkWatcher {
-	return &networkWatcher{daemon: d}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &networkWatcher{
+		daemon:        d,
+		reprobeCtx:    ctx,
+		reprobeCancel: cancel,
+	}
 }
 
 func (w *networkWatcher) Start() {
 	if w == nil || w.daemon == nil {
 		return
 	}
+	w.mu.Lock()
+	if w.stopped || w.reprobeCtx == nil || w.reprobeCtx.Err() != nil {
+		w.reprobeCtx, w.reprobeCancel = context.WithCancel(context.Background())
+		w.stopped = false
+	}
+	w.mu.Unlock()
 	w.bg.start(nil, func(ctx context.Context) {
 		w.run(ctx)
 	})
@@ -38,7 +71,29 @@ func (w *networkWatcher) Stop() {
 	if w == nil {
 		return
 	}
+	w.mu.Lock()
+	w.stopped = true
+	if w.debounceTimer != nil {
+		w.debounceTimer.Stop()
+		w.debounceTimer = nil
+	}
+	cancel := w.reprobeCancel
+	w.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
 	w.bg.stop(2*time.Second, nil)
+
+	done := make(chan struct{})
+	go func() {
+		w.reprobeWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+	}
 }
 
 func (w *networkWatcher) run(ctx context.Context) {
@@ -172,4 +227,117 @@ func (d *Daemon) onNetworkChanged(reason string) {
 		"reason": reason,
 	})
 	d.KickStartupRestore()
+	if d.netWatch != nil && (reason == "interface_change" || reason == "wake_and_interface_change") {
+		d.netWatch.scheduleReprobe(reason)
+	}
+}
+
+func (w *networkWatcher) scheduleReprobe(reason string) {
+	if w == nil || w.daemon == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.stopped || w.reprobeRunning {
+		return
+	}
+	if !w.lastReprobeAt.IsZero() && time.Since(w.lastReprobeAt) < netWatchReprobeCooldown {
+		return
+	}
+	if w.debounceTimer != nil {
+		w.debounceTimer.Stop()
+	}
+	baseCtx := w.reprobeCtx
+	if baseCtx == nil || baseCtx.Err() != nil {
+		return
+	}
+	debounce := netWatchReprobeDebounce
+	if debounce < 0 {
+		debounce = 0
+	}
+	w.debounceTimer = time.AfterFunc(debounce, func() {
+		w.fireReprobe(baseCtx, reason)
+	})
+}
+
+func (w *networkWatcher) fireReprobe(baseCtx context.Context, reason string) {
+	if w == nil || w.daemon == nil || baseCtx.Err() != nil {
+		return
+	}
+	w.mu.Lock()
+	if w.stopped || w.reprobeRunning {
+		w.mu.Unlock()
+		return
+	}
+	if !w.lastReprobeAt.IsZero() && time.Since(w.lastReprobeAt) < netWatchReprobeCooldown {
+		w.mu.Unlock()
+		return
+	}
+	// Trigger only when acceleration is actively applied (hosts.entryCount > 0) and no control-plane job is active.
+	cfg, _ := w.daemon.cfgStore.Snapshot()
+	hSt := w.daemon.hostsMgr.Inspect(cfg.Hosts)
+	if hSt.EntryCount <= 0 {
+		w.mu.Unlock()
+		return
+	}
+	if activeJob, _ := w.daemon.jobs.CurrentState(); activeJob != nil {
+		w.mu.Unlock()
+		w.daemon.logs.Debug("network", "Skipped network-change auto re-probe because a job is already active", map[string]any{
+			"reason": reason,
+			"jobId":  activeJob.JobID,
+		})
+		return
+	}
+	fn := w.reprobeFn
+	w.reprobeRunning = true
+	w.lastReprobeAt = time.Now()
+	w.reprobeWG.Add(1)
+	w.mu.Unlock()
+
+	defer func() {
+		w.mu.Lock()
+		w.reprobeRunning = false
+		w.mu.Unlock()
+		w.reprobeWG.Done()
+	}()
+
+	runCtx, cancel := context.WithTimeout(baseCtx, netWatchReprobeTimeout)
+	defer cancel()
+	if fn != nil {
+		fn(runCtx, reason)
+		return
+	}
+	w.runReprobe(runCtx, reason)
+}
+
+func (w *networkWatcher) runReprobe(ctx context.Context, reason string) {
+	d := w.daemon
+	cfg, _ := d.cfgStore.Snapshot()
+	allRules, _, _ := d.ruleStore.Snapshot()
+	if !anyRulesUseOptimization(allRules, cfg) {
+		return
+	}
+	if activeJob, _ := d.jobs.CurrentState(); activeJob != nil {
+		return
+	}
+	d.logs.Info("network", "Starting debounced background re-probe after network interface change", map[string]any{
+		"reason": reason,
+	})
+	out, err := d.DirectApply(ctx, v1.ProbeJobRequest{
+		Fresh:  true,
+		Source: "netwatch",
+	}, nil)
+	if err != nil {
+		if ctx.Err() == nil {
+			d.logs.Warn("network", fmt.Sprintf("Network-change background re-probe failed: %v", err), map[string]any{
+				"reason": reason,
+				"error":  err.Error(),
+			})
+		}
+		return
+	}
+	d.logs.Info("network", fmt.Sprintf("Network-change auto re-probe applied %d hosts entries", out.EntryCount), map[string]any{
+		"reason":  reason,
+		"entries": out.EntryCount,
+	})
 }

@@ -118,7 +118,7 @@ type ProxyConfig struct {
 	NSSUser                  string   `yaml:"nssUser,omitempty" json:"nssUser,omitempty"`         // Optional Linux username whose Chromium NSS DB (~/.pki/nssdb) is targeted in user mode; cleared in service mode
 	NSSDataHome              string   `yaml:"nssDataHome,omitempty" json:"nssDataHome,omitempty"` // Optional Linux base directory containing .pki/nssdb or pki/nssdb in user mode; cleared in service mode
 	InsecureUpstream         bool     `yaml:"insecureUpstream" json:"insecureUpstream"`
-	SNIMode                  string   `yaml:"sniMode" json:"sniMode"` // auto | real | random | empty | fragment
+	SNIMode                  string   `yaml:"sniMode" json:"sniMode"` // auto | real | random | empty | fragment | passthrough
 	AllowedDomains           []string `yaml:"allowedDomains,omitempty" json:"allowedDomains,omitempty"`
 	AllowAll                 bool     `yaml:"allowAll" json:"allowAll"`
 	IdleTimeoutSec           int      `yaml:"idleTimeoutSec" json:"idleTimeoutSec"`
@@ -492,7 +492,7 @@ type CARotateRequest struct {
 	ReinstallTrust bool `json:"reinstallTrust,omitempty"`
 }
 
-// Rule defines an acceleration rule targeting one or more exact domains.
+// Rule defines an acceleration rule targeting one or more domains (exact or strict *.example.com wildcards).
 type Rule struct {
 	ID              string   `yaml:"id" json:"id"`
 	Name            string   `yaml:"name" json:"name"`
@@ -504,6 +504,13 @@ type Rule struct {
 	Port            int      `yaml:"port,omitempty" json:"port,omitempty"`
 	ProbeURL        string   `yaml:"probeUrl,omitempty" json:"probeUrl,omitempty"`
 	ForceCloudflare bool     `yaml:"forceCloudflare,omitempty" json:"forceCloudflare,omitempty"`
+	SNIMode         string   `yaml:"sniMode,omitempty" json:"sniMode,omitempty"`
+	Mode            string   `yaml:"mode,omitempty" json:"mode,omitempty"`
+	PreferFamily    string   `yaml:"preferFamily,omitempty" json:"preferFamily,omitempty"`
+	TLSCheck        *bool    `yaml:"tlsCheck,omitempty" json:"tlsCheck,omitempty"`
+	CDNProvider     string   `yaml:"cdnProvider,omitempty" json:"cdnProvider,omitempty"`
+	CustomSNI       string   `yaml:"customSni,omitempty" json:"customSni,omitempty"`
+	ExcludeDomains  []string `yaml:"excludeDomains,omitempty" json:"excludeDomains,omitempty"`
 	Note            string   `yaml:"note,omitempty" json:"note,omitempty"`
 	SubscriptionID  string   `yaml:"subscriptionId,omitempty" json:"subscriptionId,omitempty"`
 	Builtin         bool     `yaml:"-" json:"builtin,omitempty"`
@@ -520,6 +527,13 @@ type RulePatch struct {
 	Port            *int      `json:"port,omitempty"`
 	ProbeURL        *string   `json:"probeUrl,omitempty"`
 	ForceCloudflare *bool     `json:"forceCloudflare,omitempty"`
+	SNIMode         *string   `json:"sniMode,omitempty"`
+	Mode            *string   `json:"mode,omitempty"`
+	PreferFamily    *string   `json:"preferFamily,omitempty"`
+	TLSCheck        *bool     `json:"tlsCheck,omitempty"`
+	CDNProvider     *string   `json:"cdnProvider,omitempty"`
+	CustomSNI       *string   `json:"customSni,omitempty"`
+	ExcludeDomains  *[]string `json:"excludeDomains,omitempty"`
 	Note            *string   `json:"note,omitempty"`
 }
 
@@ -629,12 +643,16 @@ type CandidateMetric struct {
 	TCPReachable    bool            `json:"tcpReachable"`
 	TCPLatencyMs    float64         `json:"tcpLatencyMs"`
 	JitterMs        float64         `json:"jitterMs"`
+	TCPSuccesses    int             `json:"tcpSuccesses,omitempty"`
+	TCPAttempts     int             `json:"tcpAttempts,omitempty"`
+	PacketLoss      float64         `json:"packetLoss,omitempty"`
 	ICMPLatencyMs   float64         `json:"icmpLatencyMs,omitempty"`
 	TLSChecked      bool            `json:"tlsChecked"`
 	TLSValid        bool            `json:"tlsValid"`
 	TLSLatencyMs    float64         `json:"tlsLatencyMs,omitempty"`
-	TLSErrorKind    string          `json:"tlsErrorKind,omitempty"` // reset | timeout | cert | refused | other
+	TLSErrorKind    string          `json:"tlsErrorKind,omitempty"` // reset | timeout | cert | alert | http | refused | other
 	TLSError        string          `json:"tlsError,omitempty"`
+	HTTPStatus      int             `json:"httpStatus,omitempty"`
 	DomainTLSValid  map[string]bool `json:"domainTlsValid,omitempty"`
 	ResolvedDomains []string        `json:"resolvedDomains,omitempty"`
 	SpeedBytesSec   float64         `json:"speedBytesSec,omitempty"`
@@ -1042,6 +1060,40 @@ type StateResetResponse struct {
 type SSETicketResponse struct {
 	Ticket    string    `json:"ticket"`
 	ExpiresAt time.Time `json:"expiresAt"`
+}
+
+// DomainDiagnoseRequest requests a targeted single-domain end-to-end diagnostic check.
+type DomainDiagnoseRequest struct {
+	Domain string `json:"domain"`
+	Fresh  bool   `json:"fresh,omitempty"`
+}
+
+// DomainStrategyCheck reports the handshake result of one SNI strategy against a candidate IP.
+type DomainStrategyCheck struct {
+	Strategy  string  `json:"strategy"`
+	OK        bool    `json:"ok"`
+	LatencyMs float64 `json:"latencyMs,omitempty"`
+	ErrorKind string  `json:"errorKind,omitempty"`
+	Error     string  `json:"error,omitempty"`
+}
+
+// DomainDiagnoseReport summarizes DNS, TCP, multi-strategy TLS/SNI, and HTTP reachability for one domain.
+type DomainDiagnoseReport struct {
+	Domain            string                `json:"domain"`
+	MatchedRuleID     string                `json:"matchedRuleId,omitempty"`
+	MatchedRuleName   string                `json:"matchedRuleName,omitempty"`
+	EffectiveMode     string                `json:"effectiveMode"`
+	EffectiveSNIMode  string                `json:"effectiveSniMode"`
+	HostsMappedIP     string                `json:"hostsMappedIp,omitempty"`
+	ResolvedIPs       []string              `json:"resolvedIps"`
+	SelectedIP        string                `json:"selectedIp,omitempty"`
+	TCPLatencyMs      float64               `json:"tcpLatencyMs,omitempty"`
+	Strategies        []DomainStrategyCheck `json:"strategies"`
+	HTTPStatus        int                   `json:"httpStatus,omitempty"`
+	Verdict           string                `json:"verdict"`
+	RecommendedAction string                `json:"recommendedAction,omitempty"`
+	Summary           string                `json:"summary"`
+	DurationMs        int64                 `json:"durationMs"`
 }
 
 // Snapshot is the atomic full-state projection returned by GET /api/v1/snapshot.

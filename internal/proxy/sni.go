@@ -27,7 +27,7 @@ type sniCacheEntry struct {
 // SNIStrategy selects which TLS ClientHello ServerName is sent upstream while ALWAYS
 // verifying the peer certificate chain against the real requested hostname.
 type SNIStrategy struct {
-	mode     string // auto | real | random | empty | fragment
+	mode     string // auto | real | random | empty | fragment | passthrough
 	insecure bool
 	rootCAs  *x509.CertPool
 
@@ -39,7 +39,7 @@ type SNIStrategy struct {
 func NewSNIStrategy(mode string, insecure bool, rootCAs *x509.CertPool) *SNIStrategy {
 	mode = strings.ToLower(strings.TrimSpace(mode))
 	switch mode {
-	case "real", "random", "empty", "fragment", "auto":
+	case "real", "random", "empty", "fragment", "passthrough", "auto":
 	default:
 		mode = "auto"
 	}
@@ -51,13 +51,39 @@ func NewSNIStrategy(mode string, insecure bool, rootCAs *x509.CertPool) *SNIStra
 	}
 }
 
-// AttemptOrder returns the ordered SNI modes to try for realDomain.
+// AttemptOrder returns the ordered SNI modes to try for realDomain using the strategy's default mode.
 // Under "auto", anti-SNI decoy/empty modes are tried before real SNI so SNI Guard
 // actively prevents SNI DPI resets from the first handshake while still verifying realDomain certs.
 func (s *SNIStrategy) AttemptOrder(realDomain string) []string {
-	if s.mode != "auto" {
-		return []string{s.mode}
+	return s.AttemptOrderForMode(realDomain, "", "", false)
+}
+
+// AttemptOrderForMode returns the ordered upstream SNI attempt modes for realDomain taking into
+// account an optional per-rule SNI mode override and/or custom decoy SNI hostname.
+func (s *SNIStrategy) AttemptOrderForMode(realDomain, overrideMode, customSNI string, hasExplicitMode bool) []string {
+	mode := strings.ToLower(strings.TrimSpace(overrideMode))
+	if mode == "" {
+		mode = s.mode
 	}
+	switch mode {
+	case "real", "random", "empty", "fragment", "passthrough", "auto":
+	default:
+		mode = "auto"
+	}
+	customSNI = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(customSNI)), ".")
+	if customSNI != "" && !netguard.IsValidDNSName(customSNI) {
+		customSNI = ""
+	}
+	if mode == "passthrough" {
+		return []string{"fragment"}
+	}
+	if mode != "auto" {
+		if customSNI != "" && (mode == "random" || (!hasExplicitMode && mode == "real")) {
+			return []string{"custom"}
+		}
+		return []string{mode}
+	}
+
 	key := strings.ToLower(strings.TrimSpace(realDomain))
 	now := time.Now()
 	s.mu.RLock()
@@ -69,7 +95,15 @@ func (s *SNIStrategy) AttemptOrder(realDomain string) []string {
 	}
 
 	base := []string{"random", "empty", "fragment", "real"}
-	if cached == "" || cached == "random" {
+	if customSNI != "" {
+		base = []string{"custom", "empty", "fragment", "real"}
+		if cached == "random" {
+			cached = ""
+		}
+	} else if cached == "custom" {
+		cached = ""
+	}
+	if cached == "" || cached == base[0] {
 		return base
 	}
 	out := []string{cached}
@@ -83,7 +117,16 @@ func (s *SNIStrategy) AttemptOrder(realDomain string) []string {
 
 // RecordSuccess remembers a working SNI mode for realDomain under auto mode.
 func (s *SNIStrategy) RecordSuccess(realDomain, mode string) {
-	if s.mode != "auto" {
+	s.RecordSuccessForMode(realDomain, s.mode, mode)
+}
+
+// RecordSuccessForMode remembers a working SNI mode when effectiveMode is "auto".
+func (s *SNIStrategy) RecordSuccessForMode(realDomain, effectiveMode, usedMode string) {
+	eff := strings.ToLower(strings.TrimSpace(effectiveMode))
+	if eff == "" {
+		eff = s.mode
+	}
+	if eff != "auto" {
 		return
 	}
 	now := time.Now()
@@ -99,7 +142,7 @@ func (s *SNIStrategy) RecordSuccess(realDomain, mode string) {
 		}
 	}
 	s.cache[strings.ToLower(strings.TrimSpace(realDomain))] = sniCacheEntry{
-		mode:      mode,
+		mode:      usedMode,
 		expiresAt: now.Add(sniCacheTTL),
 	}
 	s.mu.Unlock()
@@ -107,7 +150,16 @@ func (s *SNIStrategy) RecordSuccess(realDomain, mode string) {
 
 // RecordFailure clears a cached SNI mode so subsequent dials can fall back.
 func (s *SNIStrategy) RecordFailure(realDomain string) {
-	if s.mode != "auto" {
+	s.RecordFailureForMode(realDomain, s.mode)
+}
+
+// RecordFailureForMode clears a cached SNI mode when effectiveMode is "auto".
+func (s *SNIStrategy) RecordFailureForMode(realDomain, effectiveMode string) {
+	eff := strings.ToLower(strings.TrimSpace(effectiveMode))
+	if eff == "" {
+		eff = s.mode
+	}
+	if eff != "auto" {
 		return
 	}
 	s.mu.Lock()
@@ -148,13 +200,29 @@ func (s *SNIStrategy) Snapshot() []v1.ProxySNICacheEntry {
 }
 
 // BuildTLSConfig constructs an upstream tls.Config for the given realDomain and attempt mode.
-// Crucially, even in "random" or "empty" mode, peer certificates MUST still validate against
-// the trusted Root CAs AND match realDomain via VerifyHostname(realDomain).
+// Crucially, even in "random", "custom", or "empty" mode, peer certificates MUST still validate
+// against the trusted Root CAs AND match realDomain via VerifyHostname(realDomain).
 func (s *SNIStrategy) BuildTLSConfig(realDomain, mode string, nextProtos []string) *tls.Config {
+	return s.BuildTLSConfigWithCustomSNI(realDomain, mode, "", nextProtos)
+}
+
+// BuildTLSConfigWithCustomSNI constructs an upstream tls.Config supporting an optional custom
+// decoy wire SNI hostname while strictly validating the server certificate against realDomain.
+func (s *SNIStrategy) BuildTLSConfigWithCustomSNI(realDomain, mode, customSNI string, nextProtos []string) *tls.Config {
 	wireSNI := realDomain
 	switch mode {
+	case "custom":
+		if customSNI != "" {
+			wireSNI = customSNI
+		} else {
+			wireSNI = randomDecoySNI()
+		}
 	case "random":
-		wireSNI = randomDecoySNI()
+		if customSNI != "" {
+			wireSNI = customSNI
+		} else {
+			wireSNI = randomDecoySNI()
+		}
 	case "empty":
 		wireSNI = ""
 	}

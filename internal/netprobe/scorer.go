@@ -41,8 +41,9 @@ func EffectiveLatencyMs(c v1.CandidateMetric) float64 {
 	return c.TCPLatencyMs
 }
 
-// ScoreCandidate calculates a deterministic composite cost (lower is better):
-// cost = latencyWeight * effectiveLatencyMs + speedWeight * speedPenalty(0..100).
+// ScoreCandidate calculates a deterministic composite cost (lower is better), incorporating
+// effective RTT, jitter, packet loss penalty (+ loss * 250.0), real ICMP gentle tie-breaker,
+// and normalized throughput penalty when speedEnabled is true.
 // Unreachable candidates return 0 (never +Inf/NaN) so CandidateMetric remains strictly JSON-serializable;
 // SelectBestForDomain enforces TCPReachable before considering Score.
 func ScoreCandidate(c v1.CandidateMetric, cfg v1.ScoreConfig, speedEnabled bool) float64 {
@@ -58,26 +59,54 @@ func ScoreCandidate(c v1.CandidateMetric, cfg v1.ScoreConfig, speedEnabled bool)
 		jitter = 0
 	}
 	// Small jitter penalty breaks ties toward stable routes.
-	lat += jitter * 0.15
+	baseLat := lat + jitter*0.15
+
+	// Strong packet loss penalty ensures flaky IPs (e.g. 1/6 TCP successes) never beat stable IPs.
+	loss := c.PacketLoss
+	if math.IsNaN(loss) || math.IsInf(loss, 0) || loss < 0 {
+		loss = 0
+	}
+	if loss == 0 && c.TCPAttempts > 0 && c.TCPSuccesses < c.TCPAttempts {
+		loss = float64(c.TCPAttempts-c.TCPSuccesses) / float64(c.TCPAttempts)
+	}
+	if loss > 1 {
+		loss = 1
+	}
+	lossPenalty := loss * 250.0
+
+	// Gentle ICMP tie-breaker when ICMP RTT is positive and appears real (not synthetic local TUN).
+	icmpPenalty := 0.0
+	if !SyntheticLocalTCP(c) && !math.IsNaN(c.ICMPLatencyMs) && !math.IsInf(c.ICMPLatencyMs, 0) && c.ICMPLatencyMs >= 1.0 {
+		syntheticICMP := c.TCPLatencyMs >= 20 && c.ICMPLatencyMs < c.TCPLatencyMs*0.25
+		if !syntheticICMP {
+			icmpPenalty = c.ICMPLatencyMs * 0.10
+		}
+	}
 
 	if !speedEnabled || cfg.SpeedWeight <= 0 {
-		if math.IsNaN(lat) || math.IsInf(lat, 0) || lat < 0 {
+		cost := baseLat + icmpPenalty + lossPenalty
+		if math.IsNaN(cost) || math.IsInf(cost, 0) || cost < 0 {
 			return 9999
 		}
-		return lat
+		return cost
 	}
+
+	// Normalize latency against a 200ms reference scale (0..100+ comparable to speed penalty 0..100)
+	// so speed meaningfully breaks close latency ties without blowing out scale.
+	const refLatencyMs = 200.0
+	latNorm := ((baseLat + icmpPenalty) / refLatencyMs) * 100.0
 
 	// Normalize speed into a 0..100 penalty (10 MB/s -> 0 penalty, 0 B/s -> 100 penalty).
 	const refBytesPerSec = 10.0 * 1024 * 1024
-	penalty := 100.0
+	speedPenalty := 100.0
 	if !math.IsNaN(c.SpeedBytesSec) && !math.IsInf(c.SpeedBytesSec, 0) && c.SpeedBytesSec > 0 {
 		ratio := c.SpeedBytesSec / refBytesPerSec
 		if ratio > 1 {
 			ratio = 1
 		}
-		penalty = (1.0 - ratio) * 100.0
+		speedPenalty = (1.0 - ratio) * 100.0
 	}
-	score := cfg.LatencyWeight*lat + cfg.SpeedWeight*penalty
+	score := cfg.LatencyWeight*latNorm + cfg.SpeedWeight*speedPenalty + lossPenalty
 	if math.IsNaN(score) || math.IsInf(score, 0) || score < 0 {
 		return 9999
 	}
@@ -100,6 +129,10 @@ func SanitizeCandidateMetric(c *v1.CandidateMetric) {
 	c.TLSLatencyMs = clean(c.TLSLatencyMs)
 	c.ICMPLatencyMs = clean(c.ICMPLatencyMs)
 	c.JitterMs = clean(c.JitterMs)
+	c.PacketLoss = clean(c.PacketLoss)
+	if c.PacketLoss > 1 {
+		c.PacketLoss = 1
+	}
 	c.SpeedBytesSec = clean(c.SpeedBytesSec)
 	c.Score = clean(c.Score)
 }

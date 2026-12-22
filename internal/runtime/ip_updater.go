@@ -409,7 +409,7 @@ func (u *IPUpdater) executeAttempt(ctx context.Context, reason string, spacing t
 				affected = append(affected, r.ID)
 				continue
 			}
-			if r.ForceCloudflare && changedSet[netprobe.CDNProviderCloudflare] {
+			if pid := effectiveRuleCDNProvider(r); pid != "" && changedSet[pid] {
 				affected = append(affected, r.ID)
 				continue
 			}

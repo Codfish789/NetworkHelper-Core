@@ -1,6 +1,7 @@
 package netprobe
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
@@ -12,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
@@ -160,9 +162,22 @@ const (
 	TLSKindTimeout TLSErrorKind = "timeout"
 	TLSKindCert    TLSErrorKind = "cert"
 	TLSKindAlert   TLSErrorKind = "alert"
+	TLSKindHTTP    TLSErrorKind = "http"
 	TLSKindRefused TLSErrorKind = "refused"
 	TLSKindOther   TLSErrorKind = "other"
 )
+
+// IsBrokenVhostHTTPStatus reports whether an upstream HTTPS edge returned a status code
+// indicating a broken origin/edge vhost routing error that should disqualify the candidate IP.
+// Normal application statuses (2xx, 3xx, 401, 403, 404, 405, etc.) return false.
+func IsBrokenVhostHTTPStatus(code int) bool {
+	switch code {
+	case 421, 522, 523, 525, 526, 530:
+		return true
+	default:
+		return false
+	}
+}
 
 func isStrictSNIAlertMessage(errMsg string) bool {
 	low := strings.ToLower(errMsg)
@@ -172,15 +187,16 @@ func isStrictSNIAlertMessage(errMsg string) bool {
 }
 
 func isSNIRejectionError(res TLSResult) bool {
-	return res.Kind == TLSKindCert || res.Kind == TLSKindAlert || isStrictSNIAlertMessage(res.Error)
+	return res.Kind == TLSKindCert || res.Kind == TLSKindAlert || res.HTTPStatus == http.StatusMisdirectedRequest || isStrictSNIAlertMessage(res.Error)
 }
 
-// TLSResult reports the outcome of a single TLS handshake verification.
+// TLSResult reports the outcome of a single TLS handshake (and optional lightweight HTTP vhost) verification.
 type TLSResult struct {
-	OK        bool
-	Kind      TLSErrorKind
-	LatencyMs float64
-	Error     string
+	OK         bool
+	Kind       TLSErrorKind
+	LatencyMs  float64
+	HTTPStatus int
+	Error      string
 }
 
 // VerifyTLS connects to ip:port and performs a full TLS handshake with SNI=domain
@@ -195,11 +211,17 @@ func ProbeTLSWithoutSNI(ctx context.Context, lim *Limiter, ip string, port int, 
 	return dialTLS(ctx, lim, ip, port, "", true, timeout, nil)
 }
 
+// SplitTLSClientHelloAtSNI parses a single TLSPlaintext ClientHello record, locates the SNI
+// hostname byte range, and splits it into 2-3 valid TLSPlaintext records cutting across the SNI.
+func SplitTLSClientHelloAtSNI(hello []byte) [][]byte {
+	return netguard.SplitTLSClientHelloAtSNI(hello)
+}
+
 // probeFragmentWrites counts fragmented ClientHello writes performed by probeFragmentingConn (observed in tests).
 var probeFragmentWrites atomic.Int64
 
-// probeFragmentingConn splits the very first outgoing Write (the TLS ClientHello record) into
-// two TCP segments at a randomized offset inside [5, 20] bytes to match proxy "fragment" mode.
+// probeFragmentingConn splits the very first outgoing Write (the TLS ClientHello record) using
+// SNI-aware TLSPlaintext record + TCP segmentation matching proxy "fragment"/"passthrough" mode.
 type probeFragmentingConn struct {
 	net.Conn
 	mu   sync.Mutex
@@ -216,25 +238,8 @@ func (f *probeFragmentingConn) Write(p []byte) (int, error) {
 	if alreadyDone || len(p) <= 6 {
 		return f.Conn.Write(p)
 	}
-	if tc, ok := f.Conn.(interface{ SetNoDelay(bool) error }); ok {
-		_ = tc.SetNoDelay(true)
-	}
-	var rb [1]byte
-	_, _ = rand.Read(rb[:])
-	split := 5 + int(rb[0])%16 // [5, 20]
-	if split >= len(p) {
-		split = len(p) / 2
-	}
-	if split < 1 {
-		split = 1
-	}
 	probeFragmentWrites.Add(1)
-	n1, err := f.Conn.Write(p[:split])
-	if err != nil || n1 < split {
-		return n1, err
-	}
-	n2, err := f.Conn.Write(p[split:])
-	return n1 + n2, err
+	return netguard.WriteFragmentedClientHello(f.Conn, p)
 }
 
 func randomProbeDecoySNI() string {
@@ -243,15 +248,49 @@ func randomProbeDecoySNI() string {
 	return "edge-" + hex.EncodeToString(b[:]) + ".invalid"
 }
 
+// ProbeSingleStrategy tests a single explicit SNI strategy ("real", "random", "empty",
+// "fragment", or "passthrough") against ip:port while strictly validating the server certificate
+// against realDomain and performing a lightweight graceful HTTP vhost sanity check.
+func ProbeSingleStrategy(
+	ctx context.Context,
+	lim *Limiter,
+	ip string,
+	port int,
+	realDomain, strategy, customSNI string,
+	timeout time.Duration,
+	rootCAs *x509.CertPool,
+) TLSResult {
+	switch strings.ToLower(strings.TrimSpace(strategy)) {
+	case "real":
+		return VerifyTLS(ctx, lim, ip, port, realDomain, timeout, rootCAs)
+	case "fragment", "passthrough":
+		return dialTLSMode(ctx, lim, ip, port, realDomain, false, true, timeout, rootCAs)
+	case "empty", "none":
+		return dialTLSCustomVerify(ctx, lim, ip, port, "", realDomain, timeout, rootCAs)
+	default: // "random" / "custom"
+		wireSNI := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(customSNI)), ".")
+		if wireSNI == "" {
+			wireSNI = randomProbeDecoySNI()
+		}
+		return dialTLSCustomVerify(ctx, lim, ip, port, wireSNI, realDomain, timeout, rootCAs)
+	}
+}
+
 // VerifyTLSWithSNIEvasion connects to ip:port using anti-SNI evasion (decoy or empty ServerName)
 // while STILL strictly verifying the peer certificate chain and hostname against realDomain.
 // The total wall-clock budget across fallback modes is partitioned within timeout, while
 // ensuring SNI-based virtual hosts that answer decoy SNI with a default fallback cert
-// (TLSKindCert) immediately try real SNI with sufficient handshake budget.
+// (TLSKindCert) or HTTP 421 immediately try fragmented/real SNI with sufficient handshake budget.
 func VerifyTLSWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, port int, realDomain, sniMode string, timeout time.Duration, rootCAs *x509.CertPool) TLSResult {
+	return VerifyTLSWithSNIEvasionCustom(ctx, lim, ip, port, realDomain, sniMode, "", timeout, rootCAs)
+}
+
+// VerifyTLSWithSNIEvasionCustom is like VerifyTLSWithSNIEvasion with an optional custom decoy SNI.
+func VerifyTLSWithSNIEvasionCustom(ctx context.Context, lim *Limiter, ip string, port int, realDomain, sniMode, customSNI string, timeout time.Duration, rootCAs *x509.CertPool) TLSResult {
 	if timeout <= 0 {
 		timeout = 2 * time.Second
 	}
+	customSNI = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(customSNI)), ".")
 	autoMode := false
 	order := []string{"random", "empty", "fragment", "real"}
 	switch strings.ToLower(strings.TrimSpace(sniMode)) {
@@ -259,7 +298,7 @@ func VerifyTLSWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, port 
 		order = []string{"empty"}
 	case "random", "fake":
 		order = []string{"random"}
-	case "fragment":
+	case "fragment", "passthrough":
 		order = []string{"fragment"}
 	case "real":
 		order = []string{"real"}
@@ -285,7 +324,7 @@ func VerifyTLSWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, port 
 		}
 		if rem <= 0 {
 			// If a prior anti-SNI attempt completed a real TLS exchange and failed only due to
-			// fallback cert mismatch or a strict-SNI TLS alert (e.g., Akamai unrecognized_name /
+			// fallback cert mismatch, HTTP 421, or a strict-SNI TLS alert (e.g., Akamai unrecognized_name /
 			// internal_error), the edge is alive and requires real SNI; do not starve fragment/real.
 			if (mode == "fragment" || mode == "real") && isSNIRejectionError(last) {
 				rem = min(timeout, 1500*time.Millisecond)
@@ -324,7 +363,11 @@ func VerifyTLSWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, port 
 		} else {
 			wireSNI := ""
 			if mode == "random" {
-				wireSNI = randomProbeDecoySNI()
+				if customSNI != "" {
+					wireSNI = customSNI
+				} else {
+					wireSNI = randomProbeDecoySNI()
+				}
 			}
 			res = dialTLSCustomVerify(ctx, nil, ip, port, wireSNI, realDomain, modeTimeout, rootCAs)
 		}
@@ -332,12 +375,16 @@ func VerifyTLSWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, port 
 			return res
 		}
 		last = res
+		// Broken origin/edge HTTP errors (522/523/525/526/530) apply to the IP itself; abort retries early.
+		if res.Kind == TLSKindHTTP && res.HTTPStatus != http.StatusMisdirectedRequest {
+			break
+		}
 		// If fragmented real-SNI already triggered a DPI TCP reset, abort unfragmented real-SNI.
 		if autoMode && mode == "fragment" && res.Kind == TLSKindReset {
 			break
 		}
 		// Under "auto", if decoy SNI ("random") completed TLS cleanly without DPI reset/timeout
-		// and returned a default fallback cert or strict-SNI TLS alert, promote "fragment" (then
+		// and returned a default fallback cert, HTTP 421, or strict-SNI TLS alert, promote "fragment" (then
 		// "real") ahead of "empty" so strict-SNI edges succeed while still resisting SNI DPI.
 		if autoMode && idx == 0 && mode == "random" && isSNIRejectionError(res) && len(order) >= 3 {
 			order = []string{"random", "fragment", "real", "empty"}
@@ -352,15 +399,21 @@ func VerifyTLSWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, port 
 // every domain. Any domain not covered by the shared certificate falls back to per-domain
 // verification when SNI-specific certificate selection applies.
 func VerifyTLSBatchWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, port int, domains []string, sniMode string, timeout time.Duration, rootCAs *x509.CertPool) []TLSResult {
+	return VerifyTLSBatchWithSNIEvasionCustom(ctx, lim, ip, port, domains, sniMode, "", timeout, rootCAs)
+}
+
+// VerifyTLSBatchWithSNIEvasionCustom is like VerifyTLSBatchWithSNIEvasion with an optional custom decoy SNI.
+func VerifyTLSBatchWithSNIEvasionCustom(ctx context.Context, lim *Limiter, ip string, port int, domains []string, sniMode, customSNI string, timeout time.Duration, rootCAs *x509.CertPool) []TLSResult {
 	if len(domains) == 0 {
 		return nil
 	}
 	if len(domains) == 1 {
-		return []TLSResult{VerifyTLSWithSNIEvasion(ctx, lim, ip, port, domains[0], sniMode, timeout, rootCAs)}
+		return []TLSResult{VerifyTLSWithSNIEvasionCustom(ctx, lim, ip, port, domains[0], sniMode, customSNI, timeout, rootCAs)}
 	}
 	if timeout <= 0 {
 		timeout = 2 * time.Second
 	}
+	customSNI = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(customSNI)), ".")
 	autoMode := false
 	order := []string{"random", "empty", "fragment", "real"}
 	normMode := strings.ToLower(strings.TrimSpace(sniMode))
@@ -369,7 +422,7 @@ func VerifyTLSBatchWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, 
 		order = []string{"empty"}
 	case "random", "fake":
 		order = []string{"random"}
-	case "fragment":
+	case "fragment", "passthrough":
 		order = []string{"fragment"}
 	case "real":
 		order = []string{"real"}
@@ -446,7 +499,11 @@ func VerifyTLSBatchWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, 
 		fragmentHello := false
 		switch mode {
 		case "random":
-			wireSNI = randomProbeDecoySNI()
+			if customSNI != "" {
+				wireSNI = customSNI
+			} else {
+				wireSNI = randomProbeDecoySNI()
+			}
 		case "real", "fragment":
 			targetIdx := 0
 			for i := range domains {
@@ -464,7 +521,7 @@ func VerifyTLSBatchWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, 
 		if (mode == "real" || mode == "fragment") && !ok && firstErr.Kind == TLSKindReset {
 			sawRealReset = true
 		}
-		if certPresented || firstErr.Kind == TLSKindCert || firstErr.Kind == TLSKindAlert {
+		if certPresented || firstErr.Kind == TLSKindCert || firstErr.Kind == TLSKindAlert || firstErr.Kind == TLSKindHTTP {
 			sawServerResponse = true
 		}
 		if ok {
@@ -497,6 +554,9 @@ func VerifyTLSBatchWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, 
 				results[i] = batchRes[i]
 			}
 		}
+		if firstErr.Kind == TLSKindHTTP && firstErr.HTTPStatus != http.StatusMisdirectedRequest {
+			break
+		}
 		if autoMode && sawRealReset {
 			break
 		}
@@ -505,12 +565,12 @@ func VerifyTLSBatchWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, 
 		}
 	}
 
-	canUseRealSNI := autoMode || normMode == "real" || normMode == "fragment"
+	canUseRealSNI := autoMode || normMode == "real" || normMode == "fragment" || normMode == "passthrough"
 	// Release the outer sequential slot before fanning out parallel per-domain verification to avoid deadlock when cap(lim)==1.
 	releaseSlot()
 	// If probing with real/fragment SNI already triggered a TCP reset (SNI DPI), abort parallel
 	// per-domain real-SNI fanout so we do not hammer the peer into a DPI RST penalty window.
-	if canUseRealSNI && !sawRealReset && ctx.Err() == nil && (anyOK || (last.Kind != TLSKindRefused && sawServerResponse)) {
+	if canUseRealSNI && !sawRealReset && ctx.Err() == nil && (anyOK || (last.Kind != TLSKindRefused && sawServerResponse && !(last.Kind == TLSKindHTTP && last.HTTPStatus != http.StatusMisdirectedRequest))) {
 		var missing []int
 		for i := range domains {
 			if results[i].OK || i == probedRealIdx {
@@ -523,7 +583,7 @@ func VerifyTLSBatchWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, 
 			if minReal := min(timeout, 1500*time.Millisecond); rem < minReal {
 				rem = minReal
 			}
-			useFragment := normMode == "fragment" || (autoMode && fragmentSucceeded)
+			useFragment := normMode == "fragment" || normMode == "passthrough" || (autoMode && fragmentSucceeded)
 			var wg sync.WaitGroup
 			for _, idx := range missing {
 				wg.Add(1)
@@ -598,6 +658,7 @@ func dialTLSMultiVerify(
 	tlsCfg := &tls.Config{
 		ServerName:         wireSNI,
 		InsecureSkipVerify: true,
+		NextProtos:         []string{"http/1.1"},
 		MinVersion:         tls.VersionTLS12,
 		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 			if len(rawCerts) == 0 {
@@ -674,10 +735,30 @@ func dialTLSMultiVerify(
 		return results, false, false, res
 	}
 	latencyMs := float64(time.Since(tlsStart).Microseconds()) / 1000.0
+	dl, _ := dCtx.Deadline()
+	validMask := make([]bool, len(domains))
+	for i, verr := range perDomErr {
+		validMask[i] = verr == nil
+	}
+	httpStatuses := probeHTTPVhostBatchOnConn(tlsConn, domains, validMask, dl)
 	for i, verr := range perDomErr {
 		if verr == nil {
-			results[i] = TLSResult{OK: true, LatencyMs: latencyMs}
-			anyOK = true
+			code := httpStatuses[i]
+			if IsBrokenVhostHTTPStatus(code) {
+				results[i] = TLSResult{
+					OK:         false,
+					Kind:       TLSKindHTTP,
+					LatencyMs:  latencyMs,
+					HTTPStatus: code,
+					Error:      fmt.Sprintf("upstream HTTP vhost error %d", code),
+				}
+				if firstErr.Error == "" {
+					firstErr = results[i]
+				}
+			} else {
+				results[i] = TLSResult{OK: true, LatencyMs: latencyMs, HTTPStatus: code}
+				anyOK = true
+			}
 		} else {
 			results[i] = TLSResult{OK: false, Kind: ClassifyTLSError(verr), Error: verr.Error()}
 			if firstErr.Error == "" {
@@ -715,6 +796,7 @@ func dialTLSCustomVerify(ctx context.Context, lim *Limiter, ip string, port int,
 	tlsCfg := &tls.Config{
 		ServerName:            wireSNI,
 		InsecureSkipVerify:    true,
+		NextProtos:            []string{"http/1.1"},
 		MinVersion:            tls.VersionTLS12,
 		VerifyPeerCertificate: netguard.VerifyPeerCertificateForHost(realDomain, rootCAs),
 	}
@@ -725,9 +807,22 @@ func dialTLSCustomVerify(ctx context.Context, lim *Limiter, ip string, port int,
 	if err := tlsConn.HandshakeContext(dCtx); err != nil {
 		return TLSResult{OK: false, Kind: ClassifyTLSError(err), Error: err.Error()}
 	}
-	return TLSResult{
-		OK:        true,
-		LatencyMs: float64(time.Since(tlsStart).Microseconds()) / 1000.0,
+	latencyMs := float64(time.Since(tlsStart).Microseconds()) / 1000.0
+	dl, _ := dCtx.Deadline()
+	if code, ok := probeHTTPVhostOnConn(tlsConn, realDomain, dl); !ok {
+		return TLSResult{
+			OK:         false,
+			Kind:       TLSKindHTTP,
+			LatencyMs:  latencyMs,
+			HTTPStatus: code,
+			Error:      fmt.Sprintf("upstream HTTP vhost error %d", code),
+		}
+	} else {
+		return TLSResult{
+			OK:         true,
+			LatencyMs:  latencyMs,
+			HTTPStatus: code,
+		}
 	}
 }
 
@@ -763,6 +858,7 @@ func dialTLSMode(ctx context.Context, lim *Limiter, ip string, port int, sni str
 		ServerName:         sni,
 		InsecureSkipVerify: skipVerify,
 		RootCAs:            rootCAs,
+		NextProtos:         []string{"http/1.1"},
 		MinVersion:         tls.VersionTLS12,
 	}
 	var wireConn net.Conn = rawConn
@@ -776,10 +872,172 @@ func dialTLSMode(ctx context.Context, lim *Limiter, ip string, port int, sni str
 	if err := tlsConn.HandshakeContext(dCtx); err != nil {
 		return TLSResult{OK: false, Kind: ClassifyTLSError(err), Error: err.Error()}
 	}
+	latencyMs := float64(time.Since(tlsStart).Microseconds()) / 1000.0
+	if !skipVerify && sni != "" {
+		dl, _ := dCtx.Deadline()
+		if code, ok := probeHTTPVhostOnConn(tlsConn, sni, dl); !ok {
+			return TLSResult{
+				OK:         false,
+				Kind:       TLSKindHTTP,
+				LatencyMs:  latencyMs,
+				HTTPStatus: code,
+				Error:      fmt.Sprintf("upstream HTTP vhost error %d", code),
+			}
+		} else {
+			return TLSResult{
+				OK:         true,
+				LatencyMs:  latencyMs,
+				HTTPStatus: code,
+			}
+		}
+	}
 	return TLSResult{
 		OK:        true,
-		LatencyMs: float64(time.Since(tlsStart).Microseconds()) / 1000.0,
+		LatencyMs: latencyMs,
 	}
+}
+
+const (
+	httpVhostCheckTimeout = 600 * time.Millisecond
+	httpVhostMinBudget    = 80 * time.Millisecond
+	httpVhostMaxHeaderLen = 8192
+)
+
+// probeHTTPVhostOnConn sends a lightweight HEAD / check on an already-established TLS connection
+// and rejects only direct HTTP responses with broken edge/vhost status codes (421/522/523/525/526/530).
+// Non-HTTP TLS endpoints, immediate closes, timeouts, and normal 2xx/3xx/401/403/404/405 responses pass gracefully.
+func probeHTTPVhostOnConn(tlsConn *tls.Conn, domain string, outerDeadline time.Time) (int, bool) {
+	statuses := probeHTTPVhostBatchOnConn(tlsConn, []string{domain}, []bool{true}, outerDeadline)
+	code := statuses[0]
+	if IsBrokenVhostHTTPStatus(code) {
+		return code, false
+	}
+	return code, true
+}
+
+func probeHTTPVhostBatchOnConn(tlsConn *tls.Conn, domains []string, valid []bool, outerDeadline time.Time) map[int]int {
+	out := make(map[int]int)
+	if tlsConn == nil || len(domains) == 0 {
+		return out
+	}
+	proto := tlsConn.ConnectionState().NegotiatedProtocol
+	if proto != "" && proto != "http/1.1" {
+		return out
+	}
+	var targetIdxs []int
+	for i, d := range domains {
+		if i < len(valid) && valid[i] && strings.TrimSpace(d) != "" {
+			targetIdxs = append(targetIdxs, i)
+		}
+	}
+	if len(targetIdxs) == 0 {
+		return out
+	}
+
+	br := bufio.NewReaderSize(tlsConn, 4096)
+	for pos, domIdx := range targetIdxs {
+		dom := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domains[domIdx])), ".")
+		if dom == "" || strings.ContainsAny(dom, "\r\n \t") {
+			continue
+		}
+		now := time.Now()
+		dl := now.Add(httpVhostCheckTimeout)
+		if !outerDeadline.IsZero() && outerDeadline.Before(dl) {
+			dl = outerDeadline
+		}
+		if dl.Sub(now) < httpVhostMinBudget {
+			break
+		}
+		_ = tlsConn.SetDeadline(dl)
+
+		connHdr := "keep-alive"
+		if pos == len(targetIdxs)-1 {
+			connHdr = "close"
+		}
+		reqStr := fmt.Sprintf("HEAD / HTTP/1.1\r\nHost: %s\r\nUser-Agent: NetworkHelper-Core/%s\r\nConnection: %s\r\n\r\n", dom, buildinfo.Version, connHdr)
+		if _, err := io.WriteString(tlsConn, reqStr); err != nil {
+			break
+		}
+		statusLine, err := readBoundedLine(br, 512)
+		if err != nil {
+			break
+		}
+		code, ok := parseHTTPStatusLine(statusLine)
+		if !ok {
+			break
+		}
+		out[domIdx] = code
+		if pos == len(targetIdxs)-1 {
+			break
+		}
+		// Drain remaining HEAD response headers (HEAD never has a body) to check keep-alive eligibility.
+		serverClose := false
+		totalRead := len(statusLine)
+		lines := 0
+		for {
+			line, lerr := readBoundedLine(br, 1024)
+			if lerr != nil {
+				serverClose = true
+				break
+			}
+			totalRead += len(line)
+			lines++
+			trimmed := strings.TrimRight(line, "\r\n")
+			if trimmed == "" {
+				break
+			}
+			if totalRead > httpVhostMaxHeaderLen || lines > 64 {
+				serverClose = true
+				break
+			}
+			if strings.HasPrefix(strings.ToLower(trimmed), "connection:") &&
+				strings.Contains(strings.ToLower(trimmed), "close") {
+				serverClose = true
+			}
+		}
+		if serverClose {
+			break
+		}
+	}
+	return out
+}
+
+func readBoundedLine(br *bufio.Reader, limit int) (string, error) {
+	var buf []byte
+	for {
+		frag, err := br.ReadSlice('\n')
+		if len(buf)+len(frag) > limit {
+			return "", errors.New("line exceeds limit")
+		}
+		buf = append(buf, frag...)
+		if err == nil {
+			return string(buf), nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		return "", err
+	}
+}
+
+func parseHTTPStatusLine(line string) (int, bool) {
+	line = strings.TrimRight(line, "\r\n")
+	if !strings.HasPrefix(line, "HTTP/1.") {
+		return 0, false
+	}
+	sp := strings.IndexByte(line, ' ')
+	if sp < 0 || sp+4 > len(line) {
+		return 0, false
+	}
+	rest := strings.TrimLeft(line[sp+1:], " ")
+	if len(rest) < 3 {
+		return 0, false
+	}
+	code, err := strconv.Atoi(rest[:3])
+	if err != nil || code < 100 || code > 599 {
+		return 0, false
+	}
+	return code, true
 }
 
 // ClassifyTLSError categorizes handshake errors to separate SNI DPI resets/timeouts from cert errors.
@@ -833,6 +1091,8 @@ func ClassifyTLSError(err error) TLSErrorKind {
 // MeasureThroughputWithSNI measures HTTPS download throughput against ip:port while optionally
 // applying anti-SNI evasion (decoy/empty/fragmented wire SNI with strict X.509 verification
 // against domain) so throughput probing succeeds on SNI-blocked targets in combined mode.
+// Allows up to 2 safe same-host HTTPS redirects (staying pinned to ip:port) and falls back
+// once from default /favicon.ico to https://{domain}/ on 404 or tiny (<512B) bodies.
 func MeasureThroughputWithSNI(
 	ctx context.Context,
 	lim *Limiter,
@@ -845,8 +1105,28 @@ func MeasureThroughputWithSNI(
 	sniMode string,
 	rootCAs *x509.CertPool,
 ) float64 {
-	if probeURL == "" {
+	return MeasureThroughputWithSNICustom(ctx, lim, ip, port, domain, probeURL, budget, maxBytes, useSNIEvasion, sniMode, "", rootCAs)
+}
+
+// MeasureThroughputWithSNICustom is like MeasureThroughputWithSNI with an optional custom decoy SNI.
+func MeasureThroughputWithSNICustom(
+	ctx context.Context,
+	lim *Limiter,
+	ip string,
+	port int,
+	domain, probeURL string,
+	budget time.Duration,
+	maxBytes int64,
+	useSNIEvasion bool,
+	sniMode, customSNI string,
+	rootCAs *x509.CertPool,
+) float64 {
+	trimmedProbeURL := strings.TrimSpace(probeURL)
+	isDefaultFavicon := trimmedProbeURL == "" || trimmedProbeURL == "https://{domain}/favicon.ico"
+	if trimmedProbeURL == "" {
 		probeURL = "https://{domain}/favicon.ico"
+	} else {
+		probeURL = trimmedProbeURL
 	}
 	cleanIP := strings.Trim(strings.TrimSpace(ip), "[]")
 	parsedIP, ipErr := netip.ParseAddr(cleanIP)
@@ -860,9 +1140,14 @@ func MeasureThroughputWithSNI(
 	}
 	hasDomainPlaceholder := strings.Contains(probeURL, "{domain}")
 	targetURL := strings.ReplaceAll(probeURL, "{domain}", domain)
+	parsedInitial, uerr := url.Parse(targetURL)
+	if uerr != nil {
+		return 0
+	}
 	if _, err := netguard.ValidateOutboundURL(targetURL, false); err != nil {
 		return 0
 	}
+	expectedHost := strings.ToLower(parsedInitial.Hostname())
 	if budget <= 0 {
 		budget = 3 * time.Second
 	}
@@ -876,6 +1161,7 @@ func MeasureThroughputWithSNI(
 		defer lim.Release()
 	}
 
+	customSNI = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(customSNI)), ".")
 	autoMode := false
 	modes := []string{"real"}
 	if useSNIEvasion {
@@ -884,7 +1170,7 @@ func MeasureThroughputWithSNI(
 			modes = []string{"empty"}
 		case "random", "fake":
 			modes = []string{"random"}
-		case "fragment":
+		case "fragment", "passthrough":
 			modes = []string{"fragment"}
 		case "real":
 			modes = []string{"real"}
@@ -911,7 +1197,7 @@ func MeasureThroughputWithSNI(
 				modeBudget = 200 * time.Millisecond
 			}
 		}
-		reqCtx, cancel := context.WithTimeout(ctx, modeBudget)
+
 		var tlsCfg *tls.Config
 		if mode == "real" || mode == "fragment" {
 			tlsCfg = &tls.Config{
@@ -923,7 +1209,11 @@ func MeasureThroughputWithSNI(
 		} else {
 			wireSNI := ""
 			if mode == "random" {
-				wireSNI = randomProbeDecoySNI()
+				if customSNI != "" {
+					wireSNI = customSNI
+				} else {
+					wireSNI = randomProbeDecoySNI()
+				}
 			}
 			tlsCfg = &tls.Config{
 				ServerName:            wireSNI,
@@ -934,58 +1224,93 @@ func MeasureThroughputWithSNI(
 			}
 		}
 
-		safeDial := netguard.SafeDialContext(modeBudget)
 		fragmentHello := mode == "fragment"
-		// Use DialTLSContext so net/http.Transport does not overwrite an intentionally empty
-		// TLS ServerName with the URL host in "empty" SNI evasion mode.
-		tr := &http.Transport{
-			Proxy:                 nil,
-			DisableKeepAlives:     true,
-			DisableCompression:    true,
-			TLSHandshakeTimeout:   modeBudget,
-			ResponseHeaderTimeout: modeBudget,
-			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				return safeDial(ctx, "tcp", pinnedAddr)
-			},
-			DialTLSContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				conn, err := safeDial(ctx, "tcp", pinnedAddr)
-				if err != nil {
-					return nil, err
-				}
-				var wireConn net.Conn = conn
-				if fragmentHello {
-					wireConn = &probeFragmentingConn{Conn: conn}
-				}
-				tlsConn := tls.Client(wireConn, tlsCfg.Clone())
-				if err := tlsConn.HandshakeContext(ctx); err != nil {
-					_ = conn.Close()
-					return nil, err
-				}
-				return tlsConn, nil
-			},
-		}
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
-		if err != nil {
-			tr.CloseIdleConnections()
-			cancel()
-			return 0
-		}
-		if hasDomainPlaceholder {
-			req.Host = domain
-		}
-		req.Header.Set("User-Agent", "NetworkHelper-Core/"+buildinfo.Version)
+		measureURL := func(rawURL string, perReqBudget time.Duration) (bytesRead int64, elapsed float64, statusCode int, err error) {
+			reqCtx, cancel := context.WithTimeout(ctx, perReqBudget)
+			defer cancel()
+			safeDial := netguard.SafeDialContext(perReqBudget)
+			// Use DialTLSContext so net/http.Transport does not overwrite an intentionally empty
+			// TLS ServerName with the URL host in "empty" SNI evasion mode.
+			tr := &http.Transport{
+				Proxy:                 nil,
+				DisableKeepAlives:     true,
+				DisableCompression:    true,
+				TLSHandshakeTimeout:   perReqBudget,
+				ResponseHeaderTimeout: perReqBudget,
+				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					return safeDial(ctx, "tcp", pinnedAddr)
+				},
+				DialTLSContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					conn, err := safeDial(ctx, "tcp", pinnedAddr)
+					if err != nil {
+						return nil, err
+					}
+					var wireConn net.Conn = conn
+					if fragmentHello {
+						wireConn = &probeFragmentingConn{Conn: conn}
+					}
+					tlsConn := tls.Client(wireConn, tlsCfg.Clone())
+					if err := tlsConn.HandshakeContext(ctx); err != nil {
+						_ = conn.Close()
+						return nil, err
+					}
+					return tlsConn, nil
+				},
+			}
+			defer tr.CloseIdleConnections()
 
-		client := &http.Client{
-			Transport: tr,
-			Timeout:   modeBudget,
-			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
+			req, rerr := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
+			if rerr != nil {
+				return 0, 0, 0, rerr
+			}
+			if hasDomainPlaceholder {
+				req.Host = domain
+			}
+			req.Header.Set("User-Agent", "NetworkHelper-Core/"+buildinfo.Version)
+
+			client := &http.Client{
+				Transport: tr,
+				Timeout:   perReqBudget,
+				CheckRedirect: func(nextReq *http.Request, via []*http.Request) error {
+					if len(via) > 2 {
+						return errors.New("stopped after 2 redirects")
+					}
+					if nextReq.URL == nil || !strings.EqualFold(nextReq.URL.Scheme, "https") {
+						return errors.New("non-https redirect blocked")
+					}
+					if !strings.EqualFold(nextReq.URL.Hostname(), expectedHost) {
+						return errors.New("cross-host redirect blocked")
+					}
+					if hasDomainPlaceholder {
+						nextReq.Host = domain
+					}
+					nextReq.Header.Set("User-Agent", "NetworkHelper-Core/"+buildinfo.Version)
+					return nil
+				},
+			}
+			resp, derr := client.Do(req)
+			if derr != nil {
+				return 0, 0, 0, derr
+			}
+			defer resp.Body.Close()
+
+			statusCode = resp.StatusCode
+			if statusCode < 200 || statusCode >= 300 {
+				return 0, 0, statusCode, nil
+			}
+			bodyStart := time.Now()
+			n, _ := io.Copy(io.Discard, io.LimitReader(resp.Body, maxBytes))
+			elapsed = time.Since(bodyStart).Seconds()
+			if elapsed < 1e-4 {
+				// Guard against coarse OS monotonic timer granularity on fast local/cached replies.
+				elapsed = 1e-4
+			}
+			return n, elapsed, statusCode, nil
 		}
-		resp, err := client.Do(req)
+
+		modeDeadline := time.Now().Add(modeBudget)
+		n, elapsed, statusCode, err := measureURL(targetURL, modeBudget)
 		if err != nil {
-			tr.CloseIdleConnections()
-			cancel()
 			kind := ClassifyTLSError(err)
 			if autoMode && mode == "fragment" && kind == TLSKindReset {
 				break
@@ -997,28 +1322,22 @@ func MeasureThroughputWithSNI(
 			}
 			continue
 		}
-		isRedirect := resp.StatusCode == http.StatusMovedPermanently ||
-			resp.StatusCode == http.StatusFound ||
-			resp.StatusCode == http.StatusSeeOther ||
-			resp.StatusCode == http.StatusTemporaryRedirect ||
-			resp.StatusCode == http.StatusPermanentRedirect
-		if resp.StatusCode < 200 || resp.StatusCode >= 400 || isRedirect {
-			_ = resp.Body.Close()
-			tr.CloseIdleConnections()
-			cancel()
-			continue
-		}
-		bodyStart := time.Now()
-		n, _ := io.Copy(io.Discard, io.LimitReader(resp.Body, maxBytes))
-		_ = resp.Body.Close()
-		tr.CloseIdleConnections()
-		cancel()
-		elapsed := time.Since(bodyStart).Seconds()
-		if n > 0 {
-			// Guard against coarse OS monotonic timer granularity on fast local/cached replies.
-			if elapsed < 1e-4 {
-				elapsed = 1e-4
+
+		if isDefaultFavicon && (statusCode == http.StatusNotFound || (statusCode >= 200 && statusCode < 300 && n < 512)) {
+			if fbRem := time.Until(modeDeadline); fbRem >= 100*time.Millisecond && ctx.Err() == nil {
+				fallbackURL := "https://" + domain + "/"
+				if _, verr := netguard.ValidateOutboundURL(fallbackURL, false); verr == nil {
+					fbN, fbElapsed, fbStatus, fbErr := measureURL(fallbackURL, fbRem)
+					if fbErr == nil && fbStatus >= 200 && fbStatus < 300 && fbN > n {
+						n = fbN
+						elapsed = fbElapsed
+						statusCode = fbStatus
+					}
+				}
 			}
+		}
+
+		if statusCode >= 200 && statusCode < 300 && n > 0 {
 			return float64(n) / elapsed
 		}
 	}

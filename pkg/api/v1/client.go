@@ -685,6 +685,12 @@ func (c *Client) DoctorWithLang(ctx context.Context, lang string) (DoctorReport,
 	return out, err
 }
 
+func (c *Client) DiagnoseDomain(ctx context.Context, req DomainDiagnoseRequest) (DomainDiagnoseReport, error) {
+	var out DomainDiagnoseReport
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/diagnostics/domain", req, &out)
+	return out, err
+}
+
 func (c *Client) Locales(ctx context.Context) (LocalesResponse, error) {
 	return c.LocalesWithLang(ctx, "")
 }

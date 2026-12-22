@@ -857,6 +857,22 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("GET /api/v1/doctor", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, s.daemon.RunDoctorLocalized(r.Context(), r.URL.Query().Get("lang"), r.Header.Get("Accept-Language")))
 	})
+	m.HandleFunc("POST /api/v1/diagnostics/domain", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		var req v1.DomainDiagnoseRequest
+		if err := decodeJSON(w, r, &req, 64*1024); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		rep, err := s.daemon.DiagnoseDomain(r.Context(), req)
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, rep)
+	})
 	m.HandleFunc("GET /api/v1/logs", func(w http.ResponseWriter, r *http.Request) {
 		level := strings.TrimSpace(r.URL.Query().Get("level"))
 		if level != "" {

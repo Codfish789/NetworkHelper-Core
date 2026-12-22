@@ -149,26 +149,37 @@ func (s *Server) transportForHost(gen *proxyGeneration, host, scheme string) *ht
 
 // evictTransport removes a host's cached transport (closing dead/idle H2/H1 sockets immediately)
 // and places failedIP into a short-TTL cooldown so subsequent requests prioritize healthy backups.
-func (s *Server) evictTransport(gen *proxyGeneration, host, scheme, failedIP string) {
+// When an expected old transport is provided, the cached entry is removed only if it still points
+// to that transport so concurrent failures on a stale connection cannot evict a healthy replacement.
+func (s *Server) evictTransport(gen *proxyGeneration, host, scheme, failedIP string, oldTr ...*http.Transport) {
 	if gen == nil {
 		return
+	}
+	var expected *http.Transport
+	if len(oldTr) > 0 {
+		expected = oldTr[0]
 	}
 	key := scheme + "|" + host
 	gen.transportMu.Lock()
 	if elem, ok := gen.transports[key]; ok {
-		if gen.transportLRU != nil {
-			gen.transportLRU.Remove(elem)
+		entry, _ := elem.Value.(*transportCacheEntry)
+		if expected == nil || (entry != nil && entry.tr == expected) {
+			if gen.transportLRU != nil {
+				gen.transportLRU.Remove(elem)
+			}
+			if entry != nil && entry.tr != nil {
+				entry.tr.CloseIdleConnections()
+			}
+			delete(gen.transports, key)
 		}
-		if entry, ok := elem.Value.(*transportCacheEntry); ok && entry.tr != nil {
-			entry.tr.CloseIdleConnections()
-		}
-		delete(gen.transports, key)
 	}
 	gen.transportMu.Unlock()
 	if failedIP != "" {
 		gen.markIPUnhealthy(failedIP, unhealthyIPCooldown)
 	}
 }
+
+var errAllCandidatesExcluded = errors.New("all upstream candidates excluded")
 
 const (
 	primaryDialHeadStart        = 80 * time.Millisecond
@@ -280,7 +291,7 @@ func (s *Server) dialUpstreamTCPWithGen(gen *proxyGeneration, ctx context.Contex
 		} else {
 			freshIPs := s.freshCandidatesExcluding(ctx, domain, exclude)
 			if len(freshIPs) == 0 {
-				return nil, "", fmt.Errorf("all upstream candidates for %s are excluded and no fresh candidates available", domain)
+				return nil, "", fmt.Errorf("all upstream candidates for %s are excluded and no fresh candidates available: %w", domain, errAllCandidatesExcluded)
 			}
 			ips = freshIPs
 			usedFresh = true
@@ -480,8 +491,9 @@ func isSNIOrCertRejection(err error) bool {
 
 func (s *Server) dialUpstreamTLSInfo(gen *proxyGeneration, ctx context.Context, domain string, port int, nextProtos []string) (net.Conn, string, string, error) {
 	start := time.Now()
-	modes := gen.sniStrategy.AttemptOrder(domain)
-	autoMode := strings.EqualFold(strings.TrimSpace(gen.sniMode), "auto") || strings.TrimSpace(gen.sniMode) == ""
+	effSNIMode, customSNI, hasExplicitMode := s.effectiveSNIModeForHost(gen, domain)
+	modes := gen.sniStrategy.AttemptOrderForMode(domain, effSNIMode, customSNI, hasExplicitMode)
+	autoMode := effSNIMode == "auto" || effSNIMode == ""
 	// When a single fixed SNI mode is configured (e.g. "empty" or "random"), allow trying a second
 	// candidate IP if the first IP accepted synthetic local TCP but failed TLS handshake.
 	singleMode := len(modes) == 1
@@ -490,6 +502,7 @@ func (s *Server) dialUpstreamTLSInfo(gen *proxyGeneration, ctx context.Context, 
 		attemptModes = []string{modes[0], modes[0]}
 	}
 	failedIPs := make(map[string]bool)
+	triedIPMode := make(map[string]bool)
 	failedV4 := false
 	failedV6 := false
 	markFailedIP := func(ip string) {
@@ -526,17 +539,40 @@ func (s *Server) dialUpstreamTLSInfo(gen *proxyGeneration, ctx context.Context, 
 		}
 		rawConn, upIP, err := s.dialUpstreamTCPWithGen(gen, ctx, domain, port, failedIPs)
 		if err != nil {
-			s.emitLog("debug", fmt.Sprintf("Upstream TCP dial failed for %s", domain), map[string]any{
-				"host":       domain,
-				"sniMode":    mode,
-				"outcome":    "tcp_dial_failed",
-				"durationMs": time.Since(start).Milliseconds(),
-				"error":      err.Error(),
-			})
-			return nil, "", mode, err
+			if errors.Is(err, errAllCandidatesExcluded) && !singleMode && len(failedIPs) > 0 && ctx.Err() == nil {
+				// All known candidate IPs failed under an earlier SNI mode (e.g. a single-IP Anycast
+				// origin like github.com resetting decoy/empty SNI with TCP EOF/RST). Soft-reuse the
+				// candidate pool so remaining SNI strategies (such as fragment or real) still run.
+				softConn, softIP, softErr := s.dialUpstreamTCPWithGen(gen, ctx, domain, port, nil)
+				if softErr == nil && !triedIPMode[softIP+"|"+mode] {
+					rawConn, upIP, err = softConn, softIP, nil
+				} else {
+					if softConn != nil {
+						_ = softConn.Close()
+					}
+					if lastErr == nil {
+						lastErr = err
+					}
+					break
+				}
+			}
+			if err != nil {
+				s.emitLog("debug", fmt.Sprintf("Upstream TCP dial failed for %s", domain), map[string]any{
+					"host":       domain,
+					"sniMode":    mode,
+					"outcome":    "tcp_dial_failed",
+					"durationMs": time.Since(start).Milliseconds(),
+					"error":      err.Error(),
+				})
+				if lastErr == nil {
+					lastErr = err
+				}
+				break
+			}
 		}
+		triedIPMode[upIP+"|"+mode] = true
 		lastIP = upIP
-		tlsCfg := gen.sniStrategy.BuildTLSConfig(domain, mode, nextProtos)
+		tlsCfg := gen.sniStrategy.BuildTLSConfigWithCustomSNI(domain, mode, customSNI, nextProtos)
 		var wireConn net.Conn = rawConn
 		if mode == "fragment" {
 			wireConn = &fragmentingConn{Conn: rawConn}
@@ -546,7 +582,8 @@ func (s *Server) dialUpstreamTLSInfo(gen *proxyGeneration, ctx context.Context, 
 		err = tlsConn.HandshakeContext(hsCtx)
 		cancel()
 		if err == nil {
-			gen.sniStrategy.RecordSuccess(domain, mode)
+			gen.clearIPUnhealthy(upIP)
+			gen.sniStrategy.RecordSuccessForMode(domain, effSNIMode, mode)
 			gen.setLastHostIP(domain, upIP)
 			s.emitLog("debug", fmt.Sprintf("Upstream TLS handshake succeeded for %s", domain), map[string]any{
 				"host":       domain,
@@ -564,8 +601,8 @@ func (s *Server) dialUpstreamTLSInfo(gen *proxyGeneration, ctx context.Context, 
 		if !singleMode && mode != "real" && sniReject {
 			// The upstream IP completed a real TLS exchange and merely rejected decoy/empty SNI
 			// (e.g., Akamai default cert or TLS unrecognized_name/internal_error alert). Do NOT
-			// burn this healthy IP in failedIPs; promote "fragment" (real SNI split across TCP
-			// segments) first and "real" as fallback.
+			// burn this healthy IP in failedIPs; promote "fragment" (real SNI split across TLS
+			// records + TCP segments) first and "real" as fallback.
 			if autoMode {
 				if mode != "fragment" && promoteMode("fragment", idx) {
 					continue
@@ -590,7 +627,9 @@ func (s *Server) dialUpstreamTLSInfo(gen *proxyGeneration, ctx context.Context, 
 		if altIPs := s.alternateFamilyCandidates(ctx, domain, failedIPs, wantV6); len(altIPs) > 0 {
 			altIPs = orderAndCapCandidates(gen, altIPs)
 			altModes := []string{"fragment", "random", "real"}
-			if !autoMode {
+			if customSNI != "" && autoMode {
+				altModes = []string{"fragment", "custom", "real"}
+			} else if !autoMode {
 				altModes = modes
 			}
 			for _, mode := range altModes {
@@ -603,7 +642,7 @@ func (s *Server) dialUpstreamTLSInfo(gen *proxyGeneration, ctx context.Context, 
 					break
 				}
 				lastIP = upIP
-				tlsCfg := gen.sniStrategy.BuildTLSConfig(domain, mode, nextProtos)
+				tlsCfg := gen.sniStrategy.BuildTLSConfigWithCustomSNI(domain, mode, customSNI, nextProtos)
 				var wireConn net.Conn = rawConn
 				if mode == "fragment" {
 					wireConn = &fragmentingConn{Conn: rawConn}
@@ -613,7 +652,8 @@ func (s *Server) dialUpstreamTLSInfo(gen *proxyGeneration, ctx context.Context, 
 				err := tlsConn.HandshakeContext(hsCtx)
 				cancel()
 				if err == nil {
-					gen.sniStrategy.RecordSuccess(domain, mode)
+					gen.clearIPUnhealthy(upIP)
+					gen.sniStrategy.RecordSuccessForMode(domain, effSNIMode, mode)
 					gen.setLastHostIP(domain, upIP)
 					s.emitLog("debug", fmt.Sprintf("Upstream TLS handshake succeeded via cross-family fallback for %s", domain), map[string]any{
 						"host":       domain,
@@ -634,16 +674,16 @@ func (s *Server) dialUpstreamTLSInfo(gen *proxyGeneration, ctx context.Context, 
 		}
 	}
 
-	gen.sniStrategy.RecordFailure(domain)
+	gen.sniStrategy.RecordFailureForMode(domain, effSNIMode)
 	s.emitLog("debug", fmt.Sprintf("Upstream TLS handshake failed for %s", domain), map[string]any{
 		"host":       domain,
 		"upstream":   lastIP,
-		"sniMode":    gen.sniMode,
+		"sniMode":    effSNIMode,
 		"outcome":    "tls_failed",
 		"durationMs": time.Since(start).Milliseconds(),
 		"error":      fmt.Sprint(lastErr),
 	})
-	return nil, lastIP, gen.sniMode, lastErr
+	return nil, lastIP, effSNIMode, lastErr
 }
 
 func (s *Server) alternateFamilyCandidates(ctx context.Context, domain string, exclude map[string]bool, wantV6 bool) []string {

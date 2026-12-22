@@ -113,6 +113,10 @@ type Daemon struct {
 	healthUpstreamPort           int
 	healthAllowLoopbackUpstreams bool
 	measureSeedBatchFn           func(context.Context, []candSeed, int) []v1.CandidateMetric
+	diagnoseResolveFn            func(context.Context, string, bool) ([]string, error)
+	diagnoseTCPFn                func(context.Context, string, int, time.Duration) netprobe.TCPMeasurement
+	diagnoseStrategyFn           func(context.Context, string, int, string, string, string, time.Duration) netprobe.TLSResult
+	diagnoseAllowLoopback        bool
 }
 
 // NewDaemon initializes and wires all Core subsystems for dataDir.
@@ -502,68 +506,46 @@ func (d *Daemon) OptimizedUpstreams() map[string][]string {
 	return cloneUpstreamsMap(d.optimizedUpstreams)
 }
 
-func domainMatchesPattern(domain, pattern string) bool {
-	domain = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
-	pattern = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(pattern)), ".")
-	if domain == "" || pattern == "" {
-		return false
-	}
-	if domain == pattern {
-		return true
-	}
-	if strings.HasPrefix(pattern, "*.") {
-		suffix := pattern[1:] // ".example.com"
-		return len(domain) > len(suffix) && strings.HasSuffix(domain, suffix)
-	}
-	return false
-}
-
 // UpstreamPortForDomain implements proxy.UpstreamPortResolver using enabled rules' configured ports.
 func (d *Daemon) UpstreamPortForDomain(domain string) int {
 	rules, _, _ := d.ruleStore.Snapshot()
-	for _, r := range rules {
-		if !r.Enabled {
-			continue
-		}
-		for _, pat := range r.Domains {
-			if domainMatchesPattern(domain, pat) {
-				return catalog.EffectivePort(r)
-			}
-		}
+	if r, _, ok := findMatchingRule(rules, domain); ok {
+		return catalog.EffectivePort(r)
 	}
 	return 443
 }
 
-// LookupLocalDNS answers accelerated exact and wildcard rule domains for the optional loopback DNS forwarder.
+// DomainPolicyForDomain implements proxy.DomainPolicyResolver supplying per-rule SNI mode
+// and optional decoy customSNI overrides (honoring wildcard patterns and excludeDomains).
+func (d *Daemon) DomainPolicyForDomain(domain string) proxy.DomainPolicy {
+	rules, _, _ := d.ruleStore.Snapshot()
+	if r, _, ok := findMatchingRule(rules, domain); ok {
+		return proxy.DomainPolicy{
+			SNIMode:   strings.ToLower(strings.TrimSpace(r.SNIMode)),
+			CustomSNI: effectiveRuleCustomSNI(r),
+		}
+	}
+	return proxy.DomainPolicy{}
+}
+
+// LookupLocalDNS answers accelerated exact and wildcard rule domains for the optional loopback DNS forwarder,
+// honoring per-rule excludeDomains and per-rule mode overrides.
 func (d *Daemon) LookupLocalDNS(domain string) ([]netip.Addr, bool) {
 	dom := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
 	if dom == "" {
 		return nil, false
 	}
 	cfg, _ := d.cfgStore.Snapshot()
-	if !cfg.Modes.SNIGuard && !cfg.Modes.HostsOptimize {
-		return nil, false
-	}
 	rules, _, _ := d.ruleStore.Snapshot()
-	matchedRule := false
-	for _, r := range rules {
-		if !r.Enabled {
-			continue
-		}
-		for _, pat := range r.Domains {
-			if domainMatchesPattern(dom, pat) {
-				matchedRule = true
-				break
-			}
-		}
-		if matchedRule {
-			break
-		}
-	}
-	if !matchedRule {
+	matchedRule, matchedPat, ok := findMatchingRule(rules, dom)
+	if !ok {
 		return nil, false
 	}
-	if cfg.Modes.SNIGuard && d.proxySrv.Status().Running {
+	effMode := effectiveRuleMode(matchedRule, cfg)
+	if effMode == "disabled" {
+		return nil, false
+	}
+	if (effMode == "sni_guard" || effMode == "combined") && d.proxySrv.Status().Running {
 		lb := strings.TrimSpace(cfg.Hosts.LoopbackIP)
 		if lb == "" {
 			lb = "127.0.0.1"
@@ -574,6 +556,9 @@ func (d *Daemon) LookupLocalDNS(domain string) ([]netip.Addr, bool) {
 	}
 	d.snapMu.RLock()
 	ips := append([]string(nil), d.optimizedUpstreams[dom]...)
+	if len(ips) == 0 && matchedPat != "" && matchedPat != dom {
+		ips = append([]string(nil), d.optimizedUpstreams[matchedPat]...)
+	}
 	d.snapMu.RUnlock()
 	if len(ips) == 0 {
 		return nil, false
@@ -1013,16 +998,25 @@ func (d *Daemon) collectCandidatesForDomain(ctx context.Context, domain string, 
 		}
 	}
 
-	if !forceDNS && cfg.Modes.HostsOptimize && cfg.Modes.SNIGuard {
+	rules, _, _ := d.ruleStore.Snapshot()
+	matchedRule, matchedPat, hasMatchedRule := findMatchingRule(rules, domain)
+	useOptimized := cfg.Modes.HostsOptimize && cfg.Modes.SNIGuard
+	if hasMatchedRule {
+		useOptimized = effectiveRuleMode(matchedRule, cfg) == "combined"
+	}
+
+	if !forceDNS && useOptimized {
 		d.snapMu.RLock()
 		optIPs := append([]string(nil), d.optimizedUpstreams[domain]...)
+		if len(optIPs) == 0 && matchedPat != "" && matchedPat != domain {
+			optIPs = append([]string(nil), d.optimizedUpstreams[matchedPat]...)
+		}
 		d.snapMu.RUnlock()
 		for _, ip := range optIPs {
 			add(ip)
 		}
 	}
 
-	rules, _, _ := d.ruleStore.Snapshot()
 	var resolveDoms []string
 	seenResolve := map[string]bool{}
 	addResolveDom := func(rd string) {
@@ -1034,25 +1028,16 @@ func (d *Daemon) collectCandidatesForDomain(ctx context.Context, domain string, 
 		resolveDoms = append(resolveDoms, rd)
 	}
 	for _, r := range rules {
-		if !r.Enabled {
+		if !r.Enabled || !catalog.RuleMatchesDomain(r, domain) {
 			continue
 		}
-		matched := false
-		for _, dom := range r.Domains {
-			if strings.EqualFold(strings.TrimSuffix(strings.TrimSpace(dom), "."), domain) {
-				matched = true
-				break
+		if !forceDNS {
+			for _, sip := range r.StaticIPs {
+				add(sip)
 			}
 		}
-		if matched {
-			if !forceDNS {
-				for _, sip := range r.StaticIPs {
-					add(sip)
-				}
-			}
-			for _, rd := range r.ResolveDomains {
-				addResolveDom(rd)
-			}
+		for _, rd := range r.ResolveDomains {
+			addResolveDom(rd)
 		}
 	}
 	if !forceDNS && len(ips) > 0 {
@@ -1108,14 +1093,11 @@ func (d *Daemon) collectCandidatesForDomain(ctx context.Context, domain string, 
 			}
 		}
 		for _, r := range rules {
-			if !r.Enabled || !r.ForceCloudflare {
+			if !r.Enabled || !catalog.RuleMatchesDomain(r, domain) {
 				continue
 			}
-			for _, dom := range r.Domains {
-				if strings.EqualFold(strings.TrimSuffix(strings.TrimSpace(dom), "."), domain) {
-					seenProv[netprobe.CDNProviderCloudflare] = true
-					break
-				}
+			if pid := effectiveRuleCDNProvider(r); pid != "" {
+				seenProv[pid] = true
 			}
 		}
 		for _, pid := range netprobe.CDNProviderOrder() {

@@ -218,9 +218,19 @@ func (d *Daemon) RunHealthCheck(ctx context.Context, rep JobReporter) (v1.Health
 	proxyDialAddr, proxyListenHost, proxyPort := resolveProxyListenInfo(proxySt.Listen, cfg.Proxy.Listen)
 	sniMode := effectiveHealthSNIMode(proxySt.SNIMode, cfg.Proxy.SNIMode)
 
+	ruleByID := rulesByIDMap(rules)
 	portByRule := make(map[string]int, len(rules))
 	for _, r := range rules {
 		portByRule[r.ID] = catalog.EffectivePort(r)
+	}
+	ruleForEntry := func(ent v1.HostsEntry) v1.Rule {
+		if r, ok := ruleByID[ent.RuleID]; ok {
+			return r
+		}
+		if r, _, ok := findMatchingRule(rules, ent.Domain); ok {
+			return r
+		}
+		return v1.Rule{}
 	}
 
 	entries := hStatus.Entries
@@ -312,16 +322,20 @@ func (d *Daemon) RunHealthCheck(ctx context.Context, rep JobReporter) (v1.Health
 		idx         int
 		ent         v1.HostsEntry
 		probePort   int
+		tlsCheck    bool
+		sniMode     string
+		customSNI   string
 		cands       []string
 		anyTCP      bool
 		bestLatency float64
 		lastErr     string
 	}
 	type pendingDirect struct {
-		idx    int
-		ent    v1.HostsEntry
-		port   int
-		tcpRes netprobe.TCPMeasurement
+		idx       int
+		ent       v1.HostsEntry
+		port      int
+		customSNI string
+		tcpRes    netprobe.TCPMeasurement
 	}
 	var (
 		pendMu        sync.Mutex
@@ -345,7 +359,18 @@ func (d *Daemon) RunHealthCheck(ctx context.Context, rep JobReporter) (v1.Health
 			case <-ctx.Done():
 				return
 			}
+			rule := ruleForEntry(ent)
+			ruleTLSCheck := effectiveRuleTLSCheck(rule, cfg)
+			ruleFamily := effectiveRulePreferFamily(rule, cfg)
+			ruleCustomSNI := effectiveRuleCustomSNI(rule)
+			ruleSNIMode := sniMode
+			if override := strings.ToLower(strings.TrimSpace(rule.SNIMode)); override != "" {
+				ruleSNIMode = override
+			}
 			upstreamPort := portByRule[ent.RuleID]
+			if upstreamPort <= 0 && rule.ID != "" {
+				upstreamPort = catalog.EffectivePort(rule)
+			}
 			if upstreamPort <= 0 {
 				upstreamPort = 443
 			}
@@ -399,7 +424,7 @@ func (d *Daemon) RunHealthCheck(ctx context.Context, rep JobReporter) (v1.Health
 						rawCands, cerr := d.healthCandidatesForDomain(ctx, ent.Domain)
 						var cands []string
 						if cerr == nil {
-							cands = filterAndOrderHealthCandidates(rawCands, cfg.Probe.PreferFamily, d.healthAllowLoopbackUpstreams, maxLoopbackUpstreamHealthCandidates)
+							cands = filterAndOrderHealthCandidates(rawCands, ruleFamily, d.healthAllowLoopbackUpstreams, maxLoopbackUpstreamHealthCandidates)
 						}
 						if len(cands) == 0 {
 							item.Healthy = false
@@ -414,6 +439,9 @@ func (d *Daemon) RunHealthCheck(ctx context.Context, rep JobReporter) (v1.Health
 							idx:       idx,
 							ent:       ent,
 							probePort: probePort,
+							tlsCheck:  ruleTLSCheck,
+							sniMode:   ruleSNIMode,
+							customSNI: ruleCustomSNI,
 							cands:     cands,
 							lastErr:   "upstream TCP connection failed",
 						})
@@ -437,14 +465,15 @@ func (d *Daemon) RunHealthCheck(ctx context.Context, rep JobReporter) (v1.Health
 				item.Healthy = false
 				item.Error = "TCP connection failed"
 				markDone(idx, item, fmt.Sprintf("Checked %s (%s)", ent.Domain, ent.IP))
-			} else if cfg.Probe.TLSCheck {
+			} else if ruleTLSCheck {
 				report.Items[idx] = item
 				pendMu.Lock()
 				directTLSPend = append(directTLSPend, &pendingDirect{
-					idx:    idx,
-					ent:    ent,
-					port:   port,
-					tcpRes: tcpRes,
+					idx:       idx,
+					ent:       ent,
+					port:      port,
+					customSNI: ruleCustomSNI,
+					tcpRes:    tcpRes,
 				})
 				pendMu.Unlock()
 			} else {
@@ -455,17 +484,22 @@ func (d *Daemon) RunHealthCheck(ctx context.Context, rep JobReporter) (v1.Health
 	}
 	wg.Wait()
 
-	// Phase 2: batch direct-mode TLS checks per (IP, port) so SAN-sharing domains reuse handshakes.
+	// Phase 2: batch direct-mode TLS checks per (IP, port, customSNI) so SAN-sharing domains reuse handshakes.
 	if len(directTLSPend) > 0 && ctx.Err() == nil {
-		groups := make(map[tcpKey][]*pendingDirect)
+		type directTLSKey struct {
+			ip        string
+			port      int
+			customSNI string
+		}
+		groups := make(map[directTLSKey][]*pendingDirect)
 		for _, pd := range directTLSPend {
-			k := tcpKey{ip: pd.ent.IP, port: pd.port}
+			k := directTLSKey{ip: pd.ent.IP, port: pd.port, customSNI: pd.customSNI}
 			groups[k] = append(groups[k], pd)
 		}
 		var dwg sync.WaitGroup
 		for k, list := range groups {
 			dwg.Add(1)
-			go func(key tcpKey, items []*pendingDirect) {
+			go func(key directTLSKey, items []*pendingDirect) {
 				defer dwg.Done()
 				select {
 				case sem <- struct{}{}:
@@ -478,10 +512,10 @@ func (d *Daemon) RunHealthCheck(ctx context.Context, rep JobReporter) (v1.Health
 					doms[i] = pd.ent.Domain
 				}
 				var tlsResults []netprobe.TLSResult
-				if len(doms) == 1 {
+				if len(doms) == 1 && key.customSNI == "" {
 					tlsResults = []netprobe.TLSResult{netprobe.VerifyTLS(ctx, lim, key.ip, key.port, doms[0], timeout, d.healthTLSRootCAs)}
 				} else {
-					tlsResults = netprobe.VerifyTLSBatchWithSNIEvasion(ctx, lim, key.ip, key.port, doms, "real", timeout, d.healthTLSRootCAs)
+					tlsResults = netprobe.VerifyTLSBatchWithSNIEvasionCustom(ctx, lim, key.ip, key.port, doms, "real", key.customSNI, timeout, d.healthTLSRootCAs)
 				}
 				for i, pd := range items {
 					item := report.Items[pd.idx]
@@ -563,53 +597,65 @@ func (d *Daemon) RunHealthCheck(ctx context.Context, rep JobReporter) (v1.Health
 					}
 					pl.anyTCP = true
 				}
-				if !cfg.Probe.TLSCheck {
-					for _, pl := range items {
+				type sniGroupKey struct {
+					sniMode   string
+					customSNI string
+				}
+				tlsGroups := make(map[sniGroupKey][]*pendingLoopback)
+				for _, pl := range items {
+					if !pl.tlsCheck {
 						item := report.Items[pl.idx]
 						item.TCPReachable = true
 						item.Healthy = true
 						item.LatencyMs = tcpRes.MedianMs
 						markDone(pl.idx, item, fmt.Sprintf("Checked %s (%s)", pl.ent.Domain, pl.ent.IP))
+						continue
 					}
+					gk := sniGroupKey{sniMode: pl.sniMode, customSNI: pl.customSNI}
+					tlsGroups[gk] = append(tlsGroups[gk], pl)
+				}
+				if len(tlsGroups) == 0 {
 					return
 				}
-				// Deduplicate domain names in this (IP, port) batch before calling VerifyTLSBatchWithSNIEvasion.
-				sort.Slice(items, func(i, j int) bool { return items[i].ent.Domain < items[j].ent.Domain })
-				domSet := make(map[string]int, len(items))
-				doms := make([]string, 0, len(items))
-				for _, pl := range items {
-					norm := strings.ToLower(strings.TrimSpace(pl.ent.Domain))
-					if _, ok := domSet[norm]; !ok {
-						domSet[norm] = len(doms)
-						doms = append(doms, pl.ent.Domain)
-					}
-				}
-				tlsResults := netprobe.VerifyTLSBatchWithSNIEvasion(ctx, lim, key.ip, key.port, doms, sniMode, timeout, d.healthTLSRootCAs)
 				var retry []*pendingLoopback
-				for _, pl := range items {
-					norm := strings.ToLower(strings.TrimSpace(pl.ent.Domain))
-					dIdx := domSet[norm]
-					var tr netprobe.TLSResult
-					if dIdx < len(tlsResults) {
-						tr = tlsResults[dIdx]
+				for gk, groupItems := range tlsGroups {
+					// Deduplicate domain names in this (IP, port, sniMode, customSNI) batch.
+					sort.Slice(groupItems, func(i, j int) bool { return groupItems[i].ent.Domain < groupItems[j].ent.Domain })
+					domSet := make(map[string]int, len(groupItems))
+					doms := make([]string, 0, len(groupItems))
+					for _, pl := range groupItems {
+						norm := strings.ToLower(strings.TrimSpace(pl.ent.Domain))
+						if _, ok := domSet[norm]; !ok {
+							domSet[norm] = len(doms)
+							doms = append(doms, pl.ent.Domain)
+						}
 					}
-					if tr.OK {
-						item := report.Items[pl.idx]
-						item.TCPReachable = true
-						item.TLSValid = true
-						item.Healthy = true
-						item.LatencyMs = netprobe.EffectiveLatencyMs(v1.CandidateMetric{
-							IP:           key.ip,
-							TCPReachable: true,
-							TCPLatencyMs: tcpRes.MedianMs,
-							TLSChecked:   true,
-							TLSValid:     true,
-							TLSLatencyMs: tr.LatencyMs,
-						})
-						markDone(pl.idx, item, fmt.Sprintf("Checked %s (%s)", pl.ent.Domain, pl.ent.IP))
-					} else {
-						pl.lastErr = "upstream TLS check failed: " + tr.Error
-						retry = append(retry, pl)
+					tlsResults := netprobe.VerifyTLSBatchWithSNIEvasionCustom(ctx, lim, key.ip, key.port, doms, gk.sniMode, gk.customSNI, timeout, d.healthTLSRootCAs)
+					for _, pl := range groupItems {
+						norm := strings.ToLower(strings.TrimSpace(pl.ent.Domain))
+						dIdx := domSet[norm]
+						var tr netprobe.TLSResult
+						if dIdx < len(tlsResults) {
+							tr = tlsResults[dIdx]
+						}
+						if tr.OK {
+							item := report.Items[pl.idx]
+							item.TCPReachable = true
+							item.TLSValid = true
+							item.Healthy = true
+							item.LatencyMs = netprobe.EffectiveLatencyMs(v1.CandidateMetric{
+								IP:           key.ip,
+								TCPReachable: true,
+								TCPLatencyMs: tcpRes.MedianMs,
+								TLSChecked:   true,
+								TLSValid:     true,
+								TLSLatencyMs: tr.LatencyMs,
+							})
+							markDone(pl.idx, item, fmt.Sprintf("Checked %s (%s)", pl.ent.Domain, pl.ent.IP))
+						} else {
+							pl.lastErr = "upstream TLS check failed: " + tr.Error
+							retry = append(retry, pl)
+						}
 					}
 				}
 				if len(retry) > 0 {

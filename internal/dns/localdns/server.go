@@ -20,11 +20,27 @@ import (
 )
 
 const (
-	defaultAnswerTTL   uint32 = 60
-	maxDNSPacketBytes         = 4096
-	maxConcurrentQuery        = 64
-	queryTimeout              = 4 * time.Second
+	defaultAnswerTTL     uint32 = 60
+	minUpstreamAnswerTTL uint32 = 15
+	maxUpstreamAnswerTTL uint32 = 3600
+	maxDNSPacketBytes           = 4096
+	maxConcurrentQuery          = 64
+	queryTimeout                = 4 * time.Second
 )
+
+func clampAnswerTTL(d time.Duration) uint32 {
+	if d <= 0 {
+		return defaultAnswerTTL
+	}
+	secs := uint32(d / time.Second)
+	if secs < minUpstreamAnswerTTL {
+		return minUpstreamAnswerTTL
+	}
+	if secs > maxUpstreamAnswerTTL {
+		return maxUpstreamAnswerTTL
+	}
+	return secs
+}
 
 // LookupFunc resolves an accelerated domain (exact or wildcard-matched) locally.
 // If matched is true, addrs (possibly empty for the queried family) are returned with NOERROR/NODATA.
@@ -304,8 +320,34 @@ func (s *Server) handleQuery(ctx context.Context, req []byte) []byte {
 	if q.QuestionClass != wire.ClassIN {
 		return wire.BuildResponse(req, q, wire.RCodeRefused, nil, 0)
 	}
+	// Suppress QUIC/HTTP3 upgrade advertisements (HTTPS Type 65 / SVCB Type 64) for matched
+	// accelerated/SNI-guarded rule domains by returning NOERROR/NODATA so browsers route HTTPS
+	// over TCP to 127.0.0.1:443 instead of bypassing SNI Guard via UDP/443 QUIC.
+	if q.QuestionType == wire.TypeHTTPS || q.QuestionType == wire.TypeSVCB {
+		if s.lookup != nil {
+			if _, matched := s.lookup(q.QuestionName); matched {
+				s.queriesLocal.Add(1)
+				return wire.BuildResponse(req, q, wire.RCodeNoError, nil, defaultAnswerTTL)
+			}
+		}
+	}
+	// Forward all non-A/AAAA RR types (CNAME, TXT, SRV, MX, PTR, NS, SOA, CAA, and non-rule
+	// HTTPS/SVCB) verbatim as raw wire DNS packets to the upstream resolver cascade.
 	if q.QuestionType != wire.TypeA && q.QuestionType != wire.TypeAAAA {
-		return wire.BuildResponse(req, q, wire.RCodeNotImp, nil, 0)
+		if s.resolver == nil {
+			return wire.BuildResponse(req, q, wire.RCodeServFail, nil, 0)
+		}
+		cas := s.resolver()
+		if cas == nil {
+			return wire.BuildResponse(req, q, wire.RCodeServFail, nil, 0)
+		}
+		qCtx, cancel := context.WithTimeout(ctx, queryTimeout)
+		defer cancel()
+		rawResp, ferr := cas.ForwardRaw(qCtx, req)
+		if ferr != nil || len(rawResp) < 12 {
+			return wire.BuildResponse(req, q, wire.RCodeServFail, nil, 0)
+		}
+		return rawResp
 	}
 	if s.lookup != nil {
 		if addrs, matched := s.lookup(q.QuestionName); matched {
@@ -335,5 +377,5 @@ func (s *Server) handleQuery(ctx context.Context, req []byte) []byte {
 			addrs = append(addrs, a.Unmap())
 		}
 	}
-	return wire.BuildResponse(req, q, wire.RCodeNoError, addrs, defaultAnswerTTL)
+	return wire.BuildResponse(req, q, wire.RCodeNoError, addrs, clampAnswerTTL(res.TTL))
 }
