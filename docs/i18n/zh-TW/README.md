@@ -24,22 +24,24 @@
 
 ### 解析與探測管線
 
-1. **分級加密 DNS 串聯解析**：使用純 Go 實作的 RFC 1035 協定編解碼器解析候選 A/AAAA 紀錄，優先經由加密層級（RFC 8484 DoH 與 RFC 7858 DoT，支援提前結束的法定人數機制）查詢，必要時回退至公開 UDP DNS 與選用的系統解析器，並搭配 singleflight 去重與 TTL 快取。
-2. **多廠商 CDN 邊緣 IP 池**：偵測並展開 6 家 CDN 廠商（`Cloudflare`、`Fastly`、`AWS CloudFront`、`Akamai`、`Gcore`、`Bunny CDN`）的邊緣 IP 候選集合，結合內建網段、具磁碟快取的 HTTPS 即時公開來源擷取，以及使用者自訂 IP 覆寫。
-3. **多輪並行探測**：並行執行 TCP 連線、選用 ICMP、TLS-SNI 憑證／交握驗證與選用 HTTPS 下載吞吐量基準測試。能偵測由本機 TUN 介面偽造的 TCP 交握（本機 TUN 在抵達遠端邊緣節點前即終止 TCP），並改以真實遠端 TLS 交握 RTT 排序候選節點，而非失真的本機 TCP 延遲。
+1. **分級加密 DNS 串聯解析**：使用純 Go 實作的 RFC 1035 協定編解碼器解析候選 A/AAAA 紀錄，優先經由加密層級（RFC 8484 DoH 與 RFC 7858 DoT，支援提前結束的法定人數機制）查詢，必要時回退至公開 UDP DNS 與選用的系統解析器，並搭配 singleflight 去重、TTL 快取及快取命中率遙測。選用的本機回環 DNS 轉發器（`dnsServer.listen`）支援精確與 `*.example.com` 萬用字元規則，並針對加速網域抑制 `HTTPS`/`SVCB` QUIC 升級通告。
+2. **多廠商與自訂 CDN 邊緣 IP 池**：支援偵測並展開 8 家內建 CDN 廠商（`cloudflare`、`fastly`、`cloudfront`、`akamai`、`gcore`、`bunny`、`google-gfe`、`azure-frontdoor`）以及使用者在 `probe.cdnCustomIPs`（公網 IP/CIDR）與 `probe.cdnSources`（HTTPS 來源）中自訂的 CDN 廠商 ID（`^[a-z0-9][a-z0-9-]{1,31}$`）。
+3. **多輪並行探測與單規則覆寫**：並行執行 TCP 連線、選用 ICMP、TLS-SNI 憑證／交握驗證與選用 HTTPS 下載吞吐量基準測試（每條規則支援最多 3 個網域的多網域回退測速）。規則支援細粒度覆寫（`mode`、`sniMode`、`customSni`、`preferFamily`、`tlsCheck`、`cdnProvider`、`excludeDomains` 與 `*.example.com` 萬用字元），並以真實遠端 TLS 交握 RTT 排序以避免本機 TUN 介面造成的延遲失真。
 
-### 交易式 Hosts 管理與本機反 SNI 代理
+### 交易式 Hosts 管理與本機反 SNI 代理（嚴格單機回環）
 
-- **交易式 Hosts 管理**：透過作業系統檔案鎖（`flock` / `LockFileEx`）序列化更新並執行原子檔案取代，寫入範圍嚴格限制於 `#networkhelper-start` 與 `#networkhelper-end` 標記之間。互動式套用遵循「先預覽後提交（Preview-then-Commit）」流程，一次性計畫綁定設定版本、規則版本與 hosts 摘要，並提供不可變的初始基準備份、帶時間戳記的歷史備份及多作業系統 DNS 快取清除。
-- **故障關閉本機 TLS 反向代理**：僅繫結本機回環介面，將允許清單中的網域透過上游 SNI 規避策略（`auto` / `real` / `random` / `empty` / `fragment`）轉發至上游，同時嚴格針對真實目標主機名稱驗證上游 TLS 憑證。未符合 SNI 的連線將以原始 TCP 通道透傳，不進行 TLS 終止。支援按需產生、輪替 Root CA，並安裝至作業系統與 Chromium NSS 信任存放區。
+- **交易式 Hosts 管理**：透過作業系統檔案鎖（`flock` / `LockFileEx`）序列化更新並執行原子檔案取代，寫入範圍嚴格限制於 `#networkhelper-start` 與 `#networkhelper-end` 標記之間。支援選用的雙堆疊回環寫入（`hosts.dualStackLoopback: true` 同時輸出 `loopbackIP` 與 `::1` 並盡力啟動 `[::1]` 代理監聽），亦提供先預覽後提交、不可變基準備份、歷史備份及多作業系統 DNS 快取清除。
+- **故障關閉本機 TLS 反向代理與正向代理**：
+  - **反向代理（`proxy.listen`、`proxy.httpListen`、`proxy.extraPorts`）**：僅繫結本機回環介面（透過 `extraPorts` 最多追加 8 個回環 HTTPS 連接埠），將允許清單網域經由上游 SNI 規避策略（`auto` / `real` / `random` / `empty` / `fragment` / `passthrough`）轉發並嚴格驗證上游憑證。`passthrough` 提供零 MITM 的 ClientHello SNI 分片透傳，無需本機 Root CA；完整保留 HTTP/2 回應 Trailer 以支援 gRPC。
+  - **本機 QUIC 阻斷（`proxy.blockQuic`）**：選用繫結回環 UDP 連接埠丟棄本機 QUIC 封包，促使瀏覽器迅速回退至 TCP/443。
+  - **本機正向代理（`proxy.forwardListen`）**：選用雙協定回環監聽器，自動處理 HTTP `CONNECT` 與 SOCKS5（`CONNECT` IPv4/網域/IPv6），強制允許清單與 SSRF 公網 IP 檢查、複用 Core 最佳化上游 IP 表並對 HTTPS 執行零 MITM SNI 分片。
+  - **CA 信任管理**：支援按需產生、輪替 Root CA，安裝至作業系統與 Chromium NSS 信任存放區（Windows 非提權時自動回退至 `CurrentUser\Root`），並提供 Firefox 企業原則範本（`GET /api/v1/ca/firefox-policy`）。
 
-### 控制平面與自動化
+### 控制平面、診斷、遙測與自動化
 
-- **多傳輸通道 Control API v1**：於以下傳輸通道提供完全一致的 HTTP/1.1 JSON + SSE 協定：
-  - **本機回環 HTTP+SSE**：常數時間 Bearer 權杖驗證、一次性 30 秒 SSE 票證、回環 `Host` 標頭強制檢查，以及 `Origin` / `Sec-Fetch-Site` 來源檢查。
-  - **Unix 網域通訊端（Linux/macOS）**：`0700` 上層目錄權限、`0600` 通訊端權限，以及 `SO_PEERCRED` / `LOCAL_PEERCRED` 對端 UID 驗證。
-  - **Windows 具名管線**：明確 SDDL DACL（僅允許 `SYSTEM`、`BUILTIN\Administrators` 與 `OWNER RIGHTS (OW)`）、拒絕遠端用戶端連線，以及用戶端的伺服器擁有者 SID 驗證。
-- **訂閱、排程與可觀測性**：支援僅限 HTTPS 的雲端規則／IP 訂閱（支援 ETag、SHA-256 及選用 Ed25519 簽章驗證）；支援排程 IP 清單自動更新與週期性吞吐量測速；提供經敏感資訊遮蔽的結構化日誌（環形緩衝區、依大小輪替的私密日誌檔、稽核日誌、去識別化診斷支援套件與 Prometheus 指標）。
+- **多傳輸通道 Control API v1**：於本機回環 HTTP+SSE、Unix 網域通訊端（`0700`/`0600` + `SO_PEERCRED`）及 Windows 具名管線（顯式 SDDL DACL + 擁有者 SID 驗證）提供完全一致的協定。
+- **診斷、即時遙測與歷史趨勢**：提供單網域端到端診斷（`POST /api/v1/diagnostics/domain`，含 5 秒 DNS 回退與 `HTTPS`(65) ECH 偵測）、有界即時代理網域流量統計（`GET` / `DELETE /api/v1/proxy/stats`）、200 點持久化探測歷史（`GET /api/v1/diagnostics/history`）、`doctor` VPN/TUN/Clash 衝突偵測（`vpn-conflict`）與擴展 Prometheus OpenMetrics 指標。
+- **多格式規則匯入、訂閱、無介面告警與設定遷移**：`POST /api/v1/rules/import` 自動辨識 CloudPack YAML/JSON、Clash/Mihomo、Hosts、Geosite 與純網域清單；提供具冷卻去抖與 SSRF 防護的無介面告警（`webhook`、`telegram`、`gotify`、`bark`，含 `POST /api/v1/alerts/test`）、HTTPS 雲端訂閱（ETag / SHA-256 / Ed25519）、定時 IP 更新與測速，以及自動 `config.yaml` Schema 遷移（`schemaVersion: 2`）。
 
 ## 使用方式
 

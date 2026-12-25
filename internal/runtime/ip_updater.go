@@ -513,6 +513,15 @@ func (u *IPUpdater) executeAttempt(ctx context.Context, reason string, spacing t
 	if finalErr != nil {
 		fields["error"] = finalErr.Error()
 		u.daemon.logs.Warn("ip-auto-update", msg, fields)
+		if u.daemon.alerts != nil {
+			u.daemon.alerts.Notify(
+				"ip_update_fail",
+				reason,
+				"IP Auto-Update Failed",
+				fmt.Sprintf("IP pool refresh failed (%s): %v", reason, finalErr),
+				fields,
+			)
+		}
 	} else {
 		u.daemon.logs.Info("ip-auto-update", msg, fields)
 	}

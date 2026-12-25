@@ -145,12 +145,27 @@ type PoolDigestSnapshot struct {
 
 // ChangedProviders returns the sorted list of CDN provider IDs whose sampled candidate pool changed.
 func (s PoolDigestSnapshot) ChangedProviders(other PoolDigestSnapshot) []string {
+	seen := make(map[string]bool, len(s.Providers)+len(other.Providers))
 	var changed []string
-	for _, pid := range cdnProviderOrder {
+	check := func(pid string) {
+		if seen[pid] {
+			return
+		}
+		seen[pid] = true
 		if s.Providers[pid] != other.Providers[pid] {
 			changed = append(changed, pid)
 		}
 	}
+	for _, pid := range cdnProviderOrder {
+		check(pid)
+	}
+	for pid := range s.Providers {
+		check(pid)
+	}
+	for pid := range other.Providers {
+		check(pid)
+	}
+	sort.Strings(changed)
 	return changed
 }
 
@@ -172,7 +187,7 @@ func (p *CloudflarePool) ContentDigest() string {
 
 // ProviderDigest returns the stable 16-hex-character digest for a single CDN provider's sampled pool.
 func (p *CloudflarePool) ProviderDigest(providerID string) string {
-	pid, ok := NormalizeCDNProviderID(providerID)
+	pid, ok := NormalizeConfigurableCDNProviderID(providerID)
 	if !ok {
 		return ""
 	}
@@ -205,12 +220,26 @@ func (p *CloudflarePool) DigestSnapshot() PoolDigestSnapshot {
 	base := append([]string(nil), p.baseIPs...)
 	extra, sub := p.snapshotDynamicIPsLocked()
 	provSubIPs := p.snapshotAllProviderSubIPsLocked()
-	provIPs := make(map[string][]string, len(cdnProviderOrder))
+	provIPs := make(map[string][]string, len(p.providerStates))
+	allIDs := make([]string, 0, len(p.providerStates))
+	seenID := make(map[string]bool, len(cdnProviderOrder))
 	for _, pid := range cdnProviderOrder {
+		seenID[pid] = true
+		allIDs = append(allIDs, pid)
 		if rt := p.providerStates[pid]; rt != nil {
 			provIPs[pid] = append([]string(nil), rt.baseIPs...)
 		}
 	}
+	var extraIDs []string
+	for pid, rt := range p.providerStates {
+		if seenID[pid] || rt == nil {
+			continue
+		}
+		extraIDs = append(extraIDs, pid)
+		provIPs[pid] = append([]string(nil), rt.baseIPs...)
+	}
+	sort.Strings(extraIDs)
+	allIDs = append(allIDs, extraIDs...)
 	p.mu.Unlock()
 
 	hashSorted := func(label string, lists ...[]string) string {
@@ -232,10 +261,10 @@ func (p *CloudflarePool) DigestSnapshot() PoolDigestSnapshot {
 	}
 
 	dynDigest := hashSorted("dyn", extra, sub)
-	provDigests := make(map[string]string, len(cdnProviderOrder))
+	provDigests := make(map[string]string, len(allIDs))
 	comb := sha256.New()
 	_, _ = comb.Write([]byte("dyn=" + dynDigest + "\n"))
-	for _, pid := range cdnProviderOrder {
+	for _, pid := range allIDs {
 		var d string
 		if pid == CDNProviderCloudflare {
 			d = hashSorted("cf", base, provIPs[pid])

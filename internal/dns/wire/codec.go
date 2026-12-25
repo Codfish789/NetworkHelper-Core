@@ -325,6 +325,103 @@ func ParseResponse(pkt []byte, expectedTxID uint16) (Response, error) {
 	return resp, nil
 }
 
+const svcbParamKeyECH uint16 = 5 // RFC 9460 §14.3.2 SvcParamKey "ech"
+
+// HasHTTPSRecordECH inspects a raw RFC 1035 DNS response packet for an IN HTTPS (Type 65)
+// answer record containing a non-empty RFC 9460 SvcParam key 5 (ech) payload.
+func HasHTTPSRecordECH(pkt []byte, expectedTxID uint16) bool {
+	if len(pkt) < headerLen {
+		return false
+	}
+	if binary.BigEndian.Uint16(pkt[0:2]) != expectedTxID {
+		return false
+	}
+	flags := binary.BigEndian.Uint16(pkt[2:4])
+	if flags&0x8000 == 0 || uint8(flags&0x000F) != RCodeNoError {
+		return false
+	}
+	qdCount := int(binary.BigEndian.Uint16(pkt[4:6]))
+	anCount := int(binary.BigEndian.Uint16(pkt[6:8]))
+	if qdCount > maxQDCount || anCount <= 0 {
+		return false
+	}
+
+	offset := headerLen
+	for i := 0; i < qdCount; i++ {
+		next, err := skipName(pkt, offset)
+		if err != nil || next+4 > len(pkt) {
+			return false
+		}
+		offset = next + 4
+	}
+
+	for i := 0; i < anCount; i++ {
+		next, err := skipName(pkt, offset)
+		if err != nil || next+10 > len(pkt) {
+			return false
+		}
+		rrType := binary.BigEndian.Uint16(pkt[next : next+2])
+		rrClass := binary.BigEndian.Uint16(pkt[next+2 : next+4])
+		rdLen := int(binary.BigEndian.Uint16(pkt[next+8 : next+10]))
+		rdataStart := next + 10
+		rdataEnd := rdataStart + rdLen
+		if rdataEnd > len(pkt) {
+			return false
+		}
+		if rrClass == ClassIN && rrType == TypeHTTPS && httpsRDataHasECH(pkt[rdataStart:rdataEnd]) {
+			return true
+		}
+		offset = rdataEnd
+	}
+	return false
+}
+
+func httpsRDataHasECH(rdata []byte) bool {
+	// RFC 9460 §2.2: SvcPriority (2 bytes) + TargetName (uncompressed DNS name) + SvcParams.
+	if len(rdata) < 3 {
+		return false
+	}
+	prio := binary.BigEndian.Uint16(rdata[0:2])
+	if prio == 0 {
+		// AliasMode carries no SvcParams.
+		return false
+	}
+	pos := 2
+	// Skip uncompressed TargetName wire labels.
+	for {
+		if pos >= len(rdata) {
+			return false
+		}
+		lblLen := int(rdata[pos])
+		if lblLen == 0 {
+			pos++
+			break
+		}
+		if lblLen&0xC0 != 0 {
+			// RFC 9460 forbids compression pointers in SVCB/HTTPS TargetName.
+			return false
+		}
+		pos += 1 + lblLen
+		if pos > len(rdata) {
+			return false
+		}
+	}
+	// Parse SvcParams sequence: uint16 key + uint16 valLen + val[valLen].
+	for pos+4 <= len(rdata) {
+		key := binary.BigEndian.Uint16(rdata[pos : pos+2])
+		valLen := int(binary.BigEndian.Uint16(rdata[pos+2 : pos+4]))
+		pos += 4
+		if pos+valLen > len(rdata) {
+			return false
+		}
+		if key == svcbParamKeyECH && valLen > 0 {
+			return true
+		}
+		pos += valLen
+	}
+	return false
+}
+
 func decodeName(pkt []byte, offset int) (string, int, error) {
 	var labels []string
 	cur := offset

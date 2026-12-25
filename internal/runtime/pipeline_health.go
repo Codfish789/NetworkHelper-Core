@@ -169,6 +169,13 @@ func proxyHostDirectlyServes(proxyListenHost string, entIP net.IP) bool {
 }
 
 func checkLoopbackDataPath(entIP net.IP, proxyListenHost string, proxyPort int, redirectSt v1.RedirectStatus) (bool, string) {
+	return checkLoopbackDataPathWithDualStack(entIP, proxyListenHost, proxyPort, redirectSt, false)
+}
+
+func checkLoopbackDataPathWithDualStack(entIP net.IP, proxyListenHost string, proxyPort int, redirectSt v1.RedirectStatus, dualStackV6Active bool) (bool, string) {
+	if dualStackV6Active && entIP.Equal(net.IPv6loopback) && proxyPort == 443 {
+		return true, ""
+	}
 	entIsV6 := entIP.To4() == nil
 	if !proxyHostMatchesFamily(proxyListenHost, entIsV6) {
 		return false, fmt.Sprintf("IP family mismatch between loopback hosts entry %s and proxy listener %s:%d", entIP.String(), proxyListenHost, proxyPort)
@@ -250,10 +257,11 @@ func (d *Daemon) RunHealthCheck(ctx context.Context, rep JobReporter) (v1.Health
 	// are each probed AT MOST ONCE per RunHealthCheck call rather than N times concurrently.
 	hasLoopback := false
 	needRedirectCheck := false
+	dualStackV6Active := d.proxySrv.DualStackV6Active()
 	for _, ent := range entries {
 		if ip := net.ParseIP(strings.TrimSpace(ent.IP)); ip != nil && ip.IsLoopback() {
 			hasLoopback = true
-			if proxyPort != 443 || !proxyHostDirectlyServes(proxyListenHost, ip) {
+			if proxyPort != 443 || (!proxyHostDirectlyServes(proxyListenHost, ip) && !(dualStackV6Active && ip.Equal(net.IPv6loopback))) {
 				needRedirectCheck = true
 			}
 		}
@@ -401,7 +409,7 @@ func (d *Daemon) RunHealthCheck(ctx context.Context, rep JobReporter) (v1.Health
 					item.Error = "local reverse proxy TCP connection failed"
 					markDone(idx, item, fmt.Sprintf("Checked %s (%s)", ent.Domain, ent.IP))
 				default:
-					if aligned, alignErr := checkLoopbackDataPath(ipParsed, proxyListenHost, proxyPort, redirectSt); !aligned {
+					if aligned, alignErr := checkLoopbackDataPathWithDualStack(ipParsed, proxyListenHost, proxyPort, redirectSt, dualStackV6Active); !aligned {
 						item.Healthy = false
 						item.TCPReachable = true
 						item.LatencyMs = proxyLatencyMs
@@ -685,6 +693,9 @@ func (d *Daemon) RunHealthCheck(ctx context.Context, rep JobReporter) (v1.Health
 		} else {
 			report.Unhealthy++
 		}
+	}
+	if d.history != nil && report.Total > 0 {
+		d.history.Add(historyPointFromHealth(report))
 	}
 	return report, nil
 }

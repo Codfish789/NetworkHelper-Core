@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -20,12 +21,14 @@ import (
 )
 
 const (
-	CDNProviderCloudflare = "cloudflare"
-	CDNProviderFastly     = "fastly"
-	CDNProviderCloudFront = "cloudfront"
-	CDNProviderAkamai     = "akamai"
-	CDNProviderGcore      = "gcore"
-	CDNProviderBunny      = "bunny"
+	CDNProviderCloudflare     = "cloudflare"
+	CDNProviderFastly         = "fastly"
+	CDNProviderCloudFront     = "cloudfront"
+	CDNProviderAkamai         = "akamai"
+	CDNProviderGcore          = "gcore"
+	CDNProviderBunny          = "bunny"
+	CDNProviderGoogleGFE      = "google-gfe"
+	CDNProviderAzureFrontDoor = "azure-frontdoor"
 
 	// MaxCDNCustomIPsPerProvider caps custom edge IPs retained per CDN provider.
 	MaxCDNCustomIPsPerProvider = 512
@@ -33,6 +36,8 @@ const (
 	maxCDNRefreshConcurrency   = 4
 	maxLivePrefixesPerProvider = 4096
 )
+
+var customCDNProviderIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,31}$`)
 
 type cdnProviderSpec struct {
 	id                string
@@ -64,6 +69,8 @@ var cdnProviderOrder = []string{
 	CDNProviderAkamai,
 	CDNProviderGcore,
 	CDNProviderBunny,
+	CDNProviderGoogleGFE,
+	CDNProviderAzureFrontDoor,
 }
 
 var cdnProviders = []*cdnProviderSpec{
@@ -223,6 +230,44 @@ var cdnProviders = []*cdnProviderSpec{
 			"185.93.1.17", "185.93.2.17", "2400:52e0:1::17",
 		},
 	},
+	{
+		id:            CDNProviderGoogleGFE,
+		name:          "Google GFE",
+		defaultSource: "https://www.gstatic.com/ipranges/goog.json",
+		acceptHeader:  "application/json",
+		cidrs: []string{
+			"142.250.0.0/15",
+			"172.217.0.0/16",
+			"216.58.192.0/19",
+			"74.125.0.0/16",
+			"2607:f8b0::/32",
+			"2404:6800::/32",
+			"2a00:1450::/32",
+		},
+		builtinIPs: []string{
+			"142.250.190.46", "142.250.72.14", "142.251.40.14", "142.250.66.14",
+			"172.217.160.78", "172.217.163.46", "216.58.200.46", "74.125.24.100",
+			"2607:f8b0:4005:80b::200e", "2404:6800:4008:c01::65",
+		},
+	},
+	{
+		id:            CDNProviderAzureFrontDoor,
+		name:          "Azure Front Door",
+		defaultSource: "",
+		cidrs: []string{
+			"147.243.0.0/16",
+			"13.107.246.0/24",
+			"13.107.213.0/24",
+			"150.171.27.0/24",
+			"150.171.28.0/24",
+			"2620:1ec:bdf::/48",
+			"2620:1ec:46::/48",
+		},
+		builtinIPs: []string{
+			"13.107.246.40", "13.107.246.45", "13.107.213.40", "147.243.1.17",
+			"150.171.27.10", "150.171.28.10", "2620:1ec:bdf::40", "2620:1ec:46::40",
+		},
+	},
 }
 
 var cdnProviderByID = map[string]*cdnProviderSpec{}
@@ -238,12 +283,18 @@ func init() {
 	}
 }
 
-// CDNProviderOrder returns the deterministic ordering of supported CDN provider IDs.
+// CDNProviderOrder returns the deterministic ordering of built-in CDN provider IDs.
 func CDNProviderOrder() []string {
 	return append([]string(nil), cdnProviderOrder...)
 }
 
-// NormalizeCDNProviderID trims and lowercases id, returning ("", false) for unknown providers.
+// IsBuiltinCDNProviderID reports whether id matches one of the built-in CDN provider presets.
+func IsBuiltinCDNProviderID(id string) bool {
+	_, ok := cdnProviderByID[strings.ToLower(strings.TrimSpace(id))]
+	return ok
+}
+
+// NormalizeCDNProviderID trims and lowercases id, returning ("", false) for non-builtin providers.
 func NormalizeCDNProviderID(id string) (string, bool) {
 	norm := strings.ToLower(strings.TrimSpace(id))
 	_, ok := cdnProviderByID[norm]
@@ -253,7 +304,88 @@ func NormalizeCDNProviderID(id string) (string, bool) {
 	return norm, true
 }
 
-// DetectCDNProvider identifies which supported CDN provider owns ip using built-in official prefixes.
+// NormalizeConfigurableCDNProviderID accepts all built-in CDN provider presets as well as
+// user-defined custom provider IDs matching ^[a-z0-9][a-z0-9-]{1,31}$.
+func NormalizeConfigurableCDNProviderID(id string) (string, bool) {
+	norm := strings.ToLower(strings.TrimSpace(id))
+	if _, ok := cdnProviderByID[norm]; ok {
+		return norm, true
+	}
+	if customCDNProviderIDRe.MatchString(norm) {
+		return norm, true
+	}
+	return "", false
+}
+
+// ParsePublicIPOrCIDR parses either a single publicly routable IP or a publicly routable CIDR
+// (/12..32 for IPv4, /24..128 for IPv6) and returns its canonical string representation.
+func ParsePublicIPOrCIDR(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false
+	}
+	if strings.Contains(s, "/") {
+		pref, ok := parseSafePrefix(s)
+		if !ok {
+			return "", false
+		}
+		return pref.String(), true
+	}
+	return netguard.ParseRoutablePublicIP(s)
+}
+
+// SanitizeCustomProviderEntries normalizes and deduplicates public IPs and public CIDRs
+// for custom CDN providers.
+func SanitizeCustomProviderEntries(raw []string) []string {
+	seen := make(map[string]bool, len(raw))
+	var out []string
+	for _, item := range raw {
+		norm, ok := ParsePublicIPOrCIDR(item)
+		if !ok || seen[norm] {
+			continue
+		}
+		seen[norm] = true
+		out = append(out, norm)
+	}
+	return out
+}
+
+func expandEntriesToIPsAndPrefixes(entries []string) ([]string, []netip.Prefix) {
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	var singles []string
+	var cidrTokens []string
+	var prefixes []netip.Prefix
+	seenSingle := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		s := strings.TrimSpace(entry)
+		if s == "" {
+			continue
+		}
+		if strings.Contains(s, "/") {
+			if pref, ok := parseSafePrefix(s); ok {
+				prefixes = append(prefixes, pref)
+				cidrTokens = append(cidrTokens, pref.String())
+			}
+			continue
+		}
+		if ip, ok := netguard.ParseRoutablePublicIP(s); ok && !seenSingle[ip] {
+			seenSingle[ip] = true
+			singles = append(singles, ip)
+			if addr, aerr := netip.ParseAddr(ip); aerr == nil {
+				prefixes = append(prefixes, netip.PrefixFrom(addr, addr.BitLen()))
+			}
+		}
+	}
+	if len(cidrTokens) == 0 {
+		return singles, prefixes
+	}
+	sampled, _ := parsePrefixStrings(cidrTokens, 32)
+	return dedupStrings(singles, sampled), prefixes
+}
+
+// DetectCDNProvider identifies which supported built-in CDN provider owns ip using built-in official prefixes.
 func DetectCDNProvider(ip string) string {
 	addr, err := netip.ParseAddr(strings.TrimSpace(ip))
 	if err != nil {
@@ -270,8 +402,8 @@ func DetectCDNProvider(ip string) string {
 	return ""
 }
 
-// DetectCDNProvider identifies which supported CDN provider owns ip, checking built-in official
-// prefixes first and then any dynamically refreshed live public ranges stored in this pool.
+// DetectCDNProvider identifies which supported or custom CDN provider owns ip, checking built-in
+// official prefixes first and then any dynamically refreshed live public ranges stored in this pool.
 func (p *CloudflarePool) DetectCDNProvider(ip string) string {
 	if builtin := DetectCDNProvider(ip); builtin != "" {
 		return builtin
@@ -287,7 +419,27 @@ func (p *CloudflarePool) DetectCDNProvider(ip string) string {
 
 	p.prefixMu.RLock()
 	defer p.prefixMu.RUnlock()
+	checked := make(map[string]bool, len(cdnProviderOrder))
 	for _, pid := range cdnProviderOrder {
+		checked[pid] = true
+		rt := p.providerStates[pid]
+		if rt == nil {
+			continue
+		}
+		for _, pref := range rt.livePrefixes {
+			if pref.Contains(addr) {
+				return pid
+			}
+		}
+	}
+	var customIDs []string
+	for pid := range p.providerStates {
+		if !checked[pid] {
+			customIDs = append(customIDs, pid)
+		}
+	}
+	sort.Strings(customIDs)
+	for _, pid := range customIDs {
 		rt := p.providerStates[pid]
 		if rt == nil {
 			continue
@@ -324,12 +476,28 @@ func initProviderStates(cfCachePath string) map[string]*cdnProviderRuntime {
 }
 
 func (p *CloudflarePool) providerRuntime(pid string) *cdnProviderRuntime {
+	norm, ok := NormalizeConfigurableCDNProviderID(pid)
+	if !ok {
+		return nil
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.providerStates == nil {
 		p.providerStates = initProviderStates(p.cachePath)
 	}
-	return p.providerStates[pid]
+	if rt, exists := p.providerStates[norm]; exists {
+		return rt
+	}
+	cp := ""
+	if strings.TrimSpace(p.cachePath) != "" {
+		cp = filepath.Join(filepath.Dir(p.cachePath), "cdn-pool-"+norm+".cache")
+	}
+	rt := &cdnProviderRuntime{
+		origin:    "custom",
+		cachePath: cp,
+	}
+	p.providerStates[norm] = rt
+	return rt
 }
 
 func isHTTPURL(src string) bool {
@@ -339,7 +507,7 @@ func isHTTPURL(src string) bool {
 
 // EffectiveProviderSource returns the resolved public list URL (or empty/"builtin") for pid.
 func EffectiveProviderSource(pid string, cfg v1.ProbeConfig) string {
-	norm, ok := NormalizeCDNProviderID(pid)
+	norm, ok := NormalizeConfigurableCDNProviderID(pid)
 	if !ok {
 		return ""
 	}
@@ -352,30 +520,37 @@ func (p *CloudflarePool) InvalidateProviders(providerIDs ...string) {
 	if p == nil {
 		return
 	}
-	targets := providerIDs
-	if len(targets) == 0 {
-		targets = cdnProviderOrder
-	}
-	seen := make(map[string]bool, len(targets))
-	var cachePaths []string
-
 	p.mu.Lock()
 	if p.providerStates == nil {
 		p.providerStates = initProviderStates(p.cachePath)
 	}
+	targets := providerIDs
+	if len(targets) == 0 {
+		for pid := range p.providerStates {
+			targets = append(targets, pid)
+		}
+		sort.Strings(targets)
+	}
+	seen := make(map[string]bool, len(targets))
+	var cachePaths []string
 	var clearPrefixRTs []*cdnProviderRuntime
 	for _, rawID := range targets {
-		pid, ok := NormalizeCDNProviderID(rawID)
+		pid, ok := NormalizeConfigurableCDNProviderID(rawID)
 		if !ok || seen[pid] {
 			continue
 		}
 		seen[pid] = true
 		spec := cdnProviderByID[pid]
 		rt := p.providerStates[pid]
-		if rt != nil && spec != nil {
+		if rt != nil {
 			rt.invalidationEpoch.Add(1)
-			rt.baseIPs = append([]string(nil), spec.builtinIPs...)
-			rt.origin = "builtin"
+			if spec != nil {
+				rt.baseIPs = append([]string(nil), spec.builtinIPs...)
+				rt.origin = "builtin"
+			} else {
+				rt.baseIPs = nil
+				rt.origin = "custom"
+			}
 			rt.updatedAt = time.Time{}
 			rt.memExpires = time.Time{}
 			rt.lastError = ""
@@ -421,18 +596,18 @@ func (p *CloudflarePool) InvalidateProviders(providerIDs ...string) {
 }
 
 func effectiveProviderSource(pid string, cfg v1.ProbeConfig) string {
-	spec, ok := cdnProviderByID[pid]
+	norm, ok := NormalizeConfigurableCDNProviderID(pid)
 	if !ok {
 		return ""
 	}
 	if len(cfg.CDNSources) > 0 {
-		if u, exists := cfg.CDNSources[pid]; exists {
+		if u, exists := cfg.CDNSources[norm]; exists {
 			if trimmed := strings.TrimSpace(u); trimmed != "" {
 				return trimmed
 			}
 		} else {
 			for k, v := range cfg.CDNSources {
-				if norm, ok := NormalizeCDNProviderID(k); ok && norm == pid {
+				if kn, ok := NormalizeConfigurableCDNProviderID(k); ok && kn == norm {
 					if trimmed := strings.TrimSpace(v); trimmed != "" {
 						return trimmed
 					}
@@ -440,7 +615,11 @@ func effectiveProviderSource(pid string, cfg v1.ProbeConfig) string {
 			}
 		}
 	}
-	if pid == CDNProviderCloudflare {
+	spec, isBuiltin := cdnProviderByID[norm]
+	if !isBuiltin {
+		return ""
+	}
+	if norm == CDNProviderCloudflare {
 		return strings.TrimSpace(cfg.CloudflareSource)
 	}
 	if strings.EqualFold(strings.TrimSpace(cfg.CloudflareSource), "builtin") {
@@ -661,6 +840,31 @@ func parseProviderPublicList(providerID, raw string) (ips []string, prefixes []n
 		}
 		return parseTextPublicList(raw, 64)
 
+	case CDNProviderGoogleGFE:
+		if strings.HasPrefix(trimmed, "{") {
+			var doc struct {
+				Prefixes []struct {
+					IPv4Prefix string `json:"ipv4Prefix"`
+					IPv6Prefix string `json:"ipv6Prefix"`
+				} `json:"prefixes"`
+			}
+			if json.Unmarshal([]byte(trimmed), &doc) == nil && len(doc.Prefixes) > 0 {
+				combined := make([]string, 0, len(doc.Prefixes))
+				for _, p := range doc.Prefixes {
+					if s := strings.TrimSpace(p.IPv4Prefix); s != "" {
+						combined = append(combined, s)
+					}
+					if s := strings.TrimSpace(p.IPv6Prefix); s != "" {
+						combined = append(combined, s)
+					}
+				}
+				if len(combined) > 0 {
+					return parsePrefixStrings(combined, 32)
+				}
+			}
+		}
+		return parseTextPublicList(raw, 32)
+
 	default:
 		if strings.HasPrefix(trimmed, "[") {
 			var items []string
@@ -720,13 +924,27 @@ func (p *CloudflarePool) resolveProviderPool(
 	cfg v1.ProbeConfig,
 	forceRefresh bool,
 ) []string {
-	spec, ok := cdnProviderByID[pid]
+	norm, ok := NormalizeConfigurableCDNProviderID(pid)
 	if !ok {
 		return nil
 	}
+	pid = norm
+	spec := cdnProviderByID[pid]
+	var builtinIPs []string
+	var acceptHeader string
+	var defaultSource string
+	var defaultIPv6Source string
+	defaultOrigin := "custom"
+	if spec != nil {
+		builtinIPs = spec.builtinIPs
+		acceptHeader = spec.acceptHeader
+		defaultSource = spec.defaultSource
+		defaultIPv6Source = spec.defaultIPv6Source
+		defaultOrigin = "builtin"
+	}
 	rt := p.providerRuntime(pid)
 	if rt == nil {
-		return append([]string(nil), spec.builtinIPs...)
+		return append([]string(nil), builtinIPs...)
 	}
 
 	p.mu.Lock()
@@ -764,10 +982,10 @@ func (p *CloudflarePool) resolveProviderPool(
 
 	src := effectiveProviderSource(pid, cfg)
 	if !isHTTPURL(src) {
-		if !p.storeProviderMemIfEpoch(pid, startEpoch, spec.builtinIPs, nil, "builtin", time.Now().UTC(), cfMemTTL, "") {
+		if !p.storeProviderMemIfEpoch(pid, startEpoch, builtinIPs, nil, defaultOrigin, time.Now().UTC(), cfMemTTL, "") {
 			return currentBase()
 		}
-		return append([]string(nil), spec.builtinIPs...)
+		return append([]string(nil), builtinIPs...)
 	}
 
 	cacheTTL := time.Duration(cfg.CloudflareCacheDays) * 24 * time.Hour
@@ -799,11 +1017,11 @@ func (p *CloudflarePool) resolveProviderPool(
 	}
 
 	// 2. Attempt bounded remote fetch.
-	raw, err := fetchBoundedText(ctx, src, maxCDNListBytes, spec.acceptHeader)
+	raw, err := fetchBoundedText(ctx, src, maxCDNListBytes, acceptHeader)
 	if err == nil {
 		parsedIPs, parsedPrefixes := parseProviderPublicList(pid, raw)
-		if spec.defaultIPv6Source != "" && src == spec.defaultSource && ctx.Err() == nil {
-			if rawV6, v6Err := fetchBoundedText(ctx, spec.defaultIPv6Source, maxCDNListBytes, spec.acceptHeader); v6Err == nil && strings.TrimSpace(rawV6) != "" {
+		if defaultIPv6Source != "" && src == defaultSource && ctx.Err() == nil {
+			if rawV6, v6Err := fetchBoundedText(ctx, defaultIPv6Source, maxCDNListBytes, acceptHeader); v6Err == nil && strings.TrimSpace(rawV6) != "" {
 				if v6IPs, v6Prefs := parseProviderPublicList(pid, rawV6); len(v6IPs) > 0 {
 					mergedTokens := make([]string, 0, len(parsedPrefixes)+len(v6Prefs))
 					for _, pref := range parsedPrefixes {
@@ -868,15 +1086,15 @@ func (p *CloudflarePool) resolveProviderPool(
 		}
 		return staleDisk
 	}
-	if !p.storeProviderMemIfEpoch(pid, startEpoch, spec.builtinIPs, nil, "builtin", time.Now().UTC(), cfRetryCooldown, err.Error()) {
+	if !p.storeProviderMemIfEpoch(pid, startEpoch, builtinIPs, nil, defaultOrigin, time.Now().UTC(), cfRetryCooldown, err.Error()) {
 		return currentBase()
 	}
-	return append([]string(nil), spec.builtinIPs...)
+	return append([]string(nil), builtinIPs...)
 }
 
-// RefreshProvider force-refreshes a single CDN provider's public edge IP pool and returns the updated status.
+// RefreshProvider force-refreshes a single built-in or custom CDN provider's public edge IP pool and returns the updated status.
 func (p *CloudflarePool) RefreshProvider(ctx context.Context, providerID string, cfg v1.ProbeConfig) v1.CloudflarePoolStatus {
-	pid, ok := NormalizeCDNProviderID(providerID)
+	pid, ok := NormalizeConfigurableCDNProviderID(providerID)
 	if !ok {
 		return p.Status(cfg)
 	}
@@ -894,15 +1112,37 @@ func (p *CloudflarePool) RefreshAllProviders(ctx context.Context, cfg v1.ProbeCo
 	return p.RefreshAllProvidersWithOptions(ctx, cfg, true)
 }
 
-// RefreshAllProvidersWithOptions concurrently refreshes all CDN providers with an active public HTTP(S) feed.
+func configuredCustomProviderIDs(cfg v1.ProbeConfig) []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(raw string) {
+		pid, ok := NormalizeConfigurableCDNProviderID(raw)
+		if !ok || IsBuiltinCDNProviderID(pid) || seen[pid] {
+			return
+		}
+		seen[pid] = true
+		out = append(out, pid)
+	}
+	for k := range cfg.CDNCustomIPs {
+		add(k)
+	}
+	for k := range cfg.CDNSources {
+		add(k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// RefreshAllProvidersWithOptions concurrently refreshes all built-in and custom CDN providers with an active public HTTP(S) feed.
 // When forceRefresh is false, providers with a fresh cache within CloudflareCacheDays skip remote network fetches.
 func (p *CloudflarePool) RefreshAllProvidersWithOptions(ctx context.Context, cfg v1.ProbeConfig, forceRefresh bool) v1.CloudflarePoolStatus {
+	allIDs := append(append([]string(nil), cdnProviderOrder...), configuredCustomProviderIDs(cfg)...)
 	sem := make(chan struct{}, maxCDNRefreshConcurrency)
 	var wg sync.WaitGroup
-	for _, pid := range cdnProviderOrder {
+	for _, pid := range allIDs {
 		src := effectiveProviderSource(pid, cfg)
 		if !isHTTPURL(src) {
-			if pid != CDNProviderCloudflare {
+			if pid != CDNProviderCloudflare && IsBuiltinCDNProviderID(pid) {
 				_ = p.resolveProviderPool(ctx, pid, cfg, false)
 			}
 			continue
@@ -927,8 +1167,9 @@ func (p *CloudflarePool) RefreshAllProvidersWithOptions(ctx context.Context, cfg
 	return p.Status(cfg)
 }
 
-// SanitizeCDNCustomIPs normalizes per-provider custom edge IP lists in deterministic key order,
-// discarding unknown providers and non-public/invalid addresses and enforcing MaxCDNCustomIPsPerProvider.
+// SanitizeCDNCustomIPs normalizes per-provider custom edge IP lists for built-in providers
+// in deterministic key order, discarding unknown providers and non-public/invalid addresses
+// and enforcing MaxCDNCustomIPsPerProvider.
 func SanitizeCDNCustomIPs(raw map[string][]string) map[string][]string {
 	if len(raw) == 0 {
 		return nil
@@ -964,16 +1205,65 @@ func SanitizeCDNCustomIPs(raw map[string][]string) map[string][]string {
 	return out
 }
 
-// CDNProviderCustomIPs returns sanitized custom edge IPs configured for a specific provider.
+// SanitizeConfigurableCDNCustomIPs normalizes per-provider custom edge IPs (and public CIDRs for
+// custom providers) across both built-in presets and valid custom provider IDs.
+func SanitizeConfigurableCDNCustomIPs(raw map[string][]string) map[string][]string {
+	if len(raw) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(raw))
+	for k := range raw {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	out := make(map[string][]string, len(raw))
+	for _, key := range keys {
+		list := raw[key]
+		pid, ok := NormalizeConfigurableCDNProviderID(key)
+		if !ok {
+			continue
+		}
+		var clean []string
+		if IsBuiltinCDNProviderID(pid) {
+			clean = SanitizeCustomIPs(list)
+		} else {
+			clean = SanitizeCustomProviderEntries(list)
+		}
+		if len(clean) == 0 {
+			continue
+		}
+		if existing, exists := out[pid]; exists {
+			if IsBuiltinCDNProviderID(pid) {
+				clean = SanitizeCustomIPs(append(existing, clean...))
+			} else {
+				clean = SanitizeCustomProviderEntries(append(existing, clean...))
+			}
+		}
+		if len(clean) > MaxCDNCustomIPsPerProvider {
+			clean = clean[:MaxCDNCustomIPsPerProvider]
+		}
+		out[pid] = clean
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// CDNProviderCustomIPs returns sanitized custom edge entries configured for a built-in or custom provider.
 // For Cloudflare, it respects both cdnCustomIPs["cloudflare"] and legacy cloudflareCustomIPs.
 func CDNProviderCustomIPs(cfg v1.ProbeConfig, providerID string) []string {
-	pid, ok := NormalizeCDNProviderID(providerID)
+	pid, ok := NormalizeConfigurableCDNProviderID(providerID)
 	if !ok {
 		return nil
 	}
 	if cfg.CDNCustomIPs != nil {
 		if list, exists := cfg.CDNCustomIPs[pid]; exists {
-			return SanitizeCustomIPs(list)
+			if IsBuiltinCDNProviderID(pid) {
+				return SanitizeCustomIPs(list)
+			}
+			return SanitizeCustomProviderEntries(list)
 		}
 	}
 	if pid == CDNProviderCloudflare {
@@ -982,19 +1272,51 @@ func CDNProviderCustomIPs(cfg v1.ProbeConfig, providerID string) []string {
 	return nil
 }
 
-// CandidatesForProvider returns deduplicated edge candidate IPs for the requested CDN provider.
+// CandidatesForProvider returns deduplicated edge candidate IPs for the requested built-in or custom CDN provider.
 func (p *CloudflarePool) CandidatesForProvider(
 	ctx context.Context,
 	providerID string,
 	cfg v1.ProbeConfig,
 	forceRefresh bool,
 ) []string {
-	pid, ok := NormalizeCDNProviderID(providerID)
+	pid, ok := NormalizeConfigurableCDNProviderID(providerID)
 	if !ok {
 		return nil
 	}
 	if pid == CDNProviderCloudflare {
 		return p.Candidates(ctx, cfg, forceRefresh)
+	}
+	if !IsBuiltinCDNProviderID(pid) {
+		customRaw := CDNProviderCustomIPs(cfg, pid)
+		src := effectiveProviderSource(pid, cfg)
+		if len(customRaw) == 0 && !isHTTPURL(src) {
+			return nil
+		}
+		customIPs, customPrefs := expandEntriesToIPsAndPrefixes(customRaw)
+		var base []string
+		if isHTTPURL(src) {
+			base = p.resolveProviderPool(ctx, pid, cfg, forceRefresh)
+		}
+		if len(customPrefs) > 0 {
+			rt := p.providerRuntime(pid)
+			if rt != nil {
+				p.prefixMu.Lock()
+				merged := append([]netip.Prefix(nil), rt.livePrefixes...)
+				seenP := make(map[netip.Prefix]bool, len(merged)+len(customPrefs))
+				for _, pref := range merged {
+					seenP[pref] = true
+				}
+				for _, pref := range customPrefs {
+					if !seenP[pref] && len(merged) < maxLivePrefixesPerProvider {
+						seenP[pref] = true
+						merged = append(merged, pref)
+					}
+				}
+				rt.livePrefixes = merged
+				p.prefixMu.Unlock()
+			}
+		}
+		return dedupStrings(customIPs, base)
 	}
 	custom := CDNProviderCustomIPs(cfg, pid)
 	sub := p.snapshotProviderSubIPs(pid)
@@ -1017,7 +1339,7 @@ type providerRuntimeSnapshot struct {
 }
 
 func (p *CloudflarePool) snapshotProviderStatesLocked() map[string]providerRuntimeSnapshot {
-	out := make(map[string]providerRuntimeSnapshot, len(cdnProviders))
+	out := make(map[string]providerRuntimeSnapshot, len(cdnProviders)+len(p.providerStates))
 	for _, spec := range cdnProviders {
 		if rt := p.providerStates[spec.id]; rt != nil {
 			origin := rt.origin
@@ -1037,10 +1359,25 @@ func (p *CloudflarePool) snapshotProviderStatesLocked() map[string]providerRunti
 			}
 		}
 	}
+	for pid, rt := range p.providerStates {
+		if _, exists := out[pid]; exists || rt == nil {
+			continue
+		}
+		origin := rt.origin
+		if origin == "" {
+			origin = "custom"
+		}
+		out[pid] = providerRuntimeSnapshot{
+			baseIPs:   append([]string(nil), rt.baseIPs...),
+			origin:    origin,
+			updatedAt: rt.updatedAt,
+			lastError: rt.lastError,
+		}
+	}
 	return out
 }
 
-// ProviderStatuses returns ordered pool status snapshots for all supported CDN providers.
+// ProviderStatuses returns ordered pool status snapshots for all built-in and configured custom CDN providers.
 func (p *CloudflarePool) ProviderStatuses(cfg v1.ProbeConfig) []v1.CDNProviderStatus {
 	p.mu.Lock()
 	base := append([]string(nil), p.baseIPs...)
@@ -1074,7 +1411,8 @@ func buildProviderStatuses(
 		cfOrigin = "builtin"
 	}
 
-	out := make([]v1.CDNProviderStatus, 0, len(cdnProviders))
+	customIDs := configuredCustomProviderIDs(cfg)
+	out := make([]v1.CDNProviderStatus, 0, len(cdnProviders)+len(customIDs))
 	for _, spec := range cdnProviders {
 		src := effectiveProviderSource(spec.id, cfg)
 		if spec.id == CDNProviderCloudflare {
@@ -1111,6 +1449,31 @@ func buildProviderStatuses(
 			Origin:    snap.origin,
 			PoolSize:  len(merged),
 			CustomIPs: custom,
+			SampleIPs: sample,
+			UpdatedAt: snap.updatedAt,
+			LastError: snap.lastError,
+		})
+	}
+	for _, pid := range customIDs {
+		src := effectiveProviderSource(pid, cfg)
+		snap, ok := provSnaps[pid]
+		if !ok {
+			snap = providerRuntimeSnapshot{origin: "custom"}
+		}
+		customRaw := CDNProviderCustomIPs(cfg, pid)
+		customIPs, _ := expandEntriesToIPsAndPrefixes(customRaw)
+		merged := dedupStrings(customIPs, snap.baseIPs)
+		sample := merged
+		if len(sample) > 12 {
+			sample = sample[:12]
+		}
+		out = append(out, v1.CDNProviderStatus{
+			ID:        pid,
+			Name:      pid,
+			Source:    src,
+			Origin:    snap.origin,
+			PoolSize:  len(merged),
+			CustomIPs: customRaw,
 			SampleIPs: sample,
 			UpdatedAt: snap.updatedAt,
 			LastError: snap.lastError,

@@ -519,6 +519,15 @@ func (s *Scheduler) executeRefreshWithOptions(ctx context.Context, reason string
 	if err != nil {
 		fields["error"] = err.Error()
 		s.daemon.logs.Warn("scheduler", fmt.Sprintf("%s failed", label), fields)
+		if reason == "health recovery" && s.daemon.alerts != nil {
+			s.daemon.alerts.Notify(
+				"health_fail",
+				strings.Join(ruleIDs, ","),
+				"Health Recovery Failed",
+				fmt.Sprintf("%s failed: %v", label, err),
+				fields,
+			)
+		}
 	} else {
 		s.daemon.logs.Info("scheduler", fmt.Sprintf("%s completed", label), fields)
 	}
@@ -563,6 +572,7 @@ func (s *Scheduler) executeHealth(ctx context.Context, refreshDur time.Duration,
 		st := s.statusLocked(running)
 		s.mu.Unlock()
 		s.daemon.bus.Publish("scheduler.event", "", st)
+		s.daemon.checkCAExpiryAlert(ctx)
 		s.maybeBackfillMissingRules(ctx, hCount)
 		return
 	}
@@ -632,6 +642,7 @@ func (s *Scheduler) executeHealth(ctx context.Context, refreshDur time.Duration,
 		st := s.statusLocked(running)
 		s.mu.Unlock()
 		s.daemon.bus.Publish("scheduler.event", "", st)
+		s.daemon.checkCAExpiryAlert(ctx)
 		s.maybeBackfillMissingRules(ctx, hCount)
 		return
 	}

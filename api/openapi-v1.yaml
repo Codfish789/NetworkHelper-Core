@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: NetworkHelper-Core Control API
-  version: "1.6.0"
+  version: "1.7.0"
   description: >
     Canonical machine-readable Control API v1 contract for NetworkHelper-Core.
     All clients (NetworkHelper-Desktop, NetworkHelper-TUI, and CLI/automation tooling)
@@ -98,7 +98,10 @@ components:
         mode: { type: string, enum: [hosts_optimize, sni_guard, combined] }
         preferFamily: { type: string, enum: [auto, dual, ipv4, ipv6, ipv4_only, ipv6_only] }
         tlsCheck: { type: boolean }
-        cdnProvider: { type: string, enum: [cloudflare, fastly, cloudfront, akamai, gcore, bunny] }
+        cdnProvider:
+          type: string
+          description: Built-in CDN provider (cloudflare, fastly, cloudfront, akamai, gcore, bunny, google-gfe, azure-frontdoor) or custom provider ID matching ^[a-z0-9][a-z0-9-]{1,31}$.
+          pattern: "^[a-z0-9][a-z0-9-]{1,31}$"
         customSni: { type: string }
         excludeDomains:
           type: array
@@ -259,6 +262,14 @@ components:
         proxyEnabled: { type: boolean }
         proxyListen: { type: string }
         proxyHttpListen: { type: string }
+        proxyForwardListen:
+          type: string
+          description: Optional loopback dual-protocol HTTP CONNECT + SOCKS5 forward proxy bind address ("" or "off" to disable).
+        proxyExtraPorts:
+          type: array
+          maxItems: 8
+          items: { type: integer, minimum: 1, maximum: 65535 }
+        proxyBlockQuic: { type: boolean }
         proxySniMode: { type: string, enum: [auto, real, random, empty, fragment, passthrough] }
         proxyAllowAll: { type: boolean }
         proxyAllowedDomains: { type: array, items: { type: string } }
@@ -299,14 +310,120 @@ components:
           properties:
             enabled: { type: boolean }
             listen: { type: string }
+        alerts: { $ref: "#/components/schemas/AlertsPatch" }
+    AlertsConfig:
+      type: object
+      properties:
+        enabled: { type: boolean }
+        provider: { type: string, enum: [webhook, telegram, gotify, bark], default: webhook }
+        url: { type: string, format: uri }
+        tokenConfigured: { type: boolean }
+        chatId: { type: string }
+        events:
+          type: array
+          items: { type: string, enum: [health_fail, ip_update_fail, subscription_fail, ca_expiring] }
+        cooldownSec: { type: integer, minimum: 60, maximum: 86400, default: 1800 }
+    AlertsPatch:
+      type: object
+      additionalProperties: false
+      properties:
+        enabled: { type: boolean }
+        provider: { type: string, enum: [webhook, telegram, gotify, bark] }
+        url: { type: string }
+        token: { type: string }
+        chatId: { type: string }
+        events:
+          type: array
+          items: { type: string, enum: [health_fail, ip_update_fail, subscription_fail, ca_expiring] }
+        cooldownSec: { type: integer, minimum: 0, maximum: 86400 }
+    AlertsStatus:
+      type: object
+      required: [enabled, urlConfigured, tokenConfigured, sentCount, failedCount]
+      properties:
+        enabled: { type: boolean }
+        provider: { type: string }
+        urlConfigured: { type: boolean }
+        tokenConfigured: { type: boolean }
+        sentCount: { type: integer, format: int64 }
+        failedCount: { type: integer, format: int64 }
+        lastSentAt: { type: string, format: date-time }
+        lastError: { type: string }
+    AlertTestResponse:
+      type: object
+      required: [sent]
+      properties:
+        sent: { type: boolean }
+        provider: { type: string }
+        statusCode: { type: integer }
+        error: { type: string }
+    DomainTrafficStat:
+      type: object
+      required: [host, requests, successes, errors, caTrustErrors, bytesIn, bytesOut, avgLatencyMs, lastLatencyMs]
+      properties:
+        host: { type: string }
+        requests: { type: integer, format: int64 }
+        successes: { type: integer, format: int64 }
+        errors: { type: integer, format: int64 }
+        caTrustErrors: { type: integer, format: int64 }
+        bytesIn: { type: integer, format: int64 }
+        bytesOut: { type: integer, format: int64 }
+        avgLatencyMs: { type: number }
+        lastLatencyMs: { type: number }
+        lastSniMode: { type: string }
+        lastUpstreamIp: { type: string }
+        lastStatus: { type: integer }
+        lastError: { type: string }
+        lastSeenAt: { type: string, format: date-time }
+    ProxyDomainStatsResponse:
+      type: object
+      required: [items, totalBytesIn, totalBytesOut, sniHits]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/DomainTrafficStat" }
+        totalBytesIn: { type: integer, format: int64 }
+        totalBytesOut: { type: integer, format: int64 }
+        sniHits:
+          type: object
+          additionalProperties: { type: integer, format: int64 }
+    FirefoxPolicyResponse:
+      type: object
+      required: [policyJson, paths, certPath]
+      properties:
+        policyJson: { type: string }
+        paths:
+          type: object
+          additionalProperties: { type: string }
+        certPath: { type: string }
+    ProbeHistoryPoint:
+      type: object
+      required: [timestamp, kind, totalRules, okRules, noCandidate, avgLatencyMs]
+      properties:
+        timestamp: { type: string, format: date-time }
+        kind: { type: string, enum: [probe, apply, speedtest, health] }
+        totalRules: { type: integer }
+        okRules: { type: integer }
+        noCandidate: { type: integer }
+        avgLatencyMs: { type: number }
+        avgSpeedKBps: { type: number }
+        entryCount: { type: integer }
+    DiagnosticsHistoryResponse:
+      type: object
+      required: [points]
+      properties:
+        points:
+          type: array
+          items: { $ref: "#/components/schemas/ProbeHistoryPoint" }
     CDNProviderStatus:
       type: object
       required: [id, name, poolSize]
       properties:
-        id: { type: string, enum: [cloudflare, fastly, cloudfront, akamai, gcore, bunny] }
+        id:
+          type: string
+          description: Built-in CDN provider ID (cloudflare, fastly, cloudfront, akamai, gcore, bunny, google-gfe, azure-frontdoor) or custom ID.
         name: { type: string }
         source: { type: string }
-        origin: { type: string, enum: [remote, cache, builtin] }
+        origin: { type: string, enum: [remote, cache, builtin, custom] }
         poolSize: { type: integer }
         customIps: { type: array, items: { type: string } }
         sampleIps: { type: array, items: { type: string } }
@@ -395,6 +512,7 @@ components:
           type: array
           items: { $ref: "#/components/schemas/DomainStrategyCheck" }
         httpStatus: { type: integer }
+        echSupported: { type: boolean }
         verdict:
           type: string
           enum: [healthy, sni_blocked, dns_failed, tcp_unreachable, http_error, no_candidate]
@@ -547,7 +665,7 @@ paths:
         "429": { description: Rate limited }
   /api/v1/rules/import:
     post:
-      summary: Import YAML/JSON rule pack from inline text or SSRF-checked URL
+      summary: Import rules from YAML/JSON CloudPack, Clash/Mihomo payload, Hosts file, Geosite list, or plain domain list (inline text or SSRF-checked URL)
       requestBody:
         required: true
         content:
@@ -801,6 +919,32 @@ paths:
       summary: Inspect non-expired cached SNI evasion strategy decisions
       responses:
         "200": { description: ProxySNICacheResponse }
+  /api/v1/proxy/stats:
+    get:
+      summary: Inspect per-domain real-time proxy traffic telemetry, total bytes, and SNI strategy hit counts
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 0, maximum: 512 }
+      responses:
+        "200":
+          description: ProxyDomainStatsResponse
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ProxyDomainStatsResponse" }
+    delete:
+      summary: Reset per-domain and aggregate proxy traffic telemetry counters
+      responses:
+        "200":
+          description: Counters reset
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [reset]
+                properties:
+                  reset: { type: boolean }
+        "429": { description: Rate limited }
   /api/v1/proxy/start:
     post:
       summary: Start local anti-SNI reverse proxy
@@ -835,6 +979,15 @@ paths:
             application/x-pem-file:
               schema: { type: string }
         "404": { description: CA not initialized }
+  /api/v1/ca/firefox-policy:
+    get:
+      summary: Generate ready-to-use Firefox Enterprise policies.json template for the local Root CA
+      responses:
+        "200":
+          description: FirefoxPolicyResponse
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FirefoxPolicyResponse" }
   /api/v1/ca/init:
     post:
       summary: Generate local Root CA keypair inside dataDir/ca
@@ -919,7 +1072,9 @@ paths:
         - name: provider
           in: query
           required: false
-          schema: { type: string, enum: [cloudflare, fastly, cloudfront, akamai, gcore, bunny] }
+          schema:
+            type: string
+            pattern: "^[a-z0-9][a-z0-9-]{1,31}$"
       responses:
         "200":
           description: CloudflarePoolStatus
@@ -1013,7 +1168,7 @@ paths:
         "200": { description: DoctorReport }
   /api/v1/diagnostics/domain:
     post:
-      summary: Execute bounded end-to-end single-domain DNS, TCP, and SNI strategy diagnostics
+      summary: Execute bounded end-to-end single-domain DNS, ECH, TCP, and SNI strategy diagnostics
       requestBody:
         required: true
         content:
@@ -1026,6 +1181,29 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/DomainDiagnoseReport" }
         "400": { description: Invalid or non-public domain rejected (VALIDATION_FAILED) }
+        "429": { description: Rate limited }
+  /api/v1/diagnostics/history:
+    get:
+      summary: Query persisted probe, apply, speedtest, and health history samples (up to 200 points)
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 0, maximum: 200 }
+      responses:
+        "200":
+          description: DiagnosticsHistoryResponse
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DiagnosticsHistoryResponse" }
+  /api/v1/alerts/test:
+    post:
+      summary: Send a synchronous test notification through the configured headless alert provider
+      responses:
+        "200":
+          description: AlertTestResponse
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AlertTestResponse" }
         "429": { description: Rate limited }
   /api/v1/logs:
     get:

@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Codfish789/NetworkHelper-Core/internal/dns/wire"
@@ -103,11 +104,13 @@ type Cascade struct {
 	closeCtx         context.Context
 	closeCancel      context.CancelFunc
 
-	mu       sync.Mutex
-	closed   bool
-	cache    map[string]cacheEntry
-	inflight map[string]*inflightCall
-	dotPool  map[string][]pooledDoTConn
+	mu          sync.Mutex
+	closed      bool
+	cache       map[string]cacheEntry
+	inflight    map[string]*inflightCall
+	dotPool     map[string][]pooledDoTConn
+	cacheHits   atomic.Int64
+	cacheMisses atomic.Int64
 }
 
 // Options configures a Cascade resolver instance.
@@ -217,6 +220,14 @@ func (c *Cascade) ClearCache() {
 	c.mu.Unlock()
 }
 
+// CacheStats returns cumulative DNS cache hit and miss counts for this Cascade instance.
+func (c *Cascade) CacheStats() (hits, misses int64) {
+	if c == nil {
+		return 0, 0
+	}
+	return c.cacheHits.Load(), c.cacheMisses.Load()
+}
+
 func (c *Cascade) takeAllDoTConnsLocked() []*tls.Conn {
 	if len(c.dotPool) == 0 {
 		return nil
@@ -297,6 +308,7 @@ func (c *Cascade) ResolveFresh(ctx context.Context, domain string) (Result, erro
 	}
 	delete(c.cache, domain)
 	c.mu.Unlock()
+	c.cacheMisses.Add(1)
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -332,6 +344,7 @@ func (c *Cascade) Resolve(ctx context.Context, domain string) (Result, error) {
 		return Result{}, errResolverClosed
 	}
 	if ent, ok := c.cache[domain]; ok && time.Now().Before(ent.expiresAt) {
+		c.cacheHits.Add(1)
 		res := cloneResult(ent.result)
 		res.FromCache = true
 		if res.TTL > 0 && !ent.storedAt.IsZero() {
@@ -348,6 +361,7 @@ func (c *Cascade) Resolve(ctx context.Context, domain string) (Result, error) {
 		}
 		return res, nil
 	}
+	c.cacheMisses.Add(1)
 	if call, ok := c.inflight[domain]; ok {
 		c.mu.Unlock()
 		select {

@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-func (s *Server) handleHTTPS(gen *proxyGeneration, client net.Conn) {
+func (s *Server) handleHTTPS(gen *proxyGeneration, client net.Conn, incomingPort int) {
 	start := time.Now()
 	_ = client.SetReadDeadline(time.Now().Add(10 * time.Second))
 	sni, replay, err := PeekClientHelloSNI(client)
@@ -36,10 +36,12 @@ func (s *Server) handleHTTPS(gen *proxyGeneration, client net.Conn) {
 		return
 	}
 
+	targetPort := s.targetHTTPSPort(sni, incomingPort)
+
 	if !s.currentAllowlist().Allowed(sni) {
 		// Not in allowlist -> pure raw TCP tunnel passthrough without TLS termination or cert signing.
 		s.tunneledConns.Add(1)
-		upConn, upIP, err := s.dialUpstreamTCPWithGen(gen, gen.ctx, sni, s.targetHTTPSPort(sni), nil)
+		upConn, upIP, err := s.dialUpstreamTCPWithGen(gen, gen.ctx, sni, targetPort, nil)
 		if err != nil {
 			s.setLastError(fmt.Sprintf("tunnel %s failed: %v", sni, err))
 			s.emitLog("warn", fmt.Sprintf("HTTPS tunnel dial failed for %s", sni), map[string]any{
@@ -53,7 +55,8 @@ func (s *Server) handleHTTPS(gen *proxyGeneration, client net.Conn) {
 		}
 		trackedUp, closeUp := s.trackUpstream(gen, upConn)
 		defer closeUp()
-		bidirectionalCopy(wrapped, trackedUp)
+		bytesIn, bytesOut := bidirectionalCopyWithBytes(wrapped, trackedUp)
+		s.stats.AddTotalBytes(bytesIn, bytesOut)
 		s.emitLog("debug", fmt.Sprintf("HTTPS tunnel completed for %s", sni), map[string]any{
 			"host":       sni,
 			"upstream":   upIP,
@@ -71,9 +74,12 @@ func (s *Server) handleHTTPS(gen *proxyGeneration, client net.Conn) {
 		// and transparently relay encrypted TLS bytes end-to-end.
 		s.httpsRequests.Add(1)
 		s.tunneledConns.Add(1)
-		upConn, upIP, err := s.dialUpstreamTCPWithGen(gen, gen.ctx, sni, s.targetHTTPSPort(sni), nil)
+		dialStart := time.Now()
+		upConn, upIP, err := s.dialUpstreamTCPWithGen(gen, gen.ctx, sni, targetPort, nil)
+		dialLatMs := float64(time.Since(dialStart).Microseconds()) / 1000.0
 		if err != nil {
 			s.setLastError(fmt.Sprintf("passthrough %s failed: %v", sni, err))
+			s.stats.Record(sni, false, int64(len(replay)), 0, dialLatMs, "passthrough", "", 502, err.Error())
 			s.emitLog("warn", fmt.Sprintf("HTTPS passthrough dial failed for %s", sni), map[string]any{
 				"host":       sni,
 				"sniMode":    "passthrough",
@@ -94,6 +100,7 @@ func (s *Server) handleHTTPS(gen *proxyGeneration, client net.Conn) {
 		if werr != nil {
 			gen.markIPUnhealthy(upIP, unhealthyIPCooldown)
 			s.setLastError(fmt.Sprintf("passthrough write ClientHello %s failed: %v", sni, werr))
+			s.stats.Record(sni, false, int64(len(replay)), 0, dialLatMs, "passthrough", upIP, 502, werr.Error())
 			s.emitLog("warn", fmt.Sprintf("HTTPS passthrough ClientHello write failed for %s", sni), map[string]any{
 				"host":       sni,
 				"upstream":   upIP,
@@ -105,7 +112,9 @@ func (s *Server) handleHTTPS(gen *proxyGeneration, client net.Conn) {
 			return
 		}
 
-		bidirectionalCopy(client, trackedUp)
+		s.stats.RecordSNIHit("passthrough")
+		bytesIn, bytesOut := bidirectionalCopyWithBytes(client, trackedUp)
+		s.stats.Record(sni, true, int64(len(replay))+bytesIn, bytesOut, dialLatMs, "passthrough", upIP, 200, "")
 		s.emitLog("debug", fmt.Sprintf("HTTPS fragmenting passthrough completed for %s", sni), map[string]any{
 			"host":       sni,
 			"upstream":   upIP,
@@ -118,6 +127,7 @@ func (s *Server) handleHTTPS(gen *proxyGeneration, client net.Conn) {
 
 	if gen.leafCache == nil {
 		s.setLastError(fmt.Sprintf("local CA not initialized for MITM host %s", sni))
+		s.stats.Record(sni, false, 0, 0, float64(time.Since(start).Microseconds())/1000.0, effSNIMode, "", 0, "local CA not initialized")
 		s.emitLog("warn", fmt.Sprintf("Local CA unavailable for MITM host %s", sni), map[string]any{
 			"host":       sni,
 			"sniMode":    effSNIMode,
@@ -147,7 +157,7 @@ func (s *Server) handleHTTPS(gen *proxyGeneration, client net.Conn) {
 	defer tlsConn.Close()
 
 	if tlsConn.ConnectionState().NegotiatedProtocol == "h2" {
-		s.serveHTTP2OverConn(gen, tlsConn, sni)
+		s.serveHTTP2OverConn(gen, tlsConn, sni, incomingPort)
 		return
 	}
 
@@ -172,9 +182,10 @@ func (s *Server) handleHTTPS(gen *proxyGeneration, client net.Conn) {
 			return
 		}
 		// Non-HTTP protocol over TLS -> establish upstream TLS and raw-bridge bytes.
-		upTLS, upIP, usedMode, err := s.dialUpstreamTLSInfo(gen, gen.ctx, sni, s.targetHTTPSPort(sni), nil)
+		upTLS, upIP, usedMode, err := s.dialUpstreamTLSInfo(gen, gen.ctx, sni, targetPort, nil)
 		if err != nil {
 			s.setLastError(fmt.Sprintf("upstream raw TLS for %s: %v", sni, err))
+			s.stats.Record(sni, false, 0, 0, float64(time.Since(start).Microseconds())/1000.0, gen.sniMode, upIP, 502, err.Error())
 			s.emitLog("warn", fmt.Sprintf("Upstream raw TLS failed for %s", sni), map[string]any{
 				"host":       sni,
 				"sniMode":    gen.sniMode,
@@ -186,7 +197,8 @@ func (s *Server) handleHTTPS(gen *proxyGeneration, client net.Conn) {
 		}
 		trackedUp, closeUp := s.trackUpstream(gen, upTLS)
 		defer closeUp()
-		bidirectionalCopy(&bufferedConn{Conn: tlsConn, br: br}, trackedUp)
+		bytesIn, bytesOut := bidirectionalCopyWithBytes(&bufferedConn{Conn: tlsConn, br: br}, trackedUp)
+		s.stats.Record(sni, true, bytesIn, bytesOut, float64(time.Since(start).Microseconds())/1000.0, usedMode, upIP, 200, "")
 		s.emitLog("debug", fmt.Sprintf("Raw TLS bridge completed for %s", sni), map[string]any{
 			"host":       sni,
 			"upstream":   upIP,
@@ -197,7 +209,7 @@ func (s *Server) handleHTTPS(gen *proxyGeneration, client net.Conn) {
 		return
 	}
 
-	s.serveHTTP1OverConn(gen, tlsConn, br, sni, "https")
+	s.serveHTTP1OverConnOnPort(gen, tlsConn, br, sni, "https", incomingPort)
 }
 
 func isAllRFC9110TokenChars(b []byte) bool {
@@ -214,16 +226,20 @@ func isAllRFC9110TokenChars(b []byte) bool {
 
 func (s *Server) handlePlainHTTP(gen *proxyGeneration, client net.Conn) {
 	br := bufio.NewReaderSize(client, 16*1024)
-	s.serveHTTP1OverConn(gen, client, br, "", "http")
+	s.serveHTTP1OverConnOnPort(gen, client, br, "", "http", 0)
 }
 
 type clientBodyTracker struct {
 	rc     io.ReadCloser
 	failed atomic.Bool
+	bytes  atomic.Int64
 }
 
 func (b *clientBodyTracker) Read(p []byte) (int, error) {
 	n, err := b.rc.Read(p)
+	if n > 0 {
+		b.bytes.Add(int64(n))
+	}
 	if err != nil && !errors.Is(err, io.EOF) {
 		b.failed.Store(true)
 	}
@@ -312,7 +328,7 @@ func cloneSafeRetryRequest(r *http.Request, ctx context.Context, scheme, host st
 	return outReq
 }
 
-func (s *Server) serveHTTP2OverConn(gen *proxyGeneration, tlsConn *tls.Conn, tlsSNI string) {
+func (s *Server) serveHTTP2OverConn(gen *proxyGeneration, tlsConn *tls.Conn, tlsSNI string, incomingPort int) {
 	var protos http.Protocols
 	protos.SetHTTP2(true)
 	protos.SetHTTP1(true)
@@ -320,7 +336,7 @@ func (s *Server) serveHTTP2OverConn(gen *proxyGeneration, tlsConn *tls.Conn, tls
 	defer ln.Close()
 	srv := &http.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			s.serveHTTP2Request(gen, tlsSNI, w, r)
+			s.serveHTTP2Request(gen, tlsSNI, incomingPort, w, r)
 		}),
 		IdleTimeout:       gen.idle,
 		ReadHeaderTimeout: httpHeaderReadBudget,
@@ -341,7 +357,7 @@ func (s *Server) serveHTTP2OverConn(gen *proxyGeneration, tlsConn *tls.Conn, tls
 	_ = srv.Serve(ln)
 }
 
-func (s *Server) serveHTTP2Request(gen *proxyGeneration, tlsSNI string, w http.ResponseWriter, r *http.Request) {
+func (s *Server) serveHTTP2Request(gen *proxyGeneration, tlsSNI string, incomingPort int, w http.ResponseWriter, r *http.Request) {
 	s.httpsRequests.Add(1)
 	if strings.EqualFold(r.Method, http.MethodConnect) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -378,19 +394,20 @@ func (s *Server) serveHTTP2Request(gen *proxyGeneration, tlsSNI string, w http.R
 		outReq.Body = bodyTrack
 	}
 
-	tr := s.transportForHost(gen, host, "https")
+	targetPort := s.targetHTTPSPort(host, incomingPort)
+	tr := s.transportForHostPort(gen, host, "https", targetPort)
 	reqStart := time.Now()
 	resp, err := tr.RoundTrip(outReq)
 	if err != nil {
 		failedIP := tracker.get()
 		evicted := shouldEvictUpstream(err, bodyTrack != nil && bodyTrack.failed.Load())
 		if evicted {
-			s.evictTransport(gen, host, "https", failedIP, tr)
+			s.evictTransportPort(gen, host, "https", targetPort, failedIP, tr)
 		}
 		if evicted && r.Context().Err() == nil && canRetrySafeRequest(r, bodyTrack, err) {
 			retryCtx, retryTracker := attachUpstreamTrace(r.Context())
 			retryReq := cloneSafeRetryRequest(r, retryCtx, "https", host)
-			retryTr := s.transportForHost(gen, host, "https")
+			retryTr := s.transportForHostPort(gen, host, "https", targetPort)
 			retryResp, retryErr := retryTr.RoundTrip(retryReq)
 			if retryErr == nil {
 				resp, err = retryResp, nil
@@ -398,7 +415,7 @@ func (s *Server) serveHTTP2Request(gen *proxyGeneration, tlsSNI string, w http.R
 			} else {
 				retryFailedIP := retryTracker.get()
 				if shouldEvictUpstream(retryErr, false) {
-					s.evictTransport(gen, host, "https", retryFailedIP, retryTr)
+					s.evictTransportPort(gen, host, "https", targetPort, retryFailedIP, retryTr)
 				}
 				err = retryErr
 				if retryFailedIP != "" {
@@ -407,6 +424,16 @@ func (s *Server) serveHTTP2Request(gen *proxyGeneration, tlsSNI string, w http.R
 			}
 		}
 		if err != nil {
+			latMs := float64(time.Since(reqStart).Microseconds()) / 1000.0
+			var bytesIn int64
+			if bodyTrack != nil {
+				bytesIn = bodyTrack.bytes.Load()
+			}
+			usedMode := tracker.getSNIMode()
+			if usedMode == "" {
+				usedMode = gen.sniMode
+			}
+			s.stats.Record(host, false, bytesIn, 0, latMs, usedMode, failedIP, http.StatusBadGateway, err.Error())
 			if !errors.Is(err, context.Canceled) {
 				s.setLastError(fmt.Sprintf("upstream https %s: %v", host, err))
 				s.emitLog("warn", fmt.Sprintf("Upstream https request failed for %s", host), map[string]any{
@@ -414,7 +441,7 @@ func (s *Server) serveHTTP2Request(gen *proxyGeneration, tlsSNI string, w http.R
 					"scheme":     "https",
 					"proto":      "h2",
 					"upstream":   failedIP,
-					"sniMode":    gen.sniMode,
+					"sniMode":    usedMode,
 					"outcome":    "upstream_error",
 					"durationMs": time.Since(reqStart).Milliseconds(),
 					"error":      err.Error(),
@@ -427,6 +454,11 @@ func (s *Server) serveHTTP2Request(gen *proxyGeneration, tlsSNI string, w http.R
 	defer resp.Body.Close()
 
 	upstreamIP := tracker.get()
+	usedMode := tracker.getSNIMode()
+	if usedMode == "" {
+		usedMode = gen.sniMode
+	}
+	latMs := float64(time.Since(reqStart).Microseconds()) / 1000.0
 	s.emitLog("debug", fmt.Sprintf("Proxied %s %s -> %d", r.Method, host, resp.StatusCode), map[string]any{
 		"host":       host,
 		"method":     r.Method,
@@ -434,7 +466,7 @@ func (s *Server) serveHTTP2Request(gen *proxyGeneration, tlsSNI string, w http.R
 		"proto":      "h2",
 		"status":     resp.StatusCode,
 		"upstream":   upstreamIP,
-		"sniMode":    gen.sniMode,
+		"sniMode":    usedMode,
 		"outcome":    "ok",
 		"durationMs": time.Since(reqStart).Milliseconds(),
 	})
@@ -447,34 +479,78 @@ func (s *Server) serveHTTP2Request(gen *proxyGeneration, tlsSNI string, w http.R
 			dstHdr.Add(k, v)
 		}
 	}
-	if resp.ContentLength >= 0 {
+	// Pre-announce any response trailer keys (e.g. gRPC grpc-status / grpc-message) before WriteHeader.
+	announcedTrailers := make(map[string]bool, len(resp.Trailer))
+	for k := range resp.Trailer {
+		ck := http.CanonicalHeaderKey(k)
+		if !announcedTrailers[ck] {
+			announcedTrailers[ck] = true
+			dstHdr.Add("Trailer", k)
+		}
+	}
+	if resp.ContentLength >= 0 && len(announcedTrailers) == 0 {
 		dstHdr.Set("Content-Length", fmt.Sprintf("%d", resp.ContentLength))
 	}
 	w.WriteHeader(resp.StatusCode)
-	if r.Method == http.MethodHead {
-		return
-	}
-	if resp.ContentLength < 0 {
-		rc := http.NewResponseController(w)
-		_ = rc.Flush()
-		buf := make([]byte, 16*1024)
-		for {
-			n, rerr := resp.Body.Read(buf)
-			if n > 0 {
-				if _, werr := w.Write(buf[:n]); werr != nil {
-					return
+
+	var bytesOut int64
+	streamOK := true
+	if r.Method != http.MethodHead {
+		if resp.ContentLength < 0 {
+			rc := http.NewResponseController(w)
+			_ = rc.Flush()
+			buf := make([]byte, 16*1024)
+			for {
+				n, rerr := resp.Body.Read(buf)
+				if n > 0 {
+					wn, werr := w.Write(buf[:n])
+					bytesOut += int64(wn)
+					if werr != nil {
+						streamOK = false
+						break
+					}
+					_ = rc.Flush()
 				}
-				_ = rc.Flush()
+				if rerr != nil {
+					if !errors.Is(rerr, io.EOF) {
+						streamOK = false
+					}
+					break
+				}
 			}
-			if rerr != nil {
-				return
+		} else {
+			n, cerr := io.Copy(w, resp.Body)
+			bytesOut = n
+			if cerr != nil {
+				streamOK = false
 			}
 		}
 	}
-	_, _ = io.Copy(w, resp.Body)
+	// Forward all HTTP/2 response trailers (including unannounced gRPC trailers via http.TrailerPrefix).
+	if streamOK && len(resp.Trailer) > 0 {
+		for k, vals := range resp.Trailer {
+			ck := http.CanonicalHeaderKey(k)
+			targetKey := k
+			if !announcedTrailers[ck] {
+				targetKey = http.TrailerPrefix + k
+			}
+			for _, v := range vals {
+				dstHdr.Add(targetKey, v)
+			}
+		}
+	}
+	var bytesIn int64
+	if bodyTrack != nil {
+		bytesIn = bodyTrack.bytes.Load()
+	}
+	s.stats.Record(host, streamOK && resp.StatusCode < 500, bytesIn, bytesOut, latMs, usedMode, upstreamIP, resp.StatusCode, "")
 }
 
 func (s *Server) serveHTTP1OverConn(gen *proxyGeneration, conn net.Conn, br *bufio.Reader, tlsSNI, scheme string) {
+	s.serveHTTP1OverConnOnPort(gen, conn, br, tlsSNI, scheme, 0)
+}
+
+func (s *Server) serveHTTP1OverConnOnPort(gen *proxyGeneration, conn net.Conn, br *bufio.Reader, tlsSNI, scheme string, incomingPort int) {
 	for {
 		if gen.ctx.Err() != nil {
 			return
@@ -558,7 +634,7 @@ func (s *Server) serveHTTP1OverConn(gen *proxyGeneration, conn net.Conn, br *buf
 				_, _ = io.WriteString(conn, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
 				return
 			}
-			s.proxyUpgrade(gen, conn, br, req, host, scheme)
+			s.proxyUpgrade(gen, conn, br, req, host, scheme, incomingPort)
 			return
 		}
 		if wantsWSUpgrade && (req.Method != http.MethodGet || !req.ProtoAtLeast(1, 1) || req.ContentLength > 0 || len(req.TransferEncoding) > 0) {
@@ -574,7 +650,11 @@ func (s *Server) serveHTTP1OverConn(gen *proxyGeneration, conn net.Conn, br *buf
 			req.Header.Del("Expect")
 		}
 
-		tr := s.transportForHost(gen, host, scheme)
+		targetPort := s.upstreamHTTPPort
+		if scheme == "https" {
+			targetPort = s.targetHTTPSPort(host, incomingPort)
+		}
+		tr := s.transportForHostPort(gen, host, scheme, targetPort)
 		reqCtx, reqCancel := context.WithCancel(gen.ctx)
 		tracedCtx, tracker := attachUpstreamTrace(reqCtx)
 		outReq := req.Clone(tracedCtx)
@@ -599,12 +679,12 @@ func (s *Server) serveHTTP1OverConn(gen *proxyGeneration, conn net.Conn, br *buf
 			failedIP := tracker.get()
 			evicted := shouldEvictUpstream(err, bodyTrack != nil && bodyTrack.failed.Load())
 			if evicted {
-				s.evictTransport(gen, host, scheme, failedIP, tr)
+				s.evictTransportPort(gen, host, scheme, targetPort, failedIP, tr)
 			}
 			if evicted && reqCtx.Err() == nil && canRetrySafeRequest(req, bodyTrack, err) {
 				retryCtx, retryTracker := attachUpstreamTrace(reqCtx)
 				retryReq := cloneSafeRetryRequest(req, retryCtx, scheme, host)
-				retryTr := s.transportForHost(gen, host, scheme)
+				retryTr := s.transportForHostPort(gen, host, scheme, targetPort)
 				retryResp, retryErr := retryTr.RoundTrip(retryReq)
 				if retryErr == nil {
 					resp, err = retryResp, nil
@@ -612,7 +692,7 @@ func (s *Server) serveHTTP1OverConn(gen *proxyGeneration, conn net.Conn, br *buf
 				} else {
 					retryFailedIP := retryTracker.get()
 					if shouldEvictUpstream(retryErr, false) {
-						s.evictTransport(gen, host, scheme, retryFailedIP, retryTr)
+						s.evictTransportPort(gen, host, scheme, targetPort, retryFailedIP, retryTr)
 					}
 					err = retryErr
 					if retryFailedIP != "" {
@@ -622,13 +702,23 @@ func (s *Server) serveHTTP1OverConn(gen *proxyGeneration, conn net.Conn, br *buf
 			}
 			if err != nil {
 				reqCancel()
+				latMs := float64(time.Since(reqStart).Microseconds()) / 1000.0
+				var bytesIn int64
+				if bodyTrack != nil {
+					bytesIn = bodyTrack.bytes.Load()
+				}
+				usedMode := tracker.getSNIMode()
+				if usedMode == "" {
+					usedMode = gen.sniMode
+				}
+				s.stats.Record(host, false, bytesIn, 0, latMs, usedMode, failedIP, http.StatusBadGateway, err.Error())
 				if !errors.Is(err, context.Canceled) {
 					s.setLastError(fmt.Sprintf("upstream %s %s: %v", scheme, host, err))
 					s.emitLog("warn", fmt.Sprintf("Upstream %s request failed for %s", scheme, host), map[string]any{
 						"host":       host,
 						"scheme":     scheme,
 						"upstream":   failedIP,
-						"sniMode":    gen.sniMode,
+						"sniMode":    usedMode,
 						"outcome":    "upstream_error",
 						"durationMs": time.Since(reqStart).Milliseconds(),
 						"error":      err.Error(),
@@ -640,13 +730,26 @@ func (s *Server) serveHTTP1OverConn(gen *proxyGeneration, conn net.Conn, br *buf
 		}
 
 		upstreamIP := tracker.get()
+		usedMode := tracker.getSNIMode()
+		if usedMode == "" {
+			if scheme == "http" {
+				usedMode = "plain"
+			} else {
+				usedMode = gen.sniMode
+			}
+		}
+		logSNIMode := gen.sniMode
+		if scheme == "https" && usedMode != "" {
+			logSNIMode = usedMode
+		}
+		latMs := float64(time.Since(reqStart).Microseconds()) / 1000.0
 		s.emitLog("debug", fmt.Sprintf("Proxied %s %s -> %d", req.Method, host, resp.StatusCode), map[string]any{
 			"host":       host,
 			"method":     req.Method,
 			"scheme":     scheme,
 			"status":     resp.StatusCode,
 			"upstream":   upstreamIP,
-			"sniMode":    gen.sniMode,
+			"sniMode":    logSNIMode,
 			"outcome":    "ok",
 			"durationMs": time.Since(reqStart).Milliseconds(),
 		})
@@ -685,23 +788,30 @@ func (s *Server) serveHTTP1OverConn(gen *proxyGeneration, conn net.Conn, br *buf
 			resp.Close = true
 		}
 
-		wErr := resp.Write(conn)
+		cw := &countingWriter{w: conn}
+		wErr := resp.Write(cw)
 		_ = resp.Body.Close()
 		reqCancel()
+
+		var bytesIn int64
+		if bodyTrack != nil {
+			bytesIn = bodyTrack.bytes.Load()
+		}
+		s.stats.Record(host, wErr == nil && resp.StatusCode < 500, bytesIn, cw.count.Load(), latMs, usedMode, upstreamIP, resp.StatusCode, "")
 		if wErr != nil || closeAfter {
 			return
 		}
 	}
 }
 
-func (s *Server) proxyUpgrade(gen *proxyGeneration, client net.Conn, br *bufio.Reader, req *http.Request, host, scheme string) {
+func (s *Server) proxyUpgrade(gen *proxyGeneration, client net.Conn, br *bufio.Reader, req *http.Request, host, scheme string, incomingPort int) {
 	start := time.Now()
 	var upConn net.Conn
 	var upIP string
 	usedMode := gen.sniMode
 	var err error
 	if scheme == "https" {
-		upConn, upIP, usedMode, err = s.dialUpstreamTLSInfo(gen, gen.ctx, host, s.targetHTTPSPort(host), []string{"http/1.1"})
+		upConn, upIP, usedMode, err = s.dialUpstreamTLSInfo(gen, gen.ctx, host, s.targetHTTPSPort(host, incomingPort), []string{"http/1.1"})
 	} else {
 		upConn, upIP, err = s.dialUpstreamTCPWithGen(gen, gen.ctx, host, s.upstreamHTTPPort, nil)
 		usedMode = "plain"
@@ -772,7 +882,8 @@ func (s *Server) proxyUpgrade(gen *proxyGeneration, client net.Conn, br *bufio.R
 	if err := resp.Write(client); err != nil {
 		return
 	}
-	bidirectionalCopy(&bufferedConn{Conn: client, br: br}, &bufferedConn{Conn: trackedUp, br: upBR})
+	bytesIn, bytesOut := bidirectionalCopyWithBytes(&bufferedConn{Conn: client, br: br}, &bufferedConn{Conn: trackedUp, br: upBR})
+	s.stats.Record(host, true, bytesIn, bytesOut, float64(time.Since(start).Microseconds())/1000.0, usedMode, upIP, http.StatusSwitchingProtocols, "")
 	s.emitLog("debug", fmt.Sprintf("WebSocket session completed for %s", host), map[string]any{
 		"host":       host,
 		"upstream":   upIP,
@@ -880,6 +991,9 @@ func classifyClientTLSError(err error) string {
 // cannot flood logs with tens of thousands of identical WARN lines.
 func (s *Server) recordClientTLSHandshakeFailure(gen *proxyGeneration, sni string, start time.Time, err error) {
 	cat := classifyClientTLSError(err)
+	if cat == "ca_untrusted" {
+		s.stats.RecordCATrustError(sni, err.Error())
+	}
 	if cat != "eof" {
 		s.setLastError(fmt.Sprintf("client TLS handshake for %s: %v", sni, err))
 	}

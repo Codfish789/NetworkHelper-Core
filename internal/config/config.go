@@ -39,6 +39,10 @@ const (
 	MinExternalSecretLen    = 32
 	MinSchedulerIntervalSec = 10
 	MaxSchedulerIntervalSec = 604800
+	MaxProxyExtraPorts      = 8
+	DefaultAlertCooldownSec = 1800
+	MinAlertCooldownSec     = 60
+	MaxAlertCooldownSec     = 86400
 	maxScoreWeight          = 1000.0
 )
 
@@ -157,7 +161,8 @@ func ModeStatus(m v1.ModeConfig) v1.ModeStatus {
 // Default returns a safe default configuration for NetworkHelper-Core.
 func Default() v1.Config {
 	return v1.Config{
-		Language: "auto",
+		SchemaVersion: CurrentSchemaVersion,
+		Language:      "auto",
 		Modes: v1.ModeConfig{
 			HostsOptimize: true,
 			SNIGuard:      false,
@@ -223,6 +228,11 @@ func Default() v1.Config {
 			Enabled: false,
 			Listen:  DefaultDNSServerListen,
 		},
+		Alerts: v1.AlertsConfig{
+			Enabled:     false,
+			Provider:    "webhook",
+			CooldownSec: DefaultAlertCooldownSec,
+		},
 		Scheduler: v1.SchedulerConfig{
 			RefreshIntervalSec: 1800,
 			HealthCheckSec:     300,
@@ -271,6 +281,8 @@ func Clone(c v1.Config) v1.Config {
 		c.Probe.CDNSources = nil
 	}
 	c.Proxy.AllowedDomains = append([]string(nil), c.Proxy.AllowedDomains...)
+	c.Proxy.ExtraPorts = append([]int(nil), c.Proxy.ExtraPorts...)
+	c.Alerts.Events = append([]string(nil), c.Alerts.Events...)
 	c.IPAutoUpdate.CustomFeedURLs = append([]string(nil), c.IPAutoUpdate.CustomFeedURLs...)
 	c.Resolvers = append([]v1.ResolverConfig(nil), c.Resolvers...)
 	for i := range c.Resolvers {
@@ -296,6 +308,9 @@ func Prepare(in v1.Config) (v1.Config, error) {
 }
 
 func validateRaw(c v1.Config) error {
+	if c.SchemaVersion < 0 || c.SchemaVersion > CurrentSchemaVersion {
+		return fmt.Errorf("%w: got %d (supported <= %d)", ErrNewerSchemaVersion, c.SchemaVersion, CurrentSchemaVersion)
+	}
 	if _, ok := i18n.NormalizeConfigTag(c.Language); !ok {
 		return fmt.Errorf("unsupported language %q: use auto, en-US, zh-CN, zh-TW, or ja-JP", c.Language)
 	}
@@ -345,9 +360,9 @@ func validateRaw(c v1.Config) error {
 		sort.Strings(rawProviders)
 		seenProvider := make(map[string]string, len(rawProviders))
 		for _, rawProvider := range rawProviders {
-			pid, ok := netprobe.NormalizeCDNProviderID(rawProvider)
+			pid, ok := netprobe.NormalizeConfigurableCDNProviderID(rawProvider)
 			if !ok {
-				return fmt.Errorf("unsupported CDN provider %q in probe.cdnCustomIPs (supported: %s)", rawProvider, strings.Join(netprobe.CDNProviderOrder(), ", "))
+				return fmt.Errorf("invalid CDN provider %q in probe.cdnCustomIPs (use built-in %s or custom ID matching ^[a-z0-9][a-z0-9-]{1,31}$)", rawProvider, strings.Join(netprobe.CDNProviderOrder(), ", "))
 			}
 			if prev, dup := seenProvider[pid]; dup {
 				return fmt.Errorf("duplicate CDN provider key %q conflicts with %q in probe.cdnCustomIPs", rawProvider, prev)
@@ -357,9 +372,16 @@ func validateRaw(c v1.Config) error {
 			if len(ips) > netprobe.MaxCDNCustomIPsPerProvider {
 				return fmt.Errorf("probe.cdnCustomIPs[%q] count %d exceeds maximum of %d", rawProvider, len(ips), netprobe.MaxCDNCustomIPsPerProvider)
 			}
+			isBuiltin := netprobe.IsBuiltinCDNProviderID(pid)
 			for _, rawIP := range ips {
-				if _, ok := netguard.ParseRoutablePublicIP(rawIP); !ok {
-					return fmt.Errorf("invalid or non-public IP %q in probe.cdnCustomIPs[%q]", rawIP, rawProvider)
+				if isBuiltin {
+					if _, ok := netguard.ParseRoutablePublicIP(rawIP); !ok {
+						return fmt.Errorf("invalid or non-public IP %q in probe.cdnCustomIPs[%q]", rawIP, rawProvider)
+					}
+				} else {
+					if _, ok := netprobe.ParsePublicIPOrCIDR(rawIP); !ok {
+						return fmt.Errorf("invalid or non-public IP/CIDR %q in probe.cdnCustomIPs[%q]", rawIP, rawProvider)
+					}
 				}
 			}
 		}
@@ -379,9 +401,9 @@ func validateRaw(c v1.Config) error {
 		sort.Strings(rawProviders)
 		seenProvider := make(map[string]string, len(rawProviders))
 		for _, rawProvider := range rawProviders {
-			pid, ok := netprobe.NormalizeCDNProviderID(rawProvider)
+			pid, ok := netprobe.NormalizeConfigurableCDNProviderID(rawProvider)
 			if !ok {
-				return fmt.Errorf("unsupported CDN provider %q in probe.cdnSources (supported: %s)", rawProvider, strings.Join(netprobe.CDNProviderOrder(), ", "))
+				return fmt.Errorf("invalid CDN provider %q in probe.cdnSources (use built-in %s or custom ID matching ^[a-z0-9][a-z0-9-]{1,31}$)", rawProvider, strings.Join(netprobe.CDNProviderOrder(), ", "))
 			}
 			if prev, dup := seenProvider[pid]; dup {
 				return fmt.Errorf("duplicate CDN provider key %q conflicts with %q in probe.cdnSources", rawProvider, prev)
@@ -394,6 +416,22 @@ func validateRaw(c v1.Config) error {
 				}
 			}
 		}
+	}
+	if len(c.Proxy.ExtraPorts) > MaxProxyExtraPorts {
+		return fmt.Errorf("proxy.extraPorts count %d exceeds maximum of %d", len(c.Proxy.ExtraPorts), MaxProxyExtraPorts)
+	}
+	seenExtraPort := make(map[int]bool, len(c.Proxy.ExtraPorts))
+	for _, p := range c.Proxy.ExtraPorts {
+		if p < 1 || p > 65535 {
+			return fmt.Errorf("invalid proxy.extraPorts entry %d: must be between 1 and 65535", p)
+		}
+		if seenExtraPort[p] {
+			return fmt.Errorf("duplicate port %d in proxy.extraPorts", p)
+		}
+		seenExtraPort[p] = true
+	}
+	if err := ValidateAlertsConfig(c.Alerts); err != nil {
+		return err
 	}
 	if c.Probe.ReuseWithinMinutes < 0 || c.Probe.ReuseWithinMinutes > 10080 {
 		return fmt.Errorf("probe.reuseWithinMinutes must be between 0 and 10080")
@@ -484,6 +522,9 @@ func validateRaw(c v1.Config) error {
 
 func normalize(c *v1.Config) {
 	d := Default()
+	if c.SchemaVersion <= 0 || c.SchemaVersion < CurrentSchemaVersion {
+		c.SchemaVersion = CurrentSchemaVersion
+	}
 	if normLang, ok := i18n.NormalizeConfigTag(c.Language); ok {
 		c.Language = normLang
 	} else {
@@ -556,6 +597,14 @@ func normalize(c *v1.Config) {
 	case "":
 		c.Proxy.HTTPListen = d.Proxy.HTTPListen
 	}
+	c.Proxy.ForwardListen = strings.TrimSpace(c.Proxy.ForwardListen)
+	switch strings.ToLower(c.Proxy.ForwardListen) {
+	case "", "off", "none", "no", "disable", "disabled", "-":
+		c.Proxy.ForwardListen = ""
+	}
+	if len(c.Proxy.ExtraPorts) == 0 {
+		c.Proxy.ExtraPorts = nil
+	}
 	c.Proxy.SNIMode = strings.ToLower(strings.TrimSpace(c.Proxy.SNIMode))
 	switch c.Proxy.SNIMode {
 	case "auto", "real", "random", "empty", "fragment", "passthrough":
@@ -583,6 +632,35 @@ func normalize(c *v1.Config) {
 	c.DNSServer.Listen = strings.TrimSpace(c.DNSServer.Listen)
 	if c.DNSServer.Listen == "" {
 		c.DNSServer.Listen = d.DNSServer.Listen
+	}
+	c.Alerts.Provider = strings.ToLower(strings.TrimSpace(c.Alerts.Provider))
+	if c.Alerts.Provider == "" {
+		c.Alerts.Provider = d.Alerts.Provider
+	}
+	c.Alerts.URL = strings.TrimSpace(c.Alerts.URL)
+	c.Alerts.Token = strings.TrimSpace(c.Alerts.Token)
+	c.Alerts.ChatID = strings.TrimSpace(c.Alerts.ChatID)
+	if c.Alerts.CooldownSec == 0 {
+		c.Alerts.CooldownSec = DefaultAlertCooldownSec
+	} else if c.Alerts.CooldownSec < MinAlertCooldownSec {
+		c.Alerts.CooldownSec = MinAlertCooldownSec
+	} else if c.Alerts.CooldownSec > MaxAlertCooldownSec {
+		c.Alerts.CooldownSec = MaxAlertCooldownSec
+	}
+	if len(c.Alerts.Events) > 0 {
+		seenEv := make(map[string]bool, len(c.Alerts.Events))
+		var cleanEv []string
+		for _, ev := range c.Alerts.Events {
+			ev = strings.ToLower(strings.TrimSpace(ev))
+			if ev == "" || seenEv[ev] {
+				continue
+			}
+			seenEv[ev] = true
+			cleanEv = append(cleanEv, ev)
+		}
+		c.Alerts.Events = cleanEv
+	} else {
+		c.Alerts.Events = nil
 	}
 
 	seen := map[string]bool{}
@@ -667,7 +745,7 @@ func normalize(c *v1.Config) {
 		p.CloudflareSource = "builtin"
 	}
 	p.CloudflareCustomIPs = netprobe.SanitizeCustomIPs(p.CloudflareCustomIPs)
-	p.CDNCustomIPs = netprobe.SanitizeCDNCustomIPs(p.CDNCustomIPs)
+	p.CDNCustomIPs = netprobe.SanitizeConfigurableCDNCustomIPs(p.CDNCustomIPs)
 	if cfFromMap := p.CDNCustomIPs[netprobe.CDNProviderCloudflare]; len(cfFromMap) > 0 {
 		p.CloudflareCustomIPs = append([]string(nil), cfFromMap...)
 	} else if len(p.CloudflareCustomIPs) > 0 {
@@ -684,7 +762,7 @@ func normalize(c *v1.Config) {
 		sort.Strings(keys)
 		normSources := make(map[string]string, len(keys))
 		for _, k := range keys {
-			pid, ok := netprobe.NormalizeCDNProviderID(k)
+			pid, ok := netprobe.NormalizeConfigurableCDNProviderID(k)
 			if !ok {
 				continue
 			}
@@ -873,6 +951,104 @@ func validateResolver(r v1.ResolverConfig) error {
 	}
 }
 
+// ValidateAlertURL validates an outbound webhook / push alert URL.
+// Permits https:// URLs targeting publicly routable hosts or loopback hosts, and http:// URLs
+// strictly targeting loopback hosts; rejects all non-loopback private, link-local, metadata,
+// reserved, and malformed destinations.
+func ValidateAlertURL(rawURL string) error {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return nil
+	}
+	if strings.ContainsAny(rawURL, " \t\r\n\x00") {
+		return fmt.Errorf("alerts.url must not contain whitespace or control characters")
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("invalid alerts.url: %w", err)
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
+		return fmt.Errorf("alerts.url missing hostname")
+	}
+	if pStr := u.Port(); pStr != "" {
+		if _, perr := netguard.ParseValidPort(pStr, false); perr != nil {
+			return fmt.Errorf("invalid alerts.url port: %w", perr)
+		}
+	}
+	isLoopback := netguard.IsLoopbackHost(host)
+	switch scheme {
+	case "https":
+		// HTTPS allowed for public destinations and loopback targets.
+	case "http":
+		if !isLoopback {
+			return fmt.Errorf("alerts.url must use https:// (plain http:// is only allowed for loopback hosts)")
+		}
+	default:
+		return fmt.Errorf("alerts.url scheme %q is not permitted (use https:// or loopback http://)", u.Scheme)
+	}
+	if isLoopback {
+		return nil
+	}
+	if addr, aerr := netip.ParseAddr(strings.Trim(host, "[]")); aerr == nil {
+		if !netguard.IsRoutablePublicIP(addr) {
+			return fmt.Errorf("alerts.url destination IP %s is not publicly routable", addr.Unmap())
+		}
+		return nil
+	}
+	low := strings.ToLower(strings.TrimSuffix(host, "."))
+	if low == "localhost" || strings.HasSuffix(low, ".localhost") || strings.HasSuffix(low, ".local") || strings.HasSuffix(low, ".internal") {
+		return fmt.Errorf("alerts.url local hostname %q is not permitted", host)
+	}
+	if !netguard.IsValidDNSName(low) {
+		return fmt.Errorf("alerts.url hostname %q is not a valid public DNS name", host)
+	}
+	return nil
+}
+
+// ValidateAlertsConfig validates provider, URL, cooldown bounds, and event subscriptions.
+func ValidateAlertsConfig(a v1.AlertsConfig) error {
+	prov := strings.ToLower(strings.TrimSpace(a.Provider))
+	switch prov {
+	case "", "webhook", "telegram", "gotify", "bark":
+	default:
+		return fmt.Errorf("unsupported alerts.provider %q (use webhook, telegram, gotify, or bark)", a.Provider)
+	}
+	if a.CooldownSec < 0 {
+		return fmt.Errorf("alerts.cooldownSec must not be negative")
+	}
+	for _, ev := range a.Events {
+		switch strings.ToLower(strings.TrimSpace(ev)) {
+		case "", "health_fail", "ip_update_fail", "subscription_fail", "ca_expiring":
+		default:
+			return fmt.Errorf("unsupported alerts.events entry %q (use health_fail, ip_update_fail, subscription_fail, or ca_expiring)", ev)
+		}
+	}
+	if strings.TrimSpace(a.URL) != "" {
+		if err := ValidateAlertURL(a.URL); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func extractNonZeroPort(addr string) int {
+	addr = strings.TrimSpace(addr)
+	if addr == "" || strings.EqualFold(addr, "off") {
+		return 0
+	}
+	_, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return 0
+	}
+	p, err := netguard.ParseValidPort(portStr, true)
+	if err != nil {
+		return 0
+	}
+	return p
+}
+
 func validateNormalized(c v1.Config) error {
 	// Validate hosts tag against line/marker injection
 	if !validTagRe.MatchString(c.Hosts.Tag) {
@@ -944,6 +1120,64 @@ func validateNormalized(c v1.Config) error {
 		if netguard.ListenAddrsCollide(c.Proxy.Listen, c.Proxy.HTTPListen) {
 			return fmt.Errorf("proxy.listen %q collides with proxy.httpListen %q", c.Proxy.Listen, c.Proxy.HTTPListen)
 		}
+	}
+
+	if c.Proxy.ForwardListen != "" {
+		fHost, fPortStr, ferr := net.SplitHostPort(c.Proxy.ForwardListen)
+		if ferr != nil {
+			return fmt.Errorf("invalid proxy.forwardListen %q: %w", c.Proxy.ForwardListen, ferr)
+		}
+		if _, ferr := netguard.ParseValidPort(fPortStr, true); ferr != nil {
+			return fmt.Errorf("invalid proxy.forwardListen %q: %w", c.Proxy.ForwardListen, ferr)
+		}
+		if !netguard.IsLoopbackHost(fHost) {
+			return fmt.Errorf("proxy.forwardListen %q must bind a loopback address", c.Proxy.ForwardListen)
+		}
+		if netguard.ListenAddrsCollide(c.Proxy.ForwardListen, c.Proxy.Listen) ||
+			(c.Proxy.HTTPListen != ProxyHTTPOff && netguard.ListenAddrsCollide(c.Proxy.ForwardListen, c.Proxy.HTTPListen)) ||
+			(c.Control.Listen != "" && c.Control.Listen != "off" && netguard.ListenAddrsCollide(c.Proxy.ForwardListen, c.Control.Listen)) ||
+			(c.DNSServer.Listen != "" && netguard.ListenAddrsCollide(c.Proxy.ForwardListen, c.DNSServer.Listen)) {
+			return fmt.Errorf("proxy.forwardListen %q collides with another configured listener", c.Proxy.ForwardListen)
+		}
+	}
+
+	if len(c.Proxy.ExtraPorts) > 0 {
+		if len(c.Proxy.ExtraPorts) > MaxProxyExtraPorts {
+			return fmt.Errorf("proxy.extraPorts count %d exceeds maximum of %d", len(c.Proxy.ExtraPorts), MaxProxyExtraPorts)
+		}
+		reservedPorts := map[int]string{}
+		addReserved := func(addr, label string) {
+			if p := extractNonZeroPort(addr); p > 0 {
+				reservedPorts[p] = label
+			}
+		}
+		addReserved(c.Proxy.Listen, "proxy.listen")
+		if c.Proxy.HTTPListen != ProxyHTTPOff {
+			addReserved(c.Proxy.HTTPListen, "proxy.httpListen")
+		}
+		if c.Proxy.ForwardListen != "" {
+			addReserved(c.Proxy.ForwardListen, "proxy.forwardListen")
+		}
+		addReserved(c.Control.Listen, "control.listen")
+		addReserved(c.DNSServer.Listen, "dnsServer.listen")
+
+		seenExtra := make(map[int]bool, len(c.Proxy.ExtraPorts))
+		for _, ep := range c.Proxy.ExtraPorts {
+			if ep < 1 || ep > 65535 {
+				return fmt.Errorf("invalid proxy.extraPorts entry %d: must be between 1 and 65535", ep)
+			}
+			if seenExtra[ep] {
+				return fmt.Errorf("duplicate port %d in proxy.extraPorts", ep)
+			}
+			seenExtra[ep] = true
+			if conflictLabel, conflict := reservedPorts[ep]; conflict {
+				return fmt.Errorf("proxy.extraPorts port %d conflicts with %s", ep, conflictLabel)
+			}
+		}
+	}
+
+	if err := ValidateAlertsConfig(c.Alerts); err != nil {
+		return err
 	}
 
 	// Enforce post-sanitization custom edge IP caps per normalized CDN provider.
@@ -1116,6 +1350,9 @@ func LoadFile(path string) (v1.Config, error) {
 	if err := yaml.Unmarshal(raw, &cfg); err != nil {
 		return v1.Config{}, fmt.Errorf("parse config %s: %w", path, err)
 	}
+	if _, _, merr := MigrateConfig(raw, &cfg); merr != nil {
+		return v1.Config{}, fmt.Errorf("migrate config %s: %w", path, merr)
+	}
 	if strings.TrimSpace(cfg.Control.Secret) != "" {
 		if perr := atomic.CheckPrivateFile(path); perr != nil {
 			return v1.Config{}, fmt.Errorf("config %s contains control.secret with insecure permissions: %w", path, perr)
@@ -1130,6 +1367,7 @@ func (s *Store) Snapshot() (v1.Config, int64) {
 	defer s.mu.RUnlock()
 	cp := Clone(s.current)
 	cp.Control.SecretConfigured = strings.TrimSpace(cp.Control.Secret) != ""
+	cp.Alerts.TokenConfigured = strings.TrimSpace(cp.Alerts.Token) != ""
 	return cp, s.version
 }
 

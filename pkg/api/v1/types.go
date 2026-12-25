@@ -101,12 +101,13 @@ type ScoreConfig struct {
 
 // HostsConfig configures system hosts file management.
 type HostsConfig struct {
-	Mode       string `yaml:"mode" json:"mode"` // ip | loopback
-	LoopbackIP string `yaml:"loopbackIP" json:"loopbackIP"`
-	Tag        string `yaml:"tag" json:"tag"`
-	FlushDNS   bool   `yaml:"flushDns" json:"flushDns"`
-	FlushTimes int    `yaml:"flushTimes" json:"flushTimes"`
-	Backup     bool   `yaml:"backup" json:"backup"`
+	Mode              string `yaml:"mode" json:"mode"` // ip | loopback
+	LoopbackIP        string `yaml:"loopbackIP" json:"loopbackIP"`
+	DualStackLoopback bool   `yaml:"dualStackLoopback,omitempty" json:"dualStackLoopback,omitempty"`
+	Tag               string `yaml:"tag" json:"tag"`
+	FlushDNS          bool   `yaml:"flushDns" json:"flushDns"`
+	FlushTimes        int    `yaml:"flushTimes" json:"flushTimes"`
+	Backup            bool   `yaml:"backup" json:"backup"`
 }
 
 // ProxyConfig configures the optional local MITM reverse proxy.
@@ -114,6 +115,9 @@ type ProxyConfig struct {
 	Enabled                  bool     `yaml:"enabled" json:"enabled"`
 	Listen                   string   `yaml:"listen" json:"listen"`
 	HTTPListen               string   `yaml:"httpListen" json:"httpListen"`
+	ForwardListen            string   `yaml:"forwardListen,omitempty" json:"forwardListen,omitempty"`
+	ExtraPorts               []int    `yaml:"extraPorts,omitempty" json:"extraPorts,omitempty"`
+	BlockQUIC                bool     `yaml:"blockQuic,omitempty" json:"blockQuic,omitempty"`
 	CADir                    string   `yaml:"caDir,omitempty" json:"caDir,omitempty"`
 	NSSUser                  string   `yaml:"nssUser,omitempty" json:"nssUser,omitempty"`         // Optional Linux username whose Chromium NSS DB (~/.pki/nssdb) is targeted in user mode; cleared in service mode
 	NSSDataHome              string   `yaml:"nssDataHome,omitempty" json:"nssDataHome,omitempty"` // Optional Linux base directory containing .pki/nssdb or pki/nssdb in user mode; cleared in service mode
@@ -140,12 +144,13 @@ type DNSServerPatch struct {
 
 // DNSServerStatus reports live status of the optional loopback DNS forwarder.
 type DNSServerStatus struct {
-	Running   bool   `json:"running"`
-	Enabled   bool   `json:"enabled"`
-	Listen    string `json:"listen"`
-	Queries   int64  `json:"queries"`
-	RuleHits  int64  `json:"ruleHits"`
-	LastError string `json:"lastError,omitempty"`
+	Running         bool   `json:"running"`
+	Enabled         bool   `json:"enabled"`
+	Listen          string `json:"listen"`
+	Queries         int64  `json:"queries"`
+	RuleHits        int64  `json:"ruleHits"`
+	HTTPSSuppressed int64  `json:"httpsSuppressed,omitempty"`
+	LastError       string `json:"lastError,omitempty"`
 }
 
 // ProbePatch applies explicit partial updates to ProbeConfig.
@@ -187,11 +192,55 @@ type ScorePatch struct {
 
 // HostsPatch applies explicit partial updates to HostsConfig.
 type HostsPatch struct {
-	LoopbackIP *string `json:"loopbackIP,omitempty"`
-	Tag        *string `json:"tag,omitempty"`
-	FlushDNS   *bool   `json:"flushDns,omitempty"`
-	FlushTimes *int    `json:"flushTimes,omitempty"`
-	Backup     *bool   `json:"backup,omitempty"`
+	LoopbackIP        *string `json:"loopbackIP,omitempty"`
+	DualStackLoopback *bool   `json:"dualStackLoopback,omitempty"`
+	Tag               *string `json:"tag,omitempty"`
+	FlushDNS          *bool   `json:"flushDns,omitempty"`
+	FlushTimes        *int    `json:"flushTimes,omitempty"`
+	Backup            *bool   `json:"backup,omitempty"`
+}
+
+// AlertsConfig configures headless webhook / push alert notifications.
+type AlertsConfig struct {
+	Enabled         bool     `yaml:"enabled" json:"enabled"`
+	Provider        string   `yaml:"provider,omitempty" json:"provider,omitempty"` // webhook | telegram | gotify | bark
+	URL             string   `yaml:"url,omitempty" json:"url,omitempty"`
+	Token           string   `yaml:"token,omitempty" json:"-"`
+	TokenConfigured bool     `yaml:"-" json:"tokenConfigured,omitempty"`
+	ChatID          string   `yaml:"chatId,omitempty" json:"chatId,omitempty"`
+	Events          []string `yaml:"events,omitempty" json:"events,omitempty"` // health_fail | ip_update_fail | subscription_fail | ca_expiring
+	CooldownSec     int      `yaml:"cooldownSec,omitempty" json:"cooldownSec,omitempty"`
+}
+
+// AlertsPatch applies explicit partial updates to AlertsConfig without zeroing omitted fields.
+type AlertsPatch struct {
+	Enabled     *bool     `json:"enabled,omitempty"`
+	Provider    *string   `json:"provider,omitempty"`
+	URL         *string   `json:"url,omitempty"`
+	Token       *string   `json:"token,omitempty"`
+	ChatID      *string   `json:"chatId,omitempty"`
+	Events      *[]string `json:"events,omitempty"`
+	CooldownSec *int      `json:"cooldownSec,omitempty"`
+}
+
+// AlertsStatus reports live status & delivery counters for headless alerts.
+type AlertsStatus struct {
+	Enabled         bool      `json:"enabled"`
+	Provider        string    `json:"provider,omitempty"`
+	URLConfigured   bool      `json:"urlConfigured"`
+	TokenConfigured bool      `json:"tokenConfigured"`
+	SentCount       int64     `json:"sentCount"`
+	FailedCount     int64     `json:"failedCount"`
+	LastSentAt      time.Time `json:"lastSentAt,omitzero"`
+	LastError       string    `json:"lastError,omitempty"`
+}
+
+// AlertTestResponse reports the synchronous outcome of POST /api/v1/alerts/test.
+type AlertTestResponse struct {
+	Sent       bool   `json:"sent"`
+	Provider   string `json:"provider,omitempty"`
+	StatusCode int    `json:"statusCode,omitempty"`
+	Error      string `json:"error,omitempty"`
 }
 
 // SpeedTestRunRequest optionally configures an on-demand speed test run.
@@ -421,6 +470,7 @@ type LoggingStatus struct {
 
 // Config is the complete top-level NetworkHelper-Core configuration.
 type Config struct {
+	SchemaVersion     int                     `yaml:"schemaVersion,omitempty" json:"schemaVersion,omitempty"`
 	Language          string                  `yaml:"language" json:"language"`
 	Modes             ModeConfig              `yaml:"modes" json:"modes"`
 	Control           ControlConfig           `yaml:"control" json:"control"`
@@ -431,6 +481,7 @@ type Config struct {
 	Hosts             HostsConfig             `yaml:"hosts" json:"hosts"`
 	Proxy             ProxyConfig             `yaml:"proxy" json:"proxy"`
 	DNSServer         DNSServerConfig         `yaml:"dnsServer,omitempty" json:"dnsServer"`
+	Alerts            AlertsConfig            `yaml:"alerts,omitempty" json:"alerts"`
 	Scheduler         SchedulerConfig         `yaml:"scheduler" json:"scheduler"`
 	IPAutoUpdate      IPAutoUpdateConfig      `yaml:"ipAutoUpdate" json:"ipAutoUpdate"`
 	SpeedTestSchedule SpeedTestScheduleConfig `yaml:"speedTestSchedule,omitempty" json:"speedTestSchedule,omitempty"`
@@ -459,6 +510,9 @@ type ConfigPatchRequest struct {
 	ProxyEnabled                  *bool                   `json:"proxyEnabled,omitempty"`
 	ProxyListen                   *string                 `json:"proxyListen,omitempty"`
 	ProxyHTTPListen               *string                 `json:"proxyHttpListen,omitempty"`
+	ProxyForwardListen            *string                 `json:"proxyForwardListen,omitempty"`
+	ProxyExtraPorts               *[]int                  `json:"proxyExtraPorts,omitempty"`
+	ProxyBlockQUIC                *bool                   `json:"proxyBlockQuic,omitempty"`
 	ProxySNIMode                  *string                 `json:"proxySniMode,omitempty"`
 	ProxyAllowAll                 *bool                   `json:"proxyAllowAll,omitempty"`
 	ProxyAllowed                  *[]string               `json:"proxyAllowedDomains,omitempty"`
@@ -485,6 +539,7 @@ type ConfigPatchRequest struct {
 	ProxyMaxConnections           *int                    `json:"proxyMaxConnections,omitempty"`
 	ProxyResponseHeaderTimeoutSec *int                    `json:"proxyResponseHeaderTimeoutSec,omitempty"`
 	DNSServer                     *DNSServerPatch         `json:"dnsServer,omitempty"`
+	Alerts                        *AlertsPatch            `json:"alerts,omitempty"`
 }
 
 // CARotateRequest configures local Root CA rotation.
@@ -786,22 +841,80 @@ type HealthReport struct {
 
 // ProxyStatus reports runtime status & telemetry of the local MITM reverse proxy.
 type ProxyStatus struct {
-	Running         bool      `json:"running"`
-	Listen          string    `json:"listen"`
-	HTTPListen      string    `json:"httpListen"`
-	HTTPListenError string    `json:"httpListenError,omitempty"`
-	SNIMode         string    `json:"sniMode"`
-	AllowAll        bool      `json:"allowAll"`
-	AllowedCount    int       `json:"allowedCount"`
-	RestartRequired bool      `json:"restartRequired"`
-	StartedAt       time.Time `json:"startedAt,omitzero"`
-	ActiveConns     int64     `json:"activeConns"`
-	HTTPSRequests   int64     `json:"httpsRequests"`
-	HTTPRequests    int64     `json:"httpRequests"`
-	TunneledConns   int64     `json:"tunneledConns"`
-	CertCacheSize   int       `json:"certCacheSize"`
-	LastUpstreamIP  string    `json:"lastUpstreamIp,omitempty"`
-	LastError       string    `json:"lastError,omitempty"`
+	Running            bool      `json:"running"`
+	Listen             string    `json:"listen"`
+	HTTPListen         string    `json:"httpListen"`
+	HTTPListenError    string    `json:"httpListenError,omitempty"`
+	ForwardListen      string    `json:"forwardListen,omitempty"`
+	ForwardListenError string    `json:"forwardListenError,omitempty"`
+	ForwardConns       int64     `json:"forwardConns"`
+	ExtraPorts         []int     `json:"extraPorts,omitempty"`
+	BlockQUIC          bool      `json:"blockQuic,omitempty"`
+	QUICBlockedCount   int64     `json:"quicBlockedCount,omitempty"`
+	SNIMode            string    `json:"sniMode"`
+	AllowAll           bool      `json:"allowAll"`
+	AllowedCount       int       `json:"allowedCount"`
+	RestartRequired    bool      `json:"restartRequired"`
+	StartedAt          time.Time `json:"startedAt,omitzero"`
+	ActiveConns        int64     `json:"activeConns"`
+	HTTPSRequests      int64     `json:"httpsRequests"`
+	HTTPRequests       int64     `json:"httpRequests"`
+	TunneledConns      int64     `json:"tunneledConns"`
+	BytesIn            int64     `json:"bytesIn,omitempty"`
+	BytesOut           int64     `json:"bytesOut,omitempty"`
+	CertCacheSize      int       `json:"certCacheSize"`
+	LastUpstreamIP     string    `json:"lastUpstreamIp,omitempty"`
+	LastError          string    `json:"lastError,omitempty"`
+}
+
+// DomainTrafficStat holds bounded per-domain real-time proxy telemetry.
+type DomainTrafficStat struct {
+	Host           string    `json:"host"`
+	Requests       int64     `json:"requests"`
+	Successes      int64     `json:"successes"`
+	Errors         int64     `json:"errors"`
+	CATrustErrors  int64     `json:"caTrustErrors"`
+	BytesIn        int64     `json:"bytesIn"`
+	BytesOut       int64     `json:"bytesOut"`
+	AvgLatencyMs   float64   `json:"avgLatencyMs"`
+	LastLatencyMs  float64   `json:"lastLatencyMs"`
+	LastSNIMode    string    `json:"lastSniMode,omitempty"`
+	LastUpstreamIP string    `json:"lastUpstreamIp,omitempty"`
+	LastStatus     int       `json:"lastStatus,omitempty"`
+	LastError      string    `json:"lastError,omitempty"`
+	LastSeenAt     time.Time `json:"lastSeenAt,omitzero"`
+}
+
+// ProxyDomainStatsResponse reports per-domain and aggregate local proxy traffic telemetry.
+type ProxyDomainStatsResponse struct {
+	Items         []DomainTrafficStat `json:"items"`
+	TotalBytesIn  int64               `json:"totalBytesIn"`
+	TotalBytesOut int64               `json:"totalBytesOut"`
+	SNIHits       map[string]int64    `json:"sniHits"`
+}
+
+// FirefoxPolicyResponse provides a ready-to-deploy Firefox Enterprise policies.json template.
+type FirefoxPolicyResponse struct {
+	PolicyJSON string            `json:"policyJson"`
+	Paths      map[string]string `json:"paths"`
+	CertPath   string            `json:"certPath"`
+}
+
+// ProbeHistoryPoint records one historical summary sample from a probe, apply, speedtest, or health run.
+type ProbeHistoryPoint struct {
+	Timestamp    time.Time `json:"timestamp"`
+	Kind         string    `json:"kind"` // probe | apply | speedtest | health
+	TotalRules   int       `json:"totalRules"`
+	OKRules      int       `json:"okRules"`
+	NoCandidate  int       `json:"noCandidate"`
+	AvgLatencyMs float64   `json:"avgLatencyMs"`
+	AvgSpeedKBps float64   `json:"avgSpeedKBps,omitempty"`
+	EntryCount   int       `json:"entryCount,omitempty"`
+}
+
+// DiagnosticsHistoryResponse wraps persisted probe/health/apply history points.
+type DiagnosticsHistoryResponse struct {
+	Points []ProbeHistoryPoint `json:"points"`
 }
 
 // CAStatus is a strictly read-only inspection snapshot of local root CA & trust.
@@ -1090,6 +1203,7 @@ type DomainDiagnoseReport struct {
 	TCPLatencyMs      float64               `json:"tcpLatencyMs,omitempty"`
 	Strategies        []DomainStrategyCheck `json:"strategies"`
 	HTTPStatus        int                   `json:"httpStatus,omitempty"`
+	ECHSupported      bool                  `json:"echSupported,omitempty"`
 	Verdict           string                `json:"verdict"`
 	RecommendedAction string                `json:"recommendedAction,omitempty"`
 	Summary           string                `json:"summary"`
@@ -1110,6 +1224,7 @@ type Snapshot struct {
 	Hosts             HostsStatus             `json:"hosts"`
 	Proxy             ProxyStatus             `json:"proxy"`
 	DNSServer         DNSServerStatus         `json:"dnsServer"`
+	Alerts            AlertsStatus            `json:"alerts"`
 	CA                CAStatus                `json:"ca"`
 	Redirect          RedirectStatus          `json:"redirect"`
 	Scheduler         SchedulerStatus         `json:"scheduler"`

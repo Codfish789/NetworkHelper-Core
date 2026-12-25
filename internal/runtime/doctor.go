@@ -16,9 +16,98 @@ import (
 	"github.com/Codfish789/NetworkHelper-Core/internal/hosts"
 	"github.com/Codfish789/NetworkHelper-Core/internal/i18n"
 	"github.com/Codfish789/NetworkHelper-Core/internal/proxy"
+	"github.com/Codfish789/NetworkHelper-Core/internal/redact"
 	"github.com/Codfish789/NetworkHelper-Core/internal/redirect"
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
 )
+
+// Injectable hooks for deterministic VPN/TUN/proxy conflict doctor tests.
+var (
+	doctorInterfacesFn = net.Interfaces
+	doctorGetenvFn     = os.Getenv
+)
+
+var (
+	vpnIfaceSubstrings = []string{
+		"utun",
+		"clash",
+		"mihomo",
+		"singbox",
+		"sing-box",
+		"wintun",
+		"tailscale",
+		"wireguard",
+		"tap-windows",
+	}
+	vpnIfacePrefixTokens = []string{"tun", "wg"}
+	proxyEnvKeys         = []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"}
+)
+
+func isVPNOrProxyInterface(iface net.Interface) bool {
+	if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+		return false
+	}
+	low := strings.ToLower(strings.TrimSpace(iface.Name))
+	if low == "" {
+		return false
+	}
+	for _, sub := range vpnIfaceSubstrings {
+		if strings.Contains(low, sub) {
+			return true
+		}
+	}
+	tokens := strings.FieldsFunc(low, func(r rune) bool {
+		return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'))
+	})
+	for _, tok := range tokens {
+		if tok == "meta" {
+			return true
+		}
+		for _, pref := range vpnIfacePrefixTokens {
+			if tok == pref {
+				return true
+			}
+			if strings.HasPrefix(tok, pref) && len(tok) > len(pref) {
+				rest := tok[len(pref):]
+				allDigits := true
+				for i := 0; i < len(rest); i++ {
+					if rest[i] < '0' || rest[i] > '9' {
+						allDigits = false
+						break
+					}
+				}
+				if allDigits {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func detectVPNAndProxyConflicts() (ifaces []string, envVars []string) {
+	if list, err := doctorInterfacesFn(); err == nil {
+		for _, iface := range list {
+			if isVPNOrProxyInterface(iface) {
+				ifaces = append(ifaces, iface.Name)
+			}
+		}
+	}
+	seenEnv := make(map[string]bool)
+	for _, key := range proxyEnvKeys {
+		val := strings.TrimSpace(doctorGetenvFn(key))
+		if val == "" {
+			continue
+		}
+		upper := strings.ToUpper(key)
+		if seenEnv[upper] {
+			continue
+		}
+		seenEnv[upper] = true
+		envVars = append(envVars, fmt.Sprintf("%s=%s", key, redact.URL(val)))
+	}
+	return ifaces, envVars
+}
 
 // ReadOnlyDoctorOptions configures standalone passive diagnostics without mutating disk or starting services.
 type ReadOnlyDoctorOptions struct {
@@ -416,7 +505,25 @@ func buildDoctorReport(ctx context.Context, in doctorInput) v1.DoctorReport {
 			tr("doctor.ipupdate.ok", ipSt.Running, ipSt.AttemptsPerInterval, ipSt.IntervalSec, ipSt.AttemptSpacingSec, ipSt.TotalAttempts), "")
 	}
 
-	// 9. Audit Log Persistence
+	// 9. VPN / TUN / Clash / Proxy Environment Conflict Detection (read-only)
+	vpnIfaces, proxyEnvs := detectVPNAndProxyConflicts()
+	if len(vpnIfaces) > 0 || len(proxyEnvs) > 0 {
+		var parts []string
+		if len(vpnIfaces) > 0 {
+			parts = append(parts, "active virtual adapters: "+strings.Join(vpnIfaces, ", "))
+		}
+		if len(proxyEnvs) > 0 {
+			parts = append(parts, "proxy env: "+strings.Join(proxyEnvs, ", "))
+		}
+		add("vpn-conflict", "VPN / Proxy Conflict", "warn",
+			"Detected potential routing conflict ("+strings.Join(parts, "; ")+")",
+			"Disable VPN/TUN Fake-IP mode or add accelerated domains to your VPN/Clash/Mihomo bypass list to avoid hosts and SNI Guard routing conflicts.")
+	} else {
+		add("vpn-conflict", "VPN / Proxy Conflict", "ok",
+			"No active VPN/TUN virtual adapters or proxy environment variables detected", "")
+	}
+
+	// 10. Audit Log Persistence
 	if in.auditWriteErrs > 0 {
 		add("audit-log", tr("doctor.audit_log.name"), "warn",
 			tr("doctor.audit_log.warn", in.auditWriteErrs, in.auditLastErr),

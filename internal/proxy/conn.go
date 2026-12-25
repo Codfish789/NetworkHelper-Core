@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Codfish789/NetworkHelper-Core/internal/netguard"
@@ -13,11 +14,21 @@ import (
 const halfCloseDrainTimeout = 2 * time.Second
 
 func bidirectionalCopy(a, b net.Conn) {
+	_, _ = bidirectionalCopyWithBytes(a, b)
+}
+
+// bidirectionalCopyWithBytes relays between client (a) and upstream (b), returning
+// bytesIn (copied from client -> upstream) and bytesOut (copied from upstream -> client).
+func bidirectionalCopyWithBytes(client, upstream net.Conn) (bytesIn, bytesOut int64) {
+	var inCnt, outCnt atomic.Int64
 	var wg sync.WaitGroup
 	wg.Add(2)
-	copyOne := func(dst, src net.Conn) {
+	copyOne := func(dst, src net.Conn, counter *atomic.Int64) {
 		defer wg.Done()
-		_, _ = io.Copy(dst, src)
+		n, _ := io.Copy(dst, src)
+		if n > 0 {
+			counter.Add(n)
+		}
 		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		}
@@ -26,9 +37,40 @@ func bidirectionalCopy(a, b net.Conn) {
 		_ = dst.SetReadDeadline(dl)
 		_ = src.SetWriteDeadline(dl)
 	}
-	go copyOne(a, b)
-	go copyOne(b, a)
+	go copyOne(upstream, client, &inCnt)
+	go copyOne(client, upstream, &outCnt)
 	wg.Wait()
+	return inCnt.Load(), outCnt.Load()
+}
+
+type countingReadCloser struct {
+	rc    io.ReadCloser
+	count atomic.Int64
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	n, err := c.rc.Read(p)
+	if n > 0 {
+		c.count.Add(int64(n))
+	}
+	return n, err
+}
+
+func (c *countingReadCloser) Close() error {
+	return c.rc.Close()
+}
+
+type countingWriter struct {
+	w     io.Writer
+	count atomic.Int64
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	if n > 0 {
+		c.count.Add(int64(n))
+	}
+	return n, err
 }
 
 // SplitTLSClientHelloAtSNI parses a single TLSPlaintext ClientHello record, locates the SNI
@@ -58,6 +100,13 @@ func (f *fragmentingConn) Write(p []byte) (int, error) {
 		return f.Conn.Write(p)
 	}
 	return netguard.WriteFragmentedClientHello(f.Conn, p)
+}
+
+func (f *fragmentingConn) CloseWrite() error {
+	if cw, ok := f.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
 }
 
 // singleConnListener hands a single accepted net.Conn to an http.Server (used for ALPN h2).

@@ -21,17 +21,17 @@ internal/control              HTTP/1.1 + SSE Control API v1 over Loopback/UDS/Na
         ▼
 internal/runtime              Daemon facade, Job orchestrator, Preview planner,
         │                     Pipeline, Scheduler, EventBus, LogRing, Doctor
-        ├──► internal/dns/{wire,resolver}   RFC 1035 codec + DoH/DoT/UDP/System cascade
-        ├──► internal/netprobe              TCP/ICMP/TLS/SNI/Throughput/Scorer/Multi-CDN pools
-        ├──► internal/hosts                 Managed marker blocks, backups, multi-OS DNS flush
-        ├──► internal/proxy                 Loopback MITM proxy, SNI evasion, CA rotation, OS/NSS trust
+        ├──► internal/dns/{wire,resolver,localdns} RFC 1035/HTTPS(65) codec + DoH/DoT/UDP/System cascade + loopback DNS forwarder
+        ├──► internal/netprobe              TCP/ICMP/TLS/SNI/Throughput/Scorer/8+ Multi-CDN pools
+        ├──► internal/hosts                 Managed marker blocks (dual-stack loopback), backups, multi-OS DNS flush
+        ├──► internal/proxy                 Loopback MITM/passthrough/HTTP CONNECT+SOCKS5 proxy, extraPorts, QUIC drop, traffic stats, CA rotation, OS/NSS/Firefox trust
         ├──► internal/redirect              Linux loopback port redirection (nftables/iptables)
-        ├──► internal/catalog               Embedded declarative builtin.yaml + patch/pack/subscription store
+        ├──► internal/catalog               Embedded declarative builtin.yaml + patch/multi-format import/subscription store
         ├──► internal/audit                 Private JSONL privileged operational audit logger
         ├──► internal/redact                Recursive secret & credential scrubber for logs/audit/bundles
         ├──► internal/i18n                  Embedded BCP-47 localization catalogs
         ├──► internal/netguard              Outbound HTTPS-only SSRF guard & RFC 1035 hostname validator
-        └──► internal/config                YAML config, validation, hot-reload snapshots
+        └──► internal/config                YAML config, schema v2 migration, validation, hot-reload snapshots
                 │
                 ▼
         internal/storage/{lock,atomic,state}  OS file locks, atomic writes, versioned state
@@ -50,5 +50,5 @@ internal/runtime              Daemon facade, Job orchestrator, Preview planner,
 4. **Concurrency & Resource Budgets**:
    - Global semaphore bounds probe concurrency.
    - Singleflight deduplicates concurrent DNS lookups.
-   - Proxy enforces `maxConnections`, idle timeouts, strict HTTP/1.x header budgets, and bounded 512-entry LRU leaf cert cache.
-   - Ring-buffered event bus and logs never block workers on slow consumers.
+   - Proxy enforces `maxConnections`, idle timeouts, strict HTTP/1.x header budgets, HTTP/2 trailer forwarding, bounded 512-entry LRU leaf cert cache, and bounded 512-domain traffic stats ring.
+   - Ring-buffered event bus, 200-point persisted diagnostic history ring, async cooldown-debounced headless alerts, and logs never block workers on slow consumers.

@@ -25,8 +25,9 @@ type transportCacheEntry struct {
 type upstreamTrackerKey struct{}
 
 type requestUpstreamTracker struct {
-	mu sync.Mutex
-	ip string
+	mu      sync.Mutex
+	ip      string
+	sniMode string
 }
 
 func (t *requestUpstreamTracker) set(ip string) {
@@ -47,6 +48,24 @@ func (t *requestUpstreamTracker) get() string {
 	return t.ip
 }
 
+func (t *requestUpstreamTracker) setSNIMode(mode string) {
+	if t == nil || mode == "" {
+		return
+	}
+	t.mu.Lock()
+	t.sniMode = mode
+	t.mu.Unlock()
+}
+
+func (t *requestUpstreamTracker) getSNIMode() string {
+	if t == nil {
+		return ""
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.sniMode
+}
+
 func withRequestUpstreamTracker(ctx context.Context) (context.Context, *requestUpstreamTracker) {
 	tr := &requestUpstreamTracker{}
 	return context.WithValue(ctx, upstreamTrackerKey{}, tr), tr
@@ -58,6 +77,15 @@ func recordContextUpstreamIP(ctx context.Context, ip string) {
 	}
 	if tr, ok := ctx.Value(upstreamTrackerKey{}).(*requestUpstreamTracker); ok {
 		tr.set(ip)
+	}
+}
+
+func recordContextSNIMode(ctx context.Context, mode string) {
+	if ctx == nil || mode == "" {
+		return
+	}
+	if tr, ok := ctx.Value(upstreamTrackerKey{}).(*requestUpstreamTracker); ok {
+		tr.setSNIMode(mode)
 	}
 }
 
@@ -81,7 +109,19 @@ func stripContextValues(ctx context.Context) context.Context {
 }
 
 func (s *Server) transportForHost(gen *proxyGeneration, host, scheme string) *http.Transport {
-	key := scheme + "|" + host
+	return s.transportForHostPort(gen, host, scheme, 0)
+}
+
+func (s *Server) transportForHostPort(gen *proxyGeneration, host, scheme string, targetPort int) *http.Transport {
+	port := targetPort
+	if port <= 0 {
+		if scheme == "https" {
+			port = s.targetHTTPSPort(host, 0)
+		} else {
+			port = s.upstreamHTTPPort
+		}
+	}
+	key := fmt.Sprintf("%s|%s|%d", scheme, host, port)
 	gen.transportMu.Lock()
 	defer gen.transportMu.Unlock()
 	if gen.transportLRU == nil {
@@ -108,6 +148,7 @@ func (s *Server) transportForHost(gen *proxyGeneration, host, scheme string) *ht
 			delete(gen.transports, entry.key)
 		}
 	}
+	dialPort := port
 	tr := &http.Transport{
 		DisableCompression:    true,
 		MaxIdleConns:          32,
@@ -121,11 +162,7 @@ func (s *Server) transportForHost(gen *proxyGeneration, host, scheme string) *ht
 			WriteByteTimeout: 15 * time.Second,
 		},
 		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			port := s.upstreamHTTPPort
-			if scheme == "https" {
-				port = s.targetHTTPSPort(host)
-			}
-			conn, upIP, err := s.dialUpstreamTCPWithGen(gen, ctx, host, port, nil)
+			conn, upIP, err := s.dialUpstreamTCPWithGen(gen, ctx, host, dialPort, nil)
 			if upIP != "" {
 				recordContextUpstreamIP(ctx, upIP)
 				if err == nil {
@@ -135,9 +172,12 @@ func (s *Server) transportForHost(gen *proxyGeneration, host, scheme string) *ht
 			return conn, err
 		},
 		DialTLSContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			conn, upIP, _, err := s.dialUpstreamTLSInfo(gen, ctx, host, s.targetHTTPSPort(host), []string{"h2", "http/1.1"})
+			conn, upIP, usedMode, err := s.dialUpstreamTLSInfo(gen, ctx, host, dialPort, []string{"h2", "http/1.1"})
 			if upIP != "" {
 				recordContextUpstreamIP(ctx, upIP)
+			}
+			if usedMode != "" {
+				recordContextSNIMode(ctx, usedMode)
 			}
 			return conn, err
 		},
@@ -152,14 +192,26 @@ func (s *Server) transportForHost(gen *proxyGeneration, host, scheme string) *ht
 // When an expected old transport is provided, the cached entry is removed only if it still points
 // to that transport so concurrent failures on a stale connection cannot evict a healthy replacement.
 func (s *Server) evictTransport(gen *proxyGeneration, host, scheme, failedIP string, oldTr ...*http.Transport) {
+	s.evictTransportPort(gen, host, scheme, 0, failedIP, oldTr...)
+}
+
+func (s *Server) evictTransportPort(gen *proxyGeneration, host, scheme string, targetPort int, failedIP string, oldTr ...*http.Transport) {
 	if gen == nil {
 		return
+	}
+	port := targetPort
+	if port <= 0 {
+		if scheme == "https" {
+			port = s.targetHTTPSPort(host, 0)
+		} else {
+			port = s.upstreamHTTPPort
+		}
 	}
 	var expected *http.Transport
 	if len(oldTr) > 0 {
 		expected = oldTr[0]
 	}
-	key := scheme + "|" + host
+	key := fmt.Sprintf("%s|%s|%d", scheme, host, port)
 	gen.transportMu.Lock()
 	if elem, ok := gen.transports[key]; ok {
 		entry, _ := elem.Value.(*transportCacheEntry)
@@ -585,6 +637,7 @@ func (s *Server) dialUpstreamTLSInfo(gen *proxyGeneration, ctx context.Context, 
 			gen.clearIPUnhealthy(upIP)
 			gen.sniStrategy.RecordSuccessForMode(domain, effSNIMode, mode)
 			gen.setLastHostIP(domain, upIP)
+			s.stats.RecordSNIHit(mode)
 			s.emitLog("debug", fmt.Sprintf("Upstream TLS handshake succeeded for %s", domain), map[string]any{
 				"host":       domain,
 				"upstream":   upIP,
@@ -655,6 +708,7 @@ func (s *Server) dialUpstreamTLSInfo(gen *proxyGeneration, ctx context.Context, 
 					gen.clearIPUnhealthy(upIP)
 					gen.sniStrategy.RecordSuccessForMode(domain, effSNIMode, mode)
 					gen.setLastHostIP(domain, upIP)
+					s.stats.RecordSNIHit(mode)
 					s.emitLog("debug", fmt.Sprintf("Upstream TLS handshake succeeded via cross-family fallback for %s", domain), map[string]any{
 						"host":       domain,
 						"upstream":   upIP,

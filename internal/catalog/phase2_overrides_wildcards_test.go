@@ -103,7 +103,7 @@ func TestPerRuleOverridesValidationAndPersistence(t *testing.T) {
 		{"bad sniMode", func(r *v1.Rule) { r.SNIMode = "bogus" }},
 		{"bad mode", func(r *v1.Rule) { r.Mode = "disabled" }},
 		{"bad preferFamily", func(r *v1.Rule) { r.PreferFamily = "ipv9" }},
-		{"bad cdnProvider", func(r *v1.Rule) { r.CDNProvider = "unknowncdn" }},
+		{"bad cdnProvider", func(r *v1.Rule) { r.CDNProvider = "bad_provider!" }},
 		{"bad customSNI wildcard", func(r *v1.Rule) { r.CustomSNI = "*.example.net" }},
 		{"bad excludeDomain", func(r *v1.Rule) { r.ExcludeDomains = []string{"*.com"} }},
 		{"wildcard in resolveDomains", func(r *v1.Rule) { r.ResolveDomains = []string{"*.cdn.example.com"} }},

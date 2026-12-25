@@ -24,22 +24,24 @@
 
 ### 名前解決・プローブパイプライン
 
-1. **階層型暗号化 DNS カスケード**：純 Go の RFC 1035 ワイヤコーデックにより候補 A/AAAA レコードを解決します。暗号化プライマリ層（早期終了クォーラム対応の RFC 8484 DoH および RFC 7858 DoT）を優先し、必要に応じてパブリック UDP DNS およびオプションのシステムリゾルバへフォールバックします。singleflight による重複排除と TTL キャッシュも備えます。
-2. **マルチプロバイダ CDN エッジ IP プール**：6 社の CDN プロバイダ（`Cloudflare`、`Fastly`、`AWS CloudFront`、`Akamai`、`Gcore`、`Bunny CDN`）のエッジ IP 候補を検出・展開します。組み込み IP レンジ、ディスクキャッシュ付きの HTTPS 公開フィード取得、ユーザー指定のカスタム IP 上書きを組み合わせて利用します。
-3. **複数ラウンド並列プローブ**：TCP 接続、オプションの ICMP、TLS-SNI 証明書／ハンドシェイク検証、オプションの HTTPS ダウンロードスループット測定を並列に実行します。ローカル TUN インターフェースがリモートエッジ到達前に TCP を終端する擬似ローカル TCP ハンドシェイクを検出し、擬似的なローカル TCP レイテンシではなく実際のリモート TLS ハンドシェイク RTT で候補をランク付けします。
+1. **階層型暗号化 DNS カスケード**：純 Go の RFC 1035 ワイヤコーデックにより候補 A/AAAA レコードを解決します。暗号化プライマリ層（RFC 8484 DoH / RFC 7858 DoT、早期終了クォーラム対応）を優先し、必要に応じてパブリック UDP DNS・システムリゾルバへフォールバックし、singleflight 重複排除・TTL キャッシュおよびヒット率テレメトリを備えます。オプションのループバック DNS フォワーダ（`dnsServer.listen`）は完全一致および `*.example.com` ワイルドカード規則を解決し、高速化ドメインの `HTTPS`/`SVCB` QUIC アップグレード通知を抑制します。
+2. **マルチプロバイダおよびカスタム CDN エッジ IP プール**：8 つの組み込み CDN プロバイダ（`cloudflare`、`fastly`、`cloudfront`、`akamai`、`gcore`、`bunny`、`google-gfe`、`azure-frontdoor`）に加え、`probe.cdnCustomIPs` および `probe.cdnSources` で定義したカスタム CDN プロバイダ ID（`^[a-z0-9][a-z0-9-]{1,31}$`）を展開します。
+3. **複数ラウンド並列プローブとルール別上書き**：TCP 接続、オプション ICMP、TLS-SNI 証明書検証、および最大 3 ドメインのフォールバック付き HTTPS ダウンロード速度測定を並列実行します。ルールごとに `mode`・`sniMode`・`customSni`・`preferFamily`・`tlsCheck`・`cdnProvider`・`excludeDomains`・ワイルドカードを上書きでき、ローカル TUN の擬似 TCP 遅延を除外して実際のリモート TLS ハンドシェイク RTT で順位付けします。
 
-### トランザクション型 Hosts 管理とローカルアンチ SNI プロキシ
+### トランザクション型 Hosts 管理とローカルアンチ SNI プロキシ（厳格な単一マシン・ループバック限定）
 
-- **トランザクション型 Hosts 管理**：OS ファイルロック（`flock` / `LockFileEx`）とアトミックなファイル置換により更新を直列化し、書き込み範囲を `#networkhelper-start` と `#networkhelper-end` マーカー間に厳格に限定します。対話的な適用では、設定バージョン・ルールバージョン・hosts ダイジェストに紐づく使い捨てプランを用いたプレビュー後コミット（Preview-then-Commit）フローを採用し、不変の初期ベースラインバックアップ、タイムスタンプ付き時点バックアップ、マルチ OS DNS キャッシュフラッシュを提供します。
-- **フェイルクローズ・ループバック TLS リバースプロキシ**：ループバックインターフェースのみにバインドし、許可リスト対象ドメインをアップストリーム SNI 回避戦略（`auto` / `real` / `random` / `empty` / `fragment`）でルーティングしつつ、アップストリーム TLS 証明書を実ターゲットホスト名に対して厳格に検証します。SNI が一致しない接続は TLS 終端を行わず生 TCP トンネルとして透過転送します。オンデマンドの Root CA 生成・ローテーション、および OS / Chromium NSS トラストストアへのインストールに対応します。
+- **トランザクション型 Hosts 管理**：OS ファイルロック（`flock` / `LockFileEx`）とアトミック置換により `#networkhelper-start`〜`#networkhelper-end` ブロックを安全に更新します。オプションのデュアルスタック・ループバック出力（`hosts.dualStackLoopback: true` で `loopbackIP` と `::1` を併記し `[::1]` プロキシを自動併設）、プレビュー後コミット、不変ベースラインバックアップ、時点バックアップ、マルチ OS DNS キャッシュフラッシュに対応します。
+- **フェイルクローズ・ループバック TLS リバースプロキシ & フォワードプロキシ**：
+  - **リバースプロキシ（`proxy.listen`、`proxy.httpListen`、`proxy.extraPorts`）**：ループバックのみにバインドし（`extraPorts` で追加最大 8 HTTPS ポート対応）、`auto` / `real` / `random` / `empty` / `fragment` / `passthrough` の SNI 回避戦略と実ホスト名証明書検証を実施します。`passthrough` はローカル Root CA 不要のゼロ MITM ClientHello SNI フラグメント転送を提供し、HTTP/2 レスポンス Trailer（gRPC）も完全透過します。
+  - **ローカル QUIC 遮断（`proxy.blockQuic`）**：HTTPS ポートのループバック UDP ソケットでローカル QUIC パケットを破棄し、ブラウザを即座に TCP/443 へフォールバックさせます。
+  - **ループバック・フォワードプロキシ（`proxy.forwardListen`）**：HTTP `CONNECT` と SOCKS5（`CONNECT` IPv4/ドメイン/IPv6）を自動判別し、許可リストと SSRF 公衆 IP 検証・Core 最適化アップストリーム IP・ゼロ MITM ClientHello SNI 分割を適用します。
+  - **CA トラスト管理**：Root CA 生成・ローテーション、OS / Chromium NSS トラストストア登録（Windows 非昇格時は `CurrentUser\Root` へ自動フォールバック）、Firefox Enterprise ポリシー出力（`GET /api/v1/ca/firefox-policy`）を提供します。
 
-### コントロールプレーンと自動化
+### コントロールプレーン・診断・テレメトリ・自動化
 
-- **マルチトランスポート Control API v1**：以下のトランスポート上で同一の HTTP/1.1 JSON + SSE プロトコルを提供します。
-  - **ループバック HTTP+SSE**：定数時間 Bearer トークン認証、使い捨て 30 秒 SSE チケット、ループバック `Host` ヘッダ強制検証、および `Origin` / `Sec-Fetch-Site` チェック。
-  - **Unix ドメインソケット（Linux/macOS）**：親ディレクトリ `0700`、ソケット `0600` パーミッション、および `SO_PEERCRED` / `LOCAL_PEERCRED` によるピア UID 検証。
-  - **Windows 名前付きパイプ**：明示的 SDDL DACL（`SYSTEM`、`BUILTIN\Administrators`、`OWNER RIGHTS (OW)` のみ許可）、リモートクライアント拒否、およびクライアント側でのサーバー所有者 SID 検証。
-- **サブスクリプション・スケジューリング・可観測性**：ETag・SHA-256・オプションの Ed25519 署名検証を備えた HTTPS 限定のクラウドルール／IP サブスクリプション、スケジュール実行による IP リスト自動更新および定期スループット速度テスト、機密情報をマスクした構造化ログ（リングバッファ、サイズローテーション対応プライベートログファイル、監査ログ、機密除去済みサポートバンドル、Prometheus メトリクス）をサポートします。
+- **マルチトランスポート Control API v1**：ループバック HTTP+SSE、Unix ドメインソケット（`0700`/`0600` + `SO_PEERCRED`）、Windows 名前付きパイプ（明示的 SDDL DACL + 所有者 SID 検証）で同一プロトコルを提供します。
+- **診断・リアルタイムテレメトリ・履歴**：単一ドメイン総合診断（`POST /api/v1/diagnostics/domain`、5 秒 DNS タイムアウト＋キャッシュフォールバックおよび `HTTPS`(65) ECH 検出）、ドメイン別リアルタイムトラフィック統計（`GET` / `DELETE /api/v1/proxy/stats`）、`state.json` 永続化 200 点プローブ履歴（`GET /api/v1/diagnostics/history`）、`doctor` の VPN/TUN/Clash 競合検出（`vpn-conflict`）、拡張 Prometheus OpenMetrics メトリクスを提供します。
+- **マルチフォーマット取り込み・サブスクリプション・ヘッドレスアラート・設定マイグレーション**：`POST /api/v1/rules/import` が CloudPack YAML/JSON・Clash/Mihomo・Hosts・Geosite・プレーンドメイン一覧を自動判別。クールダウン・SSRF 保護付きヘッドレスアラート（`webhook` / `telegram` / `gotify` / `bark`、`POST /api/v1/alerts/test`）、HTTPS サブスクリプション（ETag / SHA-256 / Ed25519）、スケジュール IP 更新・速度測定、`config.yaml` スキーマ自動マイグレーション（`schemaVersion: 2`）を備えます。
 
 ## 使い方
 

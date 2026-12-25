@@ -1,12 +1,15 @@
 package proxy
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/user"
 	"strconv"
 	"strings"
+
+	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
 )
 
 // nssStageDir is the fixed directory used to stage the public CA certificate before a
@@ -112,4 +115,34 @@ func resolveNSSDropGID(uid uint32, lookup func(string) (*user.User, error)) (uin
 		return 0, fmt.Errorf("refusing to drop privileges for NSS owner uid %d into root group", uid)
 	}
 	return gid, nil
+}
+
+// BuildFirefoxPolicy builds a ready-to-use Firefox Enterprise policies.json payload
+// enabling OS Enterprise Roots and explicitly installing the local NetworkHelper Root CA PEM.
+func BuildFirefoxPolicy(certPath string) v1.FirefoxPolicyResponse {
+	certPath = strings.TrimSpace(certPath)
+	type certPolicy struct {
+		ImportEnterpriseRoots bool     `json:"ImportEnterpriseRoots"`
+		Install               []string `json:"Install,omitempty"`
+	}
+	type policyRoot struct {
+		Policies struct {
+			Certificates certPolicy `json:"Certificates"`
+		} `json:"policies"`
+	}
+	var doc policyRoot
+	doc.Policies.Certificates.ImportEnterpriseRoots = true
+	if certPath != "" {
+		doc.Policies.Certificates.Install = []string{certPath}
+	}
+	raw, _ := json.MarshalIndent(doc, "", "  ")
+	return v1.FirefoxPolicyResponse{
+		PolicyJSON: string(raw) + "\n",
+		Paths: map[string]string{
+			"windows": `C:\Program Files\Mozilla Firefox\distribution\policies.json`,
+			"darwin":  "/Applications/Firefox.app/Contents/Resources/distribution/policies.json",
+			"linux":   "/etc/firefox/policies/policies.json",
+		},
+		CertPath: certPath,
+	}
 }

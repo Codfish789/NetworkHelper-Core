@@ -318,9 +318,10 @@ func (s *Server) registerRoutes() {
 			Signature:        req.Signature,
 		}
 		var pack catalog.CloudPack
+		var parseWarnings []string
 		var err error
 		if strings.TrimSpace(req.URL) != "" {
-			pack, _, _, _, _, err = catalog.FetchCloudPackURLVerified(r.Context(), req.URL, "", verifyOpts)
+			pack, parseWarnings, err = catalog.FetchRuleImportURLVerified(r.Context(), req.URL, verifyOpts)
 		} else {
 			raw := []byte(req.Content)
 			if verifyOpts.ExpectedSHA256 != "" || verifyOpts.Ed25519PublicKey != "" || verifyOpts.Signature != "" {
@@ -330,7 +331,7 @@ func (s *Server) registerRoutes() {
 					return
 				}
 			}
-			pack, err = catalog.ParseCloudPack(raw)
+			pack, parseWarnings, err = catalog.ParseRuleImport(raw)
 		}
 		if err != nil {
 			writeAPIError(w, v1.NewAPIError(v1.ErrCodeValidationFailed, err.Error(), false, nil))
@@ -343,7 +344,8 @@ func (s *Server) registerRoutes() {
 			writeAPIError(w, v1.NewAPIError(v1.ErrCodeValidationFailed, err.Error(), false, nil))
 			return
 		}
-		customIPs, ipFeeds, warnings := s.daemon.MergeImportedPackPools(r.Context(), pack)
+		customIPs, ipFeeds, poolWarnings := s.daemon.MergeImportedPackPools(r.Context(), pack)
+		warnings := append(parseWarnings, poolWarnings...)
 		s.daemon.Planner().InvalidateAll()
 		s.daemon.SyncProxyAllowlist()
 		s.daemon.RecordAudit("rules.import", "api", "ok", fmt.Sprintf("imported=%d total=%d customIps=%d ipFeeds=%d version=%d", imported, total, customIPs, ipFeeds, ver), nil)
@@ -410,6 +412,21 @@ func (s *Server) registerRoutes() {
 		}
 		writeJSON(w, http.StatusOK, v1.ProxySNICacheResponse{Entries: entries})
 	})
+	m.HandleFunc("GET /api/v1/proxy/stats", func(w http.ResponseWriter, r *http.Request) {
+		limit, err := parseNonNegIntQuery(r.URL.Query().Get("limit"), "limit")
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, s.daemon.ProxyStats(limit))
+	})
+	m.HandleFunc("DELETE /api/v1/proxy/stats", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		s.daemon.ResetProxyStats()
+		writeJSON(w, http.StatusOK, map[string]bool{"reset": true})
+	})
 	m.HandleFunc("POST /api/v1/proxy/start", func(w http.ResponseWriter, r *http.Request) {
 		if !s.checkMutationRate(w, r) {
 			return
@@ -464,6 +481,9 @@ func (s *Server) registerRoutes() {
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(pemBytes)
+	})
+	m.HandleFunc("GET /api/v1/ca/firefox-policy", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.daemon.CAFirefoxPolicy())
 	})
 	m.HandleFunc("POST /api/v1/ca/init", func(w http.ResponseWriter, r *http.Request) {
 		if !s.checkMutationRate(w, r) {
@@ -872,6 +892,26 @@ func (s *Server) registerRoutes() {
 			return
 		}
 		writeJSON(w, http.StatusOK, rep)
+	})
+	m.HandleFunc("GET /api/v1/diagnostics/history", func(w http.ResponseWriter, r *http.Request) {
+		limit, err := parseNonNegIntQuery(r.URL.Query().Get("limit"), "limit")
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, s.daemon.DiagnosticsHistory(limit))
+	})
+	m.HandleFunc("POST /api/v1/alerts/test", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		res := s.daemon.Alerts().SendTest(r.Context())
+		outcome := "ok"
+		if !res.Sent {
+			outcome = "error"
+		}
+		s.daemon.RecordAudit("alerts.test", "api", outcome, res.Error, map[string]any{"provider": res.Provider, "statusCode": res.StatusCode})
+		writeJSON(w, http.StatusOK, res)
 	})
 	m.HandleFunc("GET /api/v1/logs", func(w http.ResponseWriter, r *http.Request) {
 		level := strings.TrimSpace(r.URL.Query().Get("level"))

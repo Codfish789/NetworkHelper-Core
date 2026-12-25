@@ -348,6 +348,15 @@ func (m *SubscriptionManager) syncOneInternal(ctx context.Context, id string, re
 			"durationMs":     time.Since(start).Milliseconds(),
 			"error":          err.Error(),
 		})
+		if m.daemon.alerts != nil {
+			m.daemon.alerts.Notify(
+				"subscription_fail",
+				id,
+				"Subscription Sync Failed",
+				fmt.Sprintf("Subscription %s failed to sync: %v", id, err),
+				map[string]any{"subscriptionId": id, "error": err.Error()},
+			)
+		}
 		recordSync(func(s *v1.Subscription) {
 			s.LastSyncAt = now
 			s.NextSyncAt = nextSync

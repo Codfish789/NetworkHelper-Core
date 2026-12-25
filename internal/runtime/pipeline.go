@@ -186,8 +186,15 @@ ruleLoop:
 		"durationMs": time.Since(probeStart).Milliseconds(),
 	})
 
-	// Update in-memory last results and persist to state.json (best-effort), preserving ActiveEntries.
+	// Update in-memory last results, probe history ring, and persist to state.json (best-effort), preserving ActiveEntries.
 	d.mergeLastResults(results, speedEnabled, background)
+	if d.history != nil {
+		histKind := "probe"
+		if speedEnabled {
+			histKind = "speedtest"
+		}
+		d.history.Add(historyPointFromResults(histKind, results, 0))
+	}
 	if serr := d.persistState(ctx, false, false, nil); serr != nil {
 		d.logs.Warn("state", fmt.Sprintf("Failed to persist probe results to state.json: %v", serr), map[string]any{"error": serr.Error()})
 	}
@@ -214,7 +221,22 @@ func probeConfigDigest(cfg v1.Config) string {
 			_, _ = fmt.Fprintf(h, "cdnSrc:%s=%s\n", k, strings.TrimSpace(cfg.Probe.CDNSources[k]))
 		}
 	}
+	seenPID := make(map[string]bool)
+	var allPIDs []string
 	for _, pid := range netprobe.CDNProviderOrder() {
+		seenPID[pid] = true
+		allPIDs = append(allPIDs, pid)
+	}
+	var customPIDs []string
+	for k := range cfg.Probe.CDNCustomIPs {
+		if pid, ok := netprobe.NormalizeConfigurableCDNProviderID(k); ok && !seenPID[pid] {
+			seenPID[pid] = true
+			customPIDs = append(customPIDs, pid)
+		}
+	}
+	sort.Strings(customPIDs)
+	allPIDs = append(allPIDs, customPIDs...)
+	for _, pid := range allPIDs {
 		ips := netprobe.CDNProviderCustomIPs(cfg.Probe, pid)
 		_, _ = h.Write([]byte(pid + ":"))
 		for _, ip := range ips {
@@ -493,10 +515,23 @@ func (d *Daemon) evaluateSingleRule(
 			var batches []providerBatch
 			var usedProviders []string
 			maxBatchLen := 0
+			orderedDetected := make([]string, 0, len(detectedProviders))
+			seenOrdered := make(map[string]bool, len(detectedProviders))
 			for _, pid := range netprobe.CDNProviderOrder() {
-				if !detectedProviders[pid] {
-					continue
+				if detectedProviders[pid] {
+					seenOrdered[pid] = true
+					orderedDetected = append(orderedDetected, pid)
 				}
+			}
+			var customDetected []string
+			for pid := range detectedProviders {
+				if !seenOrdered[pid] {
+					customDetected = append(customDetected, pid)
+				}
+			}
+			sort.Strings(customDetected)
+			orderedDetected = append(orderedDetected, customDetected...)
+			for _, pid := range orderedDetected {
 				// Akamai is customer-slot routed rather than global Anycast and ships no public
 				// edge IP list; skip injecting synthetic builtin .1 guesses during automatic rule
 				// probing unless the user explicitly configured custom Akamai IPs or a source URL.
@@ -692,14 +727,32 @@ func (d *Daemon) evaluateSingleRule(
 	res.Signature = d.ruleProbeSignatureForProviders(rule, cfg, res.CDNProviders)
 
 	// 5. Optional concurrent HTTP download throughput measurement on top TLS-valid candidates,
-	// honoring anti-SNI evasion when combined mode is active.
+	// honoring anti-SNI evasion when combined mode is active, with multi-domain fallback:
+	// if rule.Domains[0] yields 0 bytes/sec, try up to 2 additional domains from rule.Domains[1:].
 	if speedEnabled && len(rule.Domains) > 0 {
 		probeURL := rule.ProbeURL
 		if probeURL == "" {
 			probeURL = cfg.Speed.ProbeURL
 		}
 		budget := time.Duration(cfg.Speed.Seconds) * time.Second
-		speedDomain := probeHostnameForPattern(rule.Domains[0], rule.ResolveDomains)
+		type speedTarget struct {
+			ruleDomain string
+			probeHost  string
+		}
+		var speedTargets []speedTarget
+		seenSpeedHost := make(map[string]bool, 3)
+		for _, rd := range rule.Domains {
+			if len(speedTargets) >= 3 {
+				break
+			}
+			ph := probeHostnameForPattern(rd, rule.ResolveDomains)
+			if ph == "" || seenSpeedHost[ph] {
+				continue
+			}
+			seenSpeedHost[ph] = true
+			speedTargets = append(speedTargets, speedTarget{ruleDomain: rd, probeHost: ph})
+		}
+
 		var speedIdxs []int
 		for i := range metrics {
 			if len(speedIdxs) >= 3 {
@@ -712,8 +765,17 @@ func (d *Daemon) evaluateSingleRule(
 				if !metrics[i].TLSValid {
 					continue
 				}
-				if len(metrics[i].DomainTLSValid) > 0 && !metrics[i].DomainTLSValid[rule.Domains[0]] {
-					continue
+				if len(metrics[i].DomainTLSValid) > 0 {
+					anyMatched := false
+					for _, st := range speedTargets {
+						if metrics[i].DomainTLSValid[st.ruleDomain] {
+							anyMatched = true
+							break
+						}
+					}
+					if !anyMatched {
+						continue
+					}
 				}
 			}
 			speedIdxs = append(speedIdxs, i)
@@ -723,13 +785,27 @@ func (d *Daemon) evaluateSingleRule(
 			speedWG.Add(1)
 			go func(idx int) {
 				defer speedWG.Done()
-				if ctx.Err() != nil {
-					return
+				for _, st := range speedTargets {
+					if ctx.Err() != nil {
+						return
+					}
+					if effTLSCheck && len(metrics[idx].DomainTLSValid) > 0 && !metrics[idx].DomainTLSValid[st.ruleDomain] {
+						continue
+					}
+					var bps float64
+					if d.measureThroughputFn != nil {
+						bps = d.measureThroughputFn(ctx, metrics[idx].IP, port, st.probeHost, probeURL, budget)
+					} else {
+						bps = netprobe.MeasureThroughputWithSNICustom(
+							ctx, lim, metrics[idx].IP, port, st.probeHost, probeURL, budget, cfg.Speed.MaxBytes,
+							useSNIEvasion, effSNIMode, effCustomSNI, nil,
+						)
+					}
+					if bps > 0 {
+						metrics[idx].SpeedBytesSec = bps
+						return
+					}
 				}
-				metrics[idx].SpeedBytesSec = netprobe.MeasureThroughputWithSNICustom(
-					ctx, lim, metrics[idx].IP, port, speedDomain, probeURL, budget, cfg.Speed.MaxBytes,
-					useSNIEvasion, effSNIMode, effCustomSNI, nil,
-				)
 			}(i)
 		}
 		speedWG.Wait()

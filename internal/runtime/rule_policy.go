@@ -98,7 +98,7 @@ func effectiveRuleTLSCheck(rule v1.Rule, cfg v1.Config) bool {
 // (preferring rule.CDNProvider over legacy rule.ForceCloudflare), or "" for auto-detection.
 func effectiveRuleCDNProvider(rule v1.Rule) string {
 	if p := strings.TrimSpace(rule.CDNProvider); p != "" {
-		if norm, ok := netprobe.NormalizeCDNProviderID(p); ok {
+		if norm, ok := netprobe.NormalizeConfigurableCDNProviderID(p); ok {
 			return norm
 		}
 	}

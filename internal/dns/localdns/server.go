@@ -64,8 +64,9 @@ type Server struct {
 	wg        sync.WaitGroup
 	sem       chan struct{}
 
-	queriesTotal atomic.Int64
-	queriesLocal atomic.Int64
+	queriesTotal    atomic.Int64
+	queriesLocal    atomic.Int64
+	httpsSuppressed atomic.Int64
 }
 
 // Options configures a local loopback DNS forwarder.
@@ -220,12 +221,13 @@ func (s *Server) Status(cfg v1.DNSServerConfig) v1.DNSServerStatus {
 		listen = cfg.Listen
 	}
 	return v1.DNSServerStatus{
-		Enabled:   cfg.Enabled,
-		Running:   running,
-		Listen:    listen,
-		Queries:   s.queriesTotal.Load(),
-		RuleHits:  s.queriesLocal.Load(),
-		LastError: lastErr,
+		Enabled:         cfg.Enabled,
+		Running:         running,
+		Listen:          listen,
+		Queries:         s.queriesTotal.Load(),
+		RuleHits:        s.queriesLocal.Load(),
+		HTTPSSuppressed: s.httpsSuppressed.Load(),
+		LastError:       lastErr,
 	}
 }
 
@@ -327,6 +329,7 @@ func (s *Server) handleQuery(ctx context.Context, req []byte) []byte {
 		if s.lookup != nil {
 			if _, matched := s.lookup(q.QuestionName); matched {
 				s.queriesLocal.Add(1)
+				s.httpsSuppressed.Add(1)
 				return wire.BuildResponse(req, q, wire.RCodeNoError, nil, defaultAnswerTTL)
 			}
 		}

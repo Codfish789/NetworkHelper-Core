@@ -2,14 +2,18 @@ package runtime
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"fmt"
 	"net"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/Codfish789/NetworkHelper-Core/internal/catalog"
 	"github.com/Codfish789/NetworkHelper-Core/internal/config"
+	"github.com/Codfish789/NetworkHelper-Core/internal/dns/wire"
 	"github.com/Codfish789/NetworkHelper-Core/internal/netguard"
 	"github.com/Codfish789/NetworkHelper-Core/internal/netprobe"
 	"github.com/Codfish789/NetworkHelper-Core/internal/redact"
@@ -32,6 +36,9 @@ func scrubMapSecrets(in map[string]any) map[string]any {
 func (d *Daemon) SupportBundle(ctx context.Context) map[string]any {
 	snap := d.Snapshot(ctx)
 	snap.Config.Control.Secret = ""
+	snap.Config.Alerts.Token = ""
+	snap.Config.Alerts.URL = scrubURLSecrets(snap.Config.Alerts.URL)
+	snap.Alerts.LastError = scrubTextSecrets(snap.Alerts.LastError)
 	snap.Config.Speed.ProbeURL = scrubURLSecrets(snap.Config.Speed.ProbeURL)
 	snap.Config.Probe.CloudflareSource = scrubURLSecrets(snap.Config.Probe.CloudflareSource)
 	if len(snap.Config.Probe.CDNSources) > 0 {
@@ -122,6 +129,7 @@ func (d *Daemon) SupportBundle(ctx context.Context) map[string]any {
 		"logging":           snap.Logging,
 		"hosts":             snap.Hosts,
 		"proxy":             snap.Proxy,
+		"alerts":            snap.Alerts,
 		"ca":                snap.CA,
 		"redirect":          snap.Redirect,
 		"scheduler":         snap.Scheduler,
@@ -135,6 +143,13 @@ func (d *Daemon) SupportBundle(ctx context.Context) map[string]any {
 	}
 }
 
+func escapePromLabelValue(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `"`, `\"`)
+	s = strings.ReplaceAll(s, "\n", `\n`)
+	return s
+}
+
 // RenderMetrics renders Prometheus/OpenMetrics text exposition metrics for Core observability.
 func (d *Daemon) RenderMetrics(ctx context.Context) string {
 	cfg, _ := d.cfgStore.Snapshot()
@@ -142,10 +157,14 @@ func (d *Daemon) RenderMetrics(ctx context.Context) string {
 	subs, _ := d.subStore.Snapshot()
 	hSt := d.hostsMgr.Inspect(cfg.Hosts)
 	pSt := d.proxySrv.Status()
+	dnsSrvSt := d.dnsSrv.Status(cfg.DNSServer)
 	scSt := d.scheduler.Status()
 	ipSt := d.ipUpdater.Status()
 	cfSt := d.cfPool.Status(cfg.Probe)
 	logSt := d.logs.Status()
+	bytesIn, bytesOut := d.proxySrv.TotalBytes()
+	sniHits := d.proxySrv.SNIHits()
+	dnsCacheHits, dnsCacheMisses := d.dnsCacheStats()
 
 	enabledRules := 0
 	for _, r := range rules {
@@ -157,7 +176,9 @@ func (d *Daemon) RenderMetrics(ctx context.Context) string {
 	if pSt.Running {
 		proxyUp = 1
 	}
-	return fmt.Sprintf(
+
+	var b strings.Builder
+	fmt.Fprintf(&b,
 		"# HELP networkhelper_core_uptime_seconds Core daemon uptime in seconds.\n"+
 			"# TYPE networkhelper_core_uptime_seconds gauge\n"+
 			"networkhelper_core_uptime_seconds %.2f\n"+
@@ -188,6 +209,61 @@ func (d *Daemon) RenderMetrics(ctx context.Context) string {
 			"# HELP networkhelper_proxy_tunneled_connections_total Total non-allowlisted raw TLS tunnels.\n"+
 			"# TYPE networkhelper_proxy_tunneled_connections_total counter\n"+
 			"networkhelper_proxy_tunneled_connections_total %d\n"+
+			"# HELP networkhelper_proxy_bytes_in_total Total bytes sent from local clients through proxy.\n"+
+			"# TYPE networkhelper_proxy_bytes_in_total counter\n"+
+			"networkhelper_proxy_bytes_in_total %d\n"+
+			"# HELP networkhelper_proxy_bytes_out_total Total bytes returned from upstreams through proxy.\n"+
+			"# TYPE networkhelper_proxy_bytes_out_total counter\n"+
+			"networkhelper_proxy_bytes_out_total %d\n"+
+			"# HELP networkhelper_proxy_forward_conns_total Total connections handled by the loopback forward proxy.\n"+
+			"# TYPE networkhelper_proxy_forward_conns_total counter\n"+
+			"networkhelper_proxy_forward_conns_total %d\n"+
+			"# HELP networkhelper_proxy_quic_blocked_total Total local UDP QUIC packets dropped on the HTTPS port.\n"+
+			"# TYPE networkhelper_proxy_quic_blocked_total counter\n"+
+			"networkhelper_proxy_quic_blocked_total %d\n"+
+			"# HELP networkhelper_proxy_sni_strategy_hits_total Total successful upstream connections per SNI evasion strategy.\n"+
+			"# TYPE networkhelper_proxy_sni_strategy_hits_total counter\n",
+		time.Since(d.startedAt).Seconds(),
+		len(rules),
+		enabledRules,
+		len(subs),
+		hSt.EntryCount,
+		proxyUp,
+		pSt.ActiveConns,
+		pSt.HTTPSRequests,
+		pSt.HTTPRequests,
+		pSt.TunneledConns,
+		bytesIn,
+		bytesOut,
+		pSt.ForwardConns,
+		pSt.QUICBlockedCount,
+	)
+	if len(sniHits) > 0 {
+		strategies := make([]string, 0, len(sniHits))
+		for k := range sniHits {
+			strategies = append(strategies, k)
+		}
+		sort.Strings(strategies)
+		for _, strat := range strategies {
+			fmt.Fprintf(&b, "networkhelper_proxy_sni_strategy_hits_total{strategy=%q} %d\n", escapePromLabelValue(strat), sniHits[strat])
+		}
+	}
+	fmt.Fprintf(&b,
+		"# HELP networkhelper_dns_cache_hits_total Total DNS resolver cache hits.\n"+
+			"# TYPE networkhelper_dns_cache_hits_total counter\n"+
+			"networkhelper_dns_cache_hits_total %d\n"+
+			"# HELP networkhelper_dns_cache_misses_total Total DNS resolver cache misses.\n"+
+			"# TYPE networkhelper_dns_cache_misses_total counter\n"+
+			"networkhelper_dns_cache_misses_total %d\n"+
+			"# HELP networkhelper_localdns_queries_total Total queries handled by the local DNS forwarder.\n"+
+			"# TYPE networkhelper_localdns_queries_total counter\n"+
+			"networkhelper_localdns_queries_total %d\n"+
+			"# HELP networkhelper_localdns_rule_hits_total Total local DNS queries answered directly from rules.\n"+
+			"# TYPE networkhelper_localdns_rule_hits_total counter\n"+
+			"networkhelper_localdns_rule_hits_total %d\n"+
+			"# HELP networkhelper_localdns_https_suppressed_total Total HTTPS/SVCB QUIC upgrade records suppressed by local DNS.\n"+
+			"# TYPE networkhelper_localdns_https_suppressed_total counter\n"+
+			"networkhelper_localdns_https_suppressed_total %d\n"+
 			"# HELP networkhelper_cloudflare_pool_size Active edge pool candidate count.\n"+
 			"# TYPE networkhelper_cloudflare_pool_size gauge\n"+
 			"networkhelper_cloudflare_pool_size %d\n"+
@@ -203,33 +279,56 @@ func (d *Daemon) RenderMetrics(ctx context.Context) string {
 			"# HELP networkhelper_logs_total Total structured log entries emitted by Core.\n"+
 			"# TYPE networkhelper_logs_total counter\n"+
 			"networkhelper_logs_total %d\n",
-		time.Since(d.startedAt).Seconds(),
-		len(rules),
-		enabledRules,
-		len(subs),
-		hSt.EntryCount,
-		proxyUp,
-		pSt.ActiveConns,
-		pSt.HTTPSRequests,
-		pSt.HTTPRequests,
-		pSt.TunneledConns,
+		dnsCacheHits,
+		dnsCacheMisses,
+		dnsSrvSt.Queries,
+		dnsSrvSt.RuleHits,
+		dnsSrvSt.HTTPSSuppressed,
 		cfSt.PoolSize,
 		scSt.RunCount,
 		ipSt.TotalAttempts,
 		d.auditLog.WriteErrors(),
 		logSt.TotalLogged,
 	)
+	return b.String()
 }
 
 const (
-	diagnoseMaxTimeout       = 8 * time.Second
-	diagnoseDNSTimeout       = 2500 * time.Millisecond
+	diagnoseMaxTimeout       = 12 * time.Second
+	diagnoseDNSTimeout       = 5000 * time.Millisecond
+	diagnoseECHTimeout       = 1500 * time.Millisecond
 	diagnoseTCPTimeout       = 1800 * time.Millisecond
 	diagnoseStrategyTimeout  = 3000 * time.Millisecond
 	diagnoseMaxTCPCandidates = 4
 )
 
 var diagnoseStrategyOrder = []string{"real", "random", "empty", "fragment", "passthrough"}
+
+func (d *Daemon) checkDomainECHSupport(ctx context.Context, domain string) bool {
+	echCtx, cancel := context.WithTimeout(ctx, diagnoseECHTimeout)
+	defer cancel()
+	if d.diagnoseECHFn != nil {
+		return d.diagnoseECHFn(echCtx, domain)
+	}
+	cas := d.currentResolver()
+	if cas == nil {
+		return false
+	}
+	var b [2]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return false
+	}
+	txID := binary.BigEndian.Uint16(b[:])
+	pkt, err := wire.BuildQuery(txID, domain, wire.TypeHTTPS)
+	if err != nil {
+		return false
+	}
+	rawResp, err := cas.ForwardRaw(echCtx, pkt)
+	if err != nil || len(rawResp) < 12 {
+		return false
+	}
+	return wire.HasHTTPSRecordECH(rawResp, txID)
+}
 
 // DiagnoseDomain executes a bounded (~8s max) end-to-end single-domain diagnostic:
 // rule matching, hosts state inspection, DNS resolution, TCP reachability, and concurrent
@@ -264,7 +363,7 @@ func (d *Daemon) DiagnoseDomain(ctx context.Context, req v1.DomainDiagnoseReques
 
 	port := 443
 	customSNI := ""
-	matchedRule, _, hasRule := findMatchingRule(rules, dom)
+	matchedRule, matchedPat, hasRule := findMatchingRule(rules, dom)
 	if hasRule {
 		report.MatchedRuleID = matchedRule.ID
 		report.MatchedRuleName = matchedRule.Name
@@ -284,7 +383,21 @@ func (d *Daemon) DiagnoseDomain(ctx context.Context, req v1.DomainDiagnoseReques
 		}
 	}
 
-	// 1. Resolve candidate IPs (bounded sub-timeout).
+	// Run best-effort DNS HTTPS(65) ECH inspection concurrently with DNS/TCP checks (1500ms budget).
+	echDone := make(chan bool, 1)
+	go func() {
+		echDone <- d.checkDomainECHSupport(diagCtx, dom)
+	}()
+	collectECH := func() {
+		select {
+		case ech := <-echDone:
+			report.ECHSupported = ech
+		case <-time.After(200 * time.Millisecond):
+		case <-diagCtx.Done():
+		}
+	}
+
+	// 1. Resolve candidate IPs (bounded 5s sub-timeout).
 	seenIP := make(map[string]bool)
 	var candidateIPs []string
 	addIP := func(raw string) {
@@ -336,7 +449,21 @@ func (d *Daemon) DiagnoseDomain(ctx context.Context, req v1.DomainDiagnoseReques
 	}
 	dnsCancel()
 
-	// Supplement with matched rule static IPs if DNS yielded none.
+	// Fallback to cached optimized upstreams for this domain (or matching wildcard pattern)
+	// before reporting dns_failed (mitigates transient DNS failures right after daemon startup).
+	if len(candidateIPs) == 0 {
+		d.snapMu.RLock()
+		cachedIPs := append([]string(nil), d.optimizedUpstreams[dom]...)
+		if len(cachedIPs) == 0 && matchedPat != "" && matchedPat != dom {
+			cachedIPs = append([]string(nil), d.optimizedUpstreams[matchedPat]...)
+		}
+		d.snapMu.RUnlock()
+		for _, cip := range cachedIPs {
+			addIP(cip)
+		}
+	}
+
+	// Supplement with matched rule static IPs if DNS and cache yielded none.
 	if len(candidateIPs) == 0 && hasRule {
 		for _, sip := range matchedRule.StaticIPs {
 			addIP(sip)
@@ -345,6 +472,7 @@ func (d *Daemon) DiagnoseDomain(ctx context.Context, req v1.DomainDiagnoseReques
 	report.ResolvedIPs = candidateIPs
 
 	if len(candidateIPs) == 0 {
+		collectECH()
 		if dnsErr != nil {
 			report.Verdict = "dns_failed"
 			report.RecommendedAction = "check_network"
@@ -403,6 +531,7 @@ func (d *Daemon) DiagnoseDomain(ctx context.Context, req v1.DomainDiagnoseReques
 	}
 
 	if bestIdx < 0 {
+		collectECH()
 		report.Verdict = "tcp_unreachable"
 		if isCDN {
 			report.RecommendedAction = "refresh_cdn_pool"
@@ -526,6 +655,7 @@ func (d *Daemon) DiagnoseDomain(ctx context.Context, req v1.DomainDiagnoseReques
 		report.Summary = fmt.Sprintf("TCP connected to %s (%.1fms) for %s, but all TLS/SNI strategies failed", report.SelectedIP, report.TCPLatencyMs, dom)
 	}
 
+	collectECH()
 	report.DurationMs = time.Since(start).Milliseconds()
 	return report, nil
 }

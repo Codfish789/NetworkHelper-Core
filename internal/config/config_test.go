@@ -128,13 +128,20 @@ func TestCDNCustomIPsSyncAndValidation(t *testing.T) {
 		}
 	}
 
-	// Unknown provider must be rejected.
+	// Invalid CDN provider slug must be rejected, while valid custom slug is accepted.
 	bad := Default()
 	bad.Probe.CDNCustomIPs = map[string][]string{
-		"unknown-cdn": {"1.1.1.1"},
+		"bad_cdn!": {"1.1.1.1"},
 	}
 	if _, err := Prepare(bad); err == nil {
-		t.Fatalf("expected unknown CDN provider to be rejected")
+		t.Fatalf("expected invalid CDN provider slug to be rejected")
+	}
+	customOK := Default()
+	customOK.Probe.CDNCustomIPs = map[string][]string{
+		"my-custom-cdn": {"1.1.1.1"},
+	}
+	if _, err := Prepare(customOK); err != nil {
+		t.Fatalf("expected valid custom CDN provider slug to be accepted, got %v", err)
 	}
 
 	// Colliding case/whitespace provider keys must be rejected.
@@ -208,11 +215,11 @@ func TestCDNSourcesAndSpeedTestScheduleValidation(t *testing.T) {
 		t.Fatalf("expected empty cdnSources value to be stripped on normalize, got %+v", prepared.Probe.CDNSources)
 	}
 
-	// Unknown provider must be rejected.
+	// Invalid provider slug must be rejected.
 	badProv := Default()
-	badProv.Probe.CDNSources = map[string]string{"unknown-cdn": "https://example.com/ips.txt"}
+	badProv.Probe.CDNSources = map[string]string{"bad_cdn!": "https://example.com/ips.txt"}
 	if _, err := Prepare(badProv); err == nil {
-		t.Fatal("expected unknown provider in cdnSources to be rejected")
+		t.Fatal("expected invalid provider slug in cdnSources to be rejected")
 	}
 
 	// Colliding case/whitespace provider keys must be rejected.

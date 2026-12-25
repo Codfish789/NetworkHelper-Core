@@ -6,12 +6,15 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"runtime"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 
+	"github.com/Codfish789/NetworkHelper-Core/internal/platform"
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
 	"golang.org/x/sys/windows"
 )
@@ -105,12 +108,51 @@ func platformInspectSystemTrust(_ context.Context, pair *CAPair) (trusted bool, 
 	return false, false, "Not installed in Windows Root Certificate Store"
 }
 
-func platformInstallSystemTrust(_ context.Context, pair *CAPair) error {
+func isWindowsAccessDenied(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, syscall.EACCES) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "access is denied") || strings.Contains(low, "access denied")
+}
+
+func installCurrentUserRootWithCertutil(ctx context.Context, certPath string) error {
+	if strings.TrimSpace(certPath) == "" {
+		return fmt.Errorf("CA certificate path is empty")
+	}
+	certutilBin, err := platform.ResolveSystemBinary("certutil.exe")
+	if err != nil {
+		return err
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	out, runErr := platform.RunCommand(runCtx, certutilBin, "-user", "-addstore", "Root", certPath)
+	if runErr != nil {
+		detail := strings.TrimSpace(out)
+		if detail != "" {
+			return fmt.Errorf("certutil -user -addstore Root failed (%v): %s", runErr, detail)
+		}
+		return fmt.Errorf("certutil -user -addstore Root failed: %w", runErr)
+	}
+	return nil
+}
+
+func platformInstallSystemTrust(ctx context.Context, pair *CAPair) error {
 	if pair == nil || pair.Cert == nil || len(pair.Cert.Raw) == 0 {
 		return fmt.Errorf("CA certificate is empty")
 	}
 	store, err := openWinCertStore("Root", certSystemStoreLocalMachine|certStoreOpenExistingFlag)
 	if err != nil {
+		if isWindowsAccessDenied(err) {
+			if fbErr := installCurrentUserRootWithCertutil(ctx, pair.CertPath); fbErr == nil {
+				return nil
+			} else {
+				return fmt.Errorf("open Windows LocalMachine Root store failed (%v) and CurrentUser\\Root fallback failed: %w", err, fbErr)
+			}
+		}
 		return fmt.Errorf("open Windows LocalMachine Root store (Administrator privileges required): %w", err)
 	}
 	defer func() { _ = windows.CertCloseStore(store, 0) }()
@@ -131,6 +173,13 @@ func platformInstallSystemTrust(_ context.Context, pair *CAPair) error {
 	runtime.KeepAlive(raw)
 	if r1 == 0 {
 		if callErr != 0 {
+			if isWindowsAccessDenied(callErr) {
+				if fbErr := installCurrentUserRootWithCertutil(ctx, pair.CertPath); fbErr == nil {
+					return nil
+				} else {
+					return fmt.Errorf("LocalMachine\\Root install failed (%v) and CurrentUser\\Root fallback failed: %w", callErr, fbErr)
+				}
+			}
 			return fmt.Errorf("CertAddEncodedCertificateToStore failed: %w", callErr)
 		}
 		return fmt.Errorf("CertAddEncodedCertificateToStore failed")

@@ -59,6 +59,7 @@ func (d *Daemon) startProxyLocked() error {
 	if cfg.Modes.SNIGuard && proxyCfg.SNIMode == "real" {
 		proxyCfg.SNIMode = "auto"
 	}
+	d.proxySrv.SetDualStackLoopback(cfg.Hosts.DualStackLoopback)
 	if err := d.proxySrv.StartWithRules(proxyCfg, caDir, explicit, ruleEntries); err != nil {
 		return v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), false, nil)
 	}
@@ -156,6 +157,25 @@ func (d *Daemon) ProxyStatus() v1.ProxyStatus { return d.proxySrv.Status() }
 
 // ProxySNICache returns all non-expired cached SNI evasion strategy entries from the active proxy.
 func (d *Daemon) ProxySNICache() []v1.ProxySNICacheEntry { return d.proxySrv.SNICache() }
+
+// ProxyStats returns per-domain real-time proxy traffic telemetry and aggregate counters.
+func (d *Daemon) ProxyStats(limit int) v1.ProxyDomainStatsResponse {
+	return d.proxySrv.TrafficStats(limit)
+}
+
+// ResetProxyStats resets per-domain and aggregate proxy traffic telemetry counters.
+func (d *Daemon) ResetProxyStats() {
+	d.proxySrv.ResetTrafficStats()
+	d.auditLog.Record("proxy.stats_reset", "api", "ok", "reset proxy traffic stats", nil)
+}
+
+// CAFirefoxPolicy returns a ready-to-use Firefox Enterprise policies.json template for the effective Root CA.
+func (d *Daemon) CAFirefoxPolicy() v1.FirefoxPolicyResponse {
+	cfg, _ := d.cfgStore.Snapshot()
+	caDir, _ := resolveEffectiveCA(d.mode, d.dataDir, cfg)
+	certPath, _ := proxy.CAPaths(caDir)
+	return proxy.BuildFirefoxPolicy(certPath)
+}
 
 // CARootCertPEM reads the public Root CA certificate PEM bytes from the effective CA directory.
 func (d *Daemon) CARootCertPEM() ([]byte, error) {
@@ -383,11 +403,14 @@ func (d *Daemon) CloudflareRefresh(ctx context.Context, providerID string) (v1.C
 	target := "all"
 	var st v1.CloudflarePoolStatus
 	if providerID != "" {
-		pid, ok := netprobe.NormalizeCDNProviderID(providerID)
-		if !ok {
+		pid, ok := netprobe.NormalizeConfigurableCDNProviderID(providerID)
+		_, isBuiltin := netprobe.NormalizeCDNProviderID(providerID)
+		_, hasCustomSrc := cfg.Probe.CDNSources[pid]
+		_, hasCustomIPs := cfg.Probe.CDNCustomIPs[pid]
+		if !ok || (!isBuiltin && !hasCustomSrc && !hasCustomIPs) {
 			return v1.CloudflarePoolStatus{}, v1.NewAPIError(
 				v1.ErrCodeValidationFailed,
-				fmt.Sprintf("unsupported CDN provider %q (supported: %s)", providerID, strings.Join(netprobe.CDNProviderOrder(), ", ")),
+				fmt.Sprintf("unknown or unconfigured CDN provider %q (use built-in %s or configure it in cdnSources/cdnCustomIPs first)", providerID, strings.Join(netprobe.CDNProviderOrder(), ", ")),
 				false,
 				nil,
 			)

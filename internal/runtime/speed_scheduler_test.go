@@ -467,6 +467,10 @@ func TestControlAPISpeedTestAndCDNRefreshEndpoints(t *testing.T) {
 			_, _ = w.Write([]byte(`{"addresses":["92.223.90.0/24"]}`))
 		case "/bunny":
 			_, _ = w.Write([]byte(`["185.152.64.55"]`))
+		case "/google-gfe":
+			_, _ = w.Write([]byte(`{"prefixes":[{"ipv4Prefix":"142.250.20.0/24"}]}`))
+		case "/azure-frontdoor":
+			_, _ = w.Write([]byte("13.107.246.0/24\n"))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -474,11 +478,13 @@ func TestControlAPISpeedTestAndCDNRefreshEndpoints(t *testing.T) {
 	defer allSrv.Close()
 
 	allSources := map[string]string{
-		netprobe.CDNProviderCloudflare: allSrv.URL + "/cf",
-		netprobe.CDNProviderFastly:     allSrv.URL + "/fastly",
-		netprobe.CDNProviderCloudFront: allSrv.URL + "/cloudfront",
-		netprobe.CDNProviderGcore:      allSrv.URL + "/gcore",
-		netprobe.CDNProviderBunny:      allSrv.URL + "/bunny",
+		netprobe.CDNProviderCloudflare:     allSrv.URL + "/cf",
+		netprobe.CDNProviderFastly:         allSrv.URL + "/fastly",
+		netprobe.CDNProviderCloudFront:     allSrv.URL + "/cloudfront",
+		netprobe.CDNProviderGcore:          allSrv.URL + "/gcore",
+		netprobe.CDNProviderBunny:          allSrv.URL + "/bunny",
+		netprobe.CDNProviderGoogleGFE:      allSrv.URL + "/google-gfe",
+		netprobe.CDNProviderAzureFrontDoor: allSrv.URL + "/azure-frontdoor",
 	}
 	if _, err := d.UpdateConfig(ctx, v1.ConfigPatchRequest{CDNSources: &allSources}); err != nil {
 		t.Fatalf("UpdateConfig all CDNSources: %v", err)
@@ -492,8 +498,8 @@ func TestControlAPISpeedTestAndCDNRefreshEndpoints(t *testing.T) {
 	if err := json.Unmarshal(rawAll, &allSt); err != nil {
 		t.Fatalf("decode all CloudflarePoolStatus: %v", err)
 	}
-	if len(allSt.Providers) != 6 {
-		t.Fatalf("expected 6 CDN providers, got %d", len(allSt.Providers))
+	if len(allSt.Providers) != 8 {
+		t.Fatalf("expected 8 CDN providers, got %d", len(allSt.Providers))
 	}
 	for _, prov := range allSt.Providers {
 		if prov.ID == netprobe.CDNProviderAkamai {

@@ -381,8 +381,8 @@ func ValidateRule(r v1.Rule) error {
 		}
 	}
 	if cp := strings.ToLower(strings.TrimSpace(r.CDNProvider)); cp != "" {
-		if _, ok := netprobe.NormalizeCDNProviderID(cp); !ok {
-			return fmt.Errorf("rule %q has unsupported cdnProvider %q (supported: %s)", id, r.CDNProvider, strings.Join(netprobe.CDNProviderOrder(), ", "))
+		if _, ok := netprobe.NormalizeConfigurableCDNProviderID(cp); !ok {
+			return fmt.Errorf("rule %q has invalid cdnProvider %q (use built-in %s or custom ID matching ^[a-z0-9][a-z0-9-]{1,31}$)", id, r.CDNProvider, strings.Join(netprobe.CDNProviderOrder(), ", "))
 		}
 	}
 	if cs := strings.TrimSpace(r.CustomSNI); cs != "" {

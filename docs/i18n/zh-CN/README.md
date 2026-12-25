@@ -24,22 +24,34 @@
 
 ### 解析与探测流水线
 
-1. **分级加密 DNS 级联解析**：基于纯 Go 实现的 RFC 1035 协议编解码器解析候选 A/AAAA 记录，优先走加密解析层级（RFC 8484 DoH 与 RFC 7858 DoT，支持提前退出法定人数机制），按需回退至公共 UDP DNS 及可选的系统解析器，并配合 singleflight 去重与 TTL 缓存。
-2. **多厂商 CDN 边缘 IP 池**：支持识别并扩展 6 家 CDN 提供商（`Cloudflare`、`Fastly`、`AWS CloudFront`、`Akamai`、`Gcore`、`Bunny CDN`）的边缘 IP 候选集，结合内置地址段、带磁盘缓存的 HTTPS 实时公开源拉取以及用户自定义 IP 覆盖。
-3. **多轮并发探测**：并发执行 TCP 连接、可选 ICMP、TLS-SNI 证书与握手校验以及可选 HTTPS 下载吞吐量基准测试。可检测本地 TUN 虚拟网卡伪造的 TCP 握手（本地 TUN 在到达远端边缘节点前即终结 TCP），改以真实远端 TLS 握手 RTT 排序，而非失真的本地 TCP 延迟。
+1. **分级加密 DNS 级联解析**：基于纯 Go 实现的 RFC 1035 协议编解码器解析候选 A/AAAA 记录，优先走加密解析层级（RFC 8484 DoH 与 RFC 7858 DoT，支持提前退出法定人数机制），按需回退至公共 UDP DNS 及可选的系统解析器，并配合 singleflight 去重、TTL 缓存及命中率遥测。可选的本地回环 DNS 转发器（`dnsServer.listen`）支持精确与 `*.example.com` 通配符规则，并为加速域名抑制 `HTTPS`/`SVCB` QUIC 升级通告。
+2. **多厂商与自定义 CDN 边缘 IP 池**：支持识别并扩展 8 家内置 CDN 提供商（`cloudflare`、`fastly`、`cloudfront`、`akamai`、`gcore`、`bunny`、`google-gfe`、`azure-frontdoor`）以及用户在 `probe.cdnCustomIPs`（公网 IP/CIDR）和 `probe.cdnSources`（HTTPS 订阅源）中定义的自定义 CDN 提供商 ID（`^[a-z0-9][a-z0-9-]{1,31}$`）。
+3. **多轮并发探测与单规则覆写**：并发执行 TCP 连接、可选 ICMP、TLS-SNI 证书与握手校验以及可选 HTTPS 下载吞吐量基准测试（支持每条规则最多 3 个域名的多域名回退测速）。规则支持细粒度单规则覆写（`mode`、`sniMode`、`customSni`、`preferFamily`、`tlsCheck`、`cdnProvider`、`excludeDomains` 及 `*.example.com` 通配符）。可检测本地 TUN 虚拟网卡伪造的 TCP 握手，改以真实远端 TLS 握手 RTT 排序。
 
-### 事务性 Hosts 管理与本地反 SNI 代理
+### 事务性 Hosts 管理与本地反 SNI 代理（严格单机回环）
 
-- **事务性 Hosts 管理**：使用操作系统文件锁（`flock` / `LockFileEx`）串行化更新并执行原子文件替换，写入范围严格限定在 `#networkhelper-start` 与 `#networkhelper-end` 标记之间。交互式应用遵循“先预览后提交（Preview-then-Commit）”流程，一次性计划绑定配置版本、规则版本及 hosts 摘要；同时提供不可变初始基线备份、带时间戳的历史备份以及多操作系统 DNS 缓存刷新。
-- **故障关闭本地 TLS 反向代理**：仅监听本地回环地址，将白名单域名通过上游 SNI 规避策略（`auto` / `real` / `random` / `empty` / `fragment`）路由至目标节点，同时严格按真实目标主机名校验上游 TLS 证书。未匹配 SNI 的连接将作为原始 TCP 隧道透传而不做 TLS 终结。支持按需生成、轮换 Root CA 并安装至操作系统及 Chromium NSS 信任库。
+- **事务性 Hosts 管理**：使用操作系统文件锁（`flock` / `LockFileEx`）串行化更新并执行原子文件替换，写入范围严格限定在 `#networkhelper-start` 与 `#networkhelper-end` 标记之间。支持可选的双栈回环写入（`hosts.dualStackLoopback: true` 同时写入 `loopbackIP` 与 `::1`，并尽力启动 `[::1]` 代理监听）。交互式应用遵循“先预览后提交（Preview-then-Commit）”流程，同时提供不可变初始基线备份、带时间戳的历史备份以及多操作系统 DNS 缓存刷新。
+- **故障关闭本地 TLS 反向代理与正向代理**：
+  - **反向代理（`proxy.listen`、`proxy.httpListen`、`proxy.extraPorts`）**：仅监听本地回环地址（支持通过 `extraPorts` 追加最多 8 个回环 HTTPS 端口），将白名单域名通过上游 SNI 规避策略（`auto` / `real` / `random` / `empty` / `fragment` / `passthrough`）路由至目标节点，并严格按真实主机名校验上游 TLS 证书。`fragment` 对 TLS ClientHello 按 SNI 边界分片；`passthrough` 提供零 MITM 的 ClientHello 分片透传，无需安装本地 Root CA。完整透传 HTTP/2 响应 Trailer，保留 gRPC `grpc-status` / `grpc-message`。
+  - **本地 QUIC 阻断（`proxy.blockQuic`）**：可选在 HTTPS 端口绑定回环 UDP 套接字丢弃本地 QUIC 数据包，促使浏览器快速回退至 TCP/443。
+  - **本地正向代理（`proxy.forwardListen`）**：可选双协议回环监听器，自动识别 HTTP `CONNECT`/绝对 URI 请求与 SOCKS5（`CONNECT` IPv4/域名/IPv6），强制白名单与 SSRF 公网 IP 校验，复用 Core 优选上游 IP 表并对 HTTPS 端口执行零 MITM ClientHello SNI 分片。
+  - **CA 信任管理**：支持按需生成、轮换 Root CA，安装至操作系统与 Chromium NSS 信任库（Windows 非提权环境下自动回退至 `CurrentUser\Root`），并提供开箱即用的 Firefox 企业策略模板（`GET /api/v1/ca/firefox-policy`）。
 
-### 控制平面与自动化
+### 控制平面、诊断、遥测与自动化
 
 - **多传输通道 Control API v1**：在以下传输通道上提供完全一致的 HTTP/1.1 JSON + SSE 协议：
   - **本地回环 HTTP+SSE**：常量时间 Bearer 令牌校验、一次性 30 秒 SSE 票据、回环 `Host` 头强制校验，以及 `Origin` / `Sec-Fetch-Site` 来源检查。
   - **Unix 域套接字（Linux/macOS）**：`0700` 父目录权限、`0600` 套接字权限，以及 `SO_PEERCRED` / `LOCAL_PEERCRED` 对端 UID 验证。
   - **Windows 命名管道**：显式 SDDL DACL（仅允许 `SYSTEM`、`BUILTIN\Administrators` 与 `OWNER RIGHTS (OW)`）、拒绝远程客户端接入，以及客户端侧的服务端所有者 SID 校验。
-- **订阅、调度与可观测性**：支持仅限 HTTPS 的云端规则/IP 订阅（支持 ETag、SHA-256 及可选 Ed25519 签名验证）；支持定时 IP 列表自动更新与周期性吞吐量测速；提供敏感信息脱敏的结构化日志（内存环形缓冲区、按大小轮转的私有日志文件、操作审计日志、脱敏支持包以及 Prometheus 指标）。
+- **诊断、实时遥测与历史趋势**：
+  - **单域名诊断（`POST /api/v1/diagnostics/domain`）**：端到端 DNS 解析（5 秒超时 + 缓存上游回退）、DNS `HTTPS`(65) ECH 检测（`echSupported`）、TCP 连通性以及 5 种 SNI 策略并发探测（`real`、`random`、`empty`、`fragment`、`passthrough`）。
+  - **实时代理域名流量统计（`GET` / `DELETE /api/v1/proxy/stats`）**：有界按域名统计请求数、错误数、CA 信任错误、收发字节、平均延迟与 SNI 命中分布。
+  - **持久化探测历史（`GET /api/v1/diagnostics/history`）**：持久化于 `state.json` 的 200 点探测/应用/测速/健康检查趋势环。
+  - **Doctor 与 Prometheus 指标**：只读 `doctor` 内置 VPN/TUN/Clash/代理环境变量冲突检测（`vpn-conflict`）；`GET /api/v1/metrics` 导出代理流量字节、正向代理连接数、QUIC 丢弃计数、SNI 策略命中、DNS 缓存命中/未命中及本地 DNS 抑制等完整 OpenMetrics 指标。
+- **多格式规则导入、订阅、无界面告警与配置迁移**：
+  - **规则导入（`POST /api/v1/rules/import`）**：自动识别 CloudPack YAML/JSON、Clash/Mihomo（`payload:`、`DOMAIN,`、`DOMAIN-SUFFIX,`、`+.domain`）、Hosts、Geosite（`domain:`、`full:`）以及纯域名列表。
+  - **无界面 Webhook / 推送告警（`alerts`、`POST /api/v1/alerts/test`）**：支持冷却去抖与 SSRF 防护的异步推送（`webhook`、`telegram`、`gotify`、`bark`），覆盖 `health_fail`、`ip_update_fail`、`subscription_fail` 与 `ca_expiring`（<30 天）。
+  - **订阅、调度与配置迁移**：支持仅限 HTTPS 的云端订阅（ETag、SHA-256 与可选 Ed25519 签名验证）、定时 IP 列表更新与周期测速、`config.yaml` 自动 schema 迁移（`schemaVersion: 2`）以及敏感信息脱敏的结构化日志。
 
 ## 使用方法
 

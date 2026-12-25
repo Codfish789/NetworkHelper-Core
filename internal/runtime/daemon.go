@@ -77,6 +77,8 @@ type Daemon struct {
 	subMgr      *SubscriptionManager
 	ipUpdater   *IPUpdater
 	speedSched  *SpeedTestScheduler
+	history     *HistoryRing
+	alerts      *AlertManager
 
 	configPatchMu           sync.Mutex
 	proxyOpMu               sync.Mutex
@@ -96,6 +98,8 @@ type Daemon struct {
 	secretConfigured        bool
 	dnsCascade              *resolver.Cascade
 	directIPCascade         *resolver.Cascade
+	dnsCacheHitsAcc         int64
+	dnsCacheMissesAcc       int64
 	restoreNetguardFallback func()
 	restoreNetguardLoopback func()
 	limiter                 *netprobe.Limiter
@@ -113,9 +117,11 @@ type Daemon struct {
 	healthUpstreamPort           int
 	healthAllowLoopbackUpstreams bool
 	measureSeedBatchFn           func(context.Context, []candSeed, int) []v1.CandidateMetric
+	measureThroughputFn          func(context.Context, string, int, string, string, time.Duration) float64
 	diagnoseResolveFn            func(context.Context, string, bool) ([]string, error)
 	diagnoseTCPFn                func(context.Context, string, int, time.Duration) netprobe.TCPMeasurement
 	diagnoseStrategyFn           func(context.Context, string, int, string, string, string, time.Duration) netprobe.TLSResult
+	diagnoseECHFn                func(context.Context, string) bool
 	diagnoseAllowLoopback        bool
 }
 
@@ -206,12 +212,15 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 		icmpSem:            make(chan struct{}, maxConcurrentICMPProbes),
 		jobs:               NewJobManager(bus),
 		planner:            NewPlanRegistry(DefaultPlanTTL),
+		history:            NewHistoryRing(maxProbeHistoryPoints),
 		lastResults:        stateDoc.LastResults,
 		activeEntries:      append([]v1.HostsEntry(nil), stateDoc.ActiveEntries...),
 		optimizedUpstreams: cloneUpstreamsMap(stateDoc.OptimizedUpstreams),
 		lastAppliedAt:      stateDoc.LastAppliedAt,
 		restoreOnStartup:   stateDoc.RestoreOnStartup,
 	}
+	d.history.Load(stateDoc.ProbeHistory)
+	d.alerts = NewAlertManager(d)
 	d.jobs.SetLogs(logs)
 
 	d.proxySrv = proxy.NewServer(proxy.ServerOptions{
@@ -297,6 +306,9 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 	if cfg.SpeedTestSchedule.Enabled {
 		d.speedSched.Start()
 	}
+	if cfg.Alerts.Enabled {
+		d.checkCAExpiryAlert(context.Background())
+	}
 	schedulerWillRefresh := cfg.Scheduler.AutoStart && cfg.Scheduler.RefreshOnStartup
 	if stateDoc.RestoreOnStartup && cfg.Modes.SNIGuard && d.proxySrv.Status().Running && !schedulerWillRefresh {
 		d.startStartupRestore()
@@ -352,6 +364,7 @@ func (d *Daemon) Close(ctx context.Context) error {
 	stopOne(func() { d.scheduler.Stop() })
 	stopOne(func() { d.netWatch.Stop() })
 	stopOne(func() { d.dnsSrv.Stop() })
+	stopOne(func() { d.alerts.Close() })
 	stopOne(func() { d.stopStartupRestore(stopBudget) })
 	stopWG.Wait()
 
@@ -433,11 +446,51 @@ func (d *Daemon) isSecretConfigured() bool {
 	return d.secretConfigured
 }
 
-// ConfigResponse returns the current versioned configuration with runtime control-secret status populated.
+// ConfigResponse returns the current versioned configuration with runtime secret status populated
+// and URL credentials redacted for safe API responses.
 func (d *Daemon) ConfigResponse() v1.ConfigResponse {
 	cfg, ver := d.cfgStore.Snapshot()
 	cfg.Control.SecretConfigured = d.isSecretConfigured() || strings.TrimSpace(cfg.Control.Secret) != ""
+	cfg.Alerts.TokenConfigured = strings.TrimSpace(cfg.Alerts.Token) != ""
+	cfg.Alerts.URL = scrubURLSecrets(cfg.Alerts.URL)
 	return v1.ConfigResponse{Version: ver, Config: cfg}
+}
+
+// DiagnosticsHistory returns recent probe/apply/speedtest/health summary points.
+func (d *Daemon) DiagnosticsHistory(limit int) v1.DiagnosticsHistoryResponse {
+	return v1.DiagnosticsHistoryResponse{
+		Points: d.history.Recent(limit),
+	}
+}
+
+// Alerts returns the daemon's headless AlertManager.
+func (d *Daemon) Alerts() *AlertManager {
+	return d.alerts
+}
+
+func (d *Daemon) checkCAExpiryAlert(ctx context.Context) {
+	if d == nil || d.alerts == nil {
+		return
+	}
+	cfg, _ := d.cfgStore.Snapshot()
+	if !cfg.Alerts.Enabled {
+		return
+	}
+	ca := d.CAStatus(ctx)
+	if !ca.Exists || !ca.Valid || ca.NotAfter.IsZero() {
+		return
+	}
+	rem := time.Until(ca.NotAfter)
+	if rem < 30*24*time.Hour {
+		days := int(rem.Hours() / 24)
+		d.alerts.Notify(
+			"ca_expiring",
+			ca.FingerprintSHA256,
+			"Local Root CA Expiring Soon",
+			fmt.Sprintf("Local Root CA (%s) expires at %s (~%d day(s) remaining). Rotate the CA via /api/v1/ca/rotate.", shortFingerprint(ca.FingerprintSHA256), ca.NotAfter.Format(time.RFC3339), days),
+			map[string]any{"fingerprint": shortFingerprint(ca.FingerprintSHA256), "notAfter": ca.NotAfter.Format(time.RFC3339)},
+		)
+	}
 }
 
 func (d *Daemon) hasLoopbackHostsEntries(cfg v1.Config) bool {
@@ -551,7 +604,11 @@ func (d *Daemon) LookupLocalDNS(domain string) ([]netip.Addr, bool) {
 			lb = "127.0.0.1"
 		}
 		if addr, err := netip.ParseAddr(lb); err == nil {
-			return []netip.Addr{addr.Unmap()}, true
+			addrs := []netip.Addr{addr.Unmap()}
+			if cfg.Hosts.DualStackLoopback && addr.Unmap().Is4() {
+				addrs = append(addrs, netip.MustParseAddr("::1"))
+			}
+			return addrs, true
 		}
 	}
 	d.snapMu.RLock()
@@ -776,6 +833,9 @@ func (d *Daemon) ResetState(ctx context.Context) (v1.StateResetResponse, error) 
 	d.lastAppliedAt = time.Time{}
 	d.restoreOnStartup = false
 	d.snapMu.Unlock()
+	if d.history != nil {
+		d.history.Reset()
+	}
 	if d.proxySrv != nil {
 		d.proxySrv.CloseIdleUpstreams()
 	}
@@ -1205,6 +1265,11 @@ func (d *Daemon) rebuildRuntimeSnapshot() {
 	d.snapMu.Lock()
 	oldCascade := d.dnsCascade
 	oldDirect := d.directIPCascade
+	if oldCascade != nil {
+		h, m := oldCascade.CacheStats()
+		d.dnsCacheHitsAcc += h
+		d.dnsCacheMissesAcc += m
+	}
 	d.dnsCascade = cas
 	d.directIPCascade = directCas
 	d.limiter = lim
@@ -1241,6 +1306,11 @@ func (d *Daemon) reconcileRuntimeSnapshot(before, updated v1.Config) {
 	if needDNS {
 		oldCascade = d.dnsCascade
 		oldDirect = d.directIPCascade
+		if oldCascade != nil {
+			h, m := oldCascade.CacheStats()
+			d.dnsCacheHitsAcc += h
+			d.dnsCacheMissesAcc += m
+		}
 		d.dnsCascade = cas
 		d.directIPCascade = directCas
 	}
@@ -1261,6 +1331,20 @@ func (d *Daemon) currentResolver() *resolver.Cascade {
 	d.snapMu.RLock()
 	defer d.snapMu.RUnlock()
 	return d.dnsCascade
+}
+
+func (d *Daemon) dnsCacheStats() (hits, misses int64) {
+	d.snapMu.RLock()
+	hits = d.dnsCacheHitsAcc
+	misses = d.dnsCacheMissesAcc
+	cas := d.dnsCascade
+	d.snapMu.RUnlock()
+	if cas != nil {
+		ch, cm := cas.CacheStats()
+		hits += ch
+		misses += cm
+	}
+	return hits, misses
 }
 
 func (d *Daemon) currentDirectIPResolver() *resolver.Cascade {
@@ -1409,6 +1493,8 @@ func (d *Daemon) Locales(explicitLang, acceptLang string) v1.LocalesResponse {
 func (d *Daemon) Snapshot(ctx context.Context) v1.Snapshot {
 	cfg, cfgVer := d.cfgStore.Snapshot()
 	cfg.Control.SecretConfigured = d.isSecretConfigured() || strings.TrimSpace(cfg.Control.Secret) != ""
+	cfg.Alerts.TokenConfigured = strings.TrimSpace(cfg.Alerts.Token) != ""
+	cfg.Alerts.URL = scrubURLSecrets(cfg.Alerts.URL)
 	rules, groups, rulesVer := d.ruleStore.Snapshot()
 	subs, _ := d.subStore.Snapshot()
 	activeJob, lastJob := d.jobs.CurrentState()
@@ -1432,6 +1518,7 @@ func (d *Daemon) Snapshot(ctx context.Context) v1.Snapshot {
 		Hosts:             hostsStatus,
 		Proxy:             d.proxySrv.Status(),
 		DNSServer:         d.dnsSrv.Status(cfg.DNSServer),
+		Alerts:            d.alerts.Status(),
 		CA:                d.CAStatus(ctx),
 		Redirect:          d.checkRedirectStatus(ctx, cfg),
 		Scheduler:         d.scheduler.Status(),
@@ -1506,6 +1593,15 @@ func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v
 		if req.ProxyHTTPListen != nil {
 			c.Proxy.HTTPListen = *req.ProxyHTTPListen
 		}
+		if req.ProxyForwardListen != nil {
+			c.Proxy.ForwardListen = *req.ProxyForwardListen
+		}
+		if req.ProxyExtraPorts != nil {
+			c.Proxy.ExtraPorts = append([]int(nil), (*req.ProxyExtraPorts)...)
+		}
+		if req.ProxyBlockQUIC != nil {
+			c.Proxy.BlockQUIC = *req.ProxyBlockQUIC
+		}
 		if req.ProxySNIMode != nil {
 			c.Proxy.SNIMode = *req.ProxySNIMode
 		}
@@ -1533,9 +1629,9 @@ func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v
 			nextMap := make(map[string][]string, len(keys))
 			seenProvider := make(map[string]string, len(keys))
 			for _, k := range keys {
-				pid, ok := netprobe.NormalizeCDNProviderID(k)
+				pid, ok := netprobe.NormalizeConfigurableCDNProviderID(k)
 				if !ok {
-					return fmt.Errorf("unsupported CDN provider %q in cdnCustomIPs (supported: %s)", k, strings.Join(netprobe.CDNProviderOrder(), ", "))
+					return fmt.Errorf("invalid CDN provider %q in cdnCustomIPs (use built-in %s or custom ID matching ^[a-z0-9][a-z0-9-]{1,31}$)", k, strings.Join(netprobe.CDNProviderOrder(), ", "))
 				}
 				if prev, dup := seenProvider[pid]; dup {
 					return fmt.Errorf("duplicate CDN provider key %q conflicts with %q in cdnCustomIPs", k, prev)
@@ -1595,9 +1691,9 @@ func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v
 			nextSources := make(map[string]string, len(keys))
 			seenProvider := make(map[string]string, len(keys))
 			for _, k := range keys {
-				pid, ok := netprobe.NormalizeCDNProviderID(k)
+				pid, ok := netprobe.NormalizeConfigurableCDNProviderID(k)
 				if !ok {
-					return fmt.Errorf("unsupported CDN provider %q in cdnSources (supported: %s)", k, strings.Join(netprobe.CDNProviderOrder(), ", "))
+					return fmt.Errorf("invalid CDN provider %q in cdnSources (use built-in %s or custom ID matching ^[a-z0-9][a-z0-9-]{1,31}$)", k, strings.Join(netprobe.CDNProviderOrder(), ", "))
 				}
 				if prev, dup := seenProvider[pid]; dup {
 					return fmt.Errorf("duplicate CDN provider key %q conflicts with %q in cdnSources", k, prev)
@@ -1772,6 +1868,9 @@ func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v
 			if req.Hosts.LoopbackIP != nil {
 				c.Hosts.LoopbackIP = *req.Hosts.LoopbackIP
 			}
+			if req.Hosts.DualStackLoopback != nil {
+				c.Hosts.DualStackLoopback = *req.Hosts.DualStackLoopback
+			}
 			if req.Hosts.Tag != nil {
 				c.Hosts.Tag = *req.Hosts.Tag
 			}
@@ -1805,6 +1904,30 @@ func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v
 				c.DNSServer.Listen = *req.DNSServer.Listen
 			}
 		}
+		if req.Alerts != nil {
+			ap := req.Alerts
+			if ap.Enabled != nil {
+				c.Alerts.Enabled = *ap.Enabled
+			}
+			if ap.Provider != nil {
+				c.Alerts.Provider = *ap.Provider
+			}
+			if ap.URL != nil {
+				c.Alerts.URL = *ap.URL
+			}
+			if ap.Token != nil {
+				c.Alerts.Token = *ap.Token
+			}
+			if ap.ChatID != nil {
+				c.Alerts.ChatID = *ap.ChatID
+			}
+			if ap.Events != nil {
+				c.Alerts.Events = append([]string(nil), (*ap.Events)...)
+			}
+			if ap.CooldownSec != nil {
+				c.Alerts.CooldownSec = *ap.CooldownSec
+			}
+		}
 		if before.Modes.SNIGuard && req.SNIGuard == nil && req.HostsMode == nil && req.ProxyEnabled != nil && !*req.ProxyEnabled {
 			return fmt.Errorf("proxyEnabled cannot be set to false while sniGuard mode is active")
 		}
@@ -1836,13 +1959,25 @@ func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v
 	d.reconcileRuntimeSnapshot(before, updated)
 	d.planner.InvalidateAll()
 	var changedCDNProviders []string
+	cdnCheckSet := make(map[string]bool)
 	for _, pid := range netprobe.CDNProviderOrder() {
+		cdnCheckSet[pid] = true
+	}
+	for k := range before.Probe.CDNSources {
+		cdnCheckSet[k] = true
+	}
+	for k := range updated.Probe.CDNSources {
+		cdnCheckSet[k] = true
+	}
+	for pid := range cdnCheckSet {
 		if netprobe.EffectiveProviderSource(pid, before.Probe) != netprobe.EffectiveProviderSource(pid, updated.Probe) {
 			changedCDNProviders = append(changedCDNProviders, pid)
 		}
 	}
+	sort.Strings(changedCDNProviders)
+	proxyCfgMutated := proxyConfigChanged(before.Proxy, updated.Proxy) || before.Hosts.DualStackLoopback != updated.Hosts.DualStackLoopback
 	if updated.Modes.SNIGuard {
-		proxyTriggered := !before.Modes.SNIGuard || proxyConfigChanged(before.Proxy, updated.Proxy)
+		proxyTriggered := !before.Modes.SNIGuard || proxyCfgMutated
 		if !d.proxySrv.Status().Running {
 			if perr := d.StartProxy(); perr != nil {
 				d.logs.Warn("proxy", fmt.Sprintf("Auto-start SNI Proxy for SNI Guard failed: %v", perr), nil)
@@ -1907,7 +2042,7 @@ func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v
 				"error": rerr.Error(),
 			})
 		}
-	} else if proxyConfigChanged(before.Proxy, updated.Proxy) || before.Modes.SNIGuard != updated.Modes.SNIGuard {
+	} else if proxyCfgMutated || before.Modes.SNIGuard != updated.Modes.SNIGuard {
 		d.proxySrv.MarkRestartRequired()
 	}
 	if len(changedCDNProviders) > 0 {
@@ -1925,6 +2060,8 @@ func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v
 	speedChanged := before.SpeedTestSchedule != updated.SpeedTestSchedule
 	dnsSrvChanged := before.DNSServer != updated.DNSServer
 	updated.Control.SecretConfigured = d.isSecretConfigured() || strings.TrimSpace(updated.Control.Secret) != ""
+	updated.Alerts.TokenConfigured = strings.TrimSpace(updated.Alerts.Token) != ""
+	updated.Alerts.URL = scrubURLSecrets(updated.Alerts.URL)
 	resp := v1.ConfigResponse{Version: ver, Config: updated}
 	d.auditLog.Record("config.patch", "api", "ok", fmt.Sprintf("version=%d mode=%s", ver, config.EffectiveMode(updated.Modes)), nil)
 	d.bus.Publish("config.updated", "", resp)
@@ -2063,6 +2200,7 @@ func (d *Daemon) persistState(ctx context.Context, updateApplied bool, updateAct
 		ActiveEntries:      append([]v1.HostsEntry(nil), d.activeEntries...),
 		OptimizedUpstreams: cloneUpstreamsMap(d.optimizedUpstreams),
 		LastResults:        resultsCopy,
+		ProbeHistory:       d.history.Snapshot(),
 	}
 	d.snapMu.Unlock()
 	return d.stateStore.Save(ctx, doc)
@@ -2084,9 +2222,23 @@ func isVersionConflict(err error) bool {
 	return errors.Is(err, config.ErrVersionConflict)
 }
 
+func equalIntSlices(a, b []int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func proxyConfigChanged(a, b v1.ProxyConfig) bool {
 	// AllowAll and AllowedDomains are hot-reloaded live via SyncProxyAllowlist and do not require restart.
-	return a.Enabled != b.Enabled || a.Listen != b.Listen || a.HTTPListen != b.HTTPListen || a.CADir != b.CADir ||
+	return a.Enabled != b.Enabled || a.Listen != b.Listen || a.HTTPListen != b.HTTPListen ||
+		a.ForwardListen != b.ForwardListen || !equalIntSlices(a.ExtraPorts, b.ExtraPorts) ||
+		a.BlockQUIC != b.BlockQUIC || a.CADir != b.CADir ||
 		a.SNIMode != b.SNIMode || a.InsecureUpstream != b.InsecureUpstream ||
 		a.IdleTimeoutSec != b.IdleTimeoutSec || a.MaxConnections != b.MaxConnections ||
 		a.ResponseHeaderTimeoutSec != b.ResponseHeaderTimeoutSec

@@ -159,8 +159,8 @@ func TestMultiProviderRefreshCacheFallbackAndLivePrefixes(t *testing.T) {
 	}
 
 	st := pool.RefreshAllProviders(context.Background(), cfg)
-	if len(st.Providers) != 6 {
-		t.Fatalf("expected 6 provider statuses, got %d", len(st.Providers))
+	if len(st.Providers) != 8 {
+		t.Fatalf("expected 8 provider statuses, got %d", len(st.Providers))
 	}
 	if gotAccept, _ := bunnyAccept.Load().(string); gotAccept != "application/json" {
 		t.Fatalf("expected Bunny request Accept: application/json, got %q", gotAccept)

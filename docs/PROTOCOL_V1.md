@@ -60,7 +60,7 @@ All `4xx` / `5xx` responses return:
 |---|---|---|
 | `GET` | `/api/v1/healthz` | Minimal liveness check (`{"status":"ok"}`) |
 | `GET` | `/api/v1/info` | Core version, build metadata, protocol version, instance ID, capabilities, resolved paths |
-| `GET` | `/api/v1/snapshot` | Full atomic operational snapshot (active operating modes `hostsOptimize`/`sniGuard`/`effectiveMode`, versions, config, rules, groups, subscriptions, hosts, proxy, dnsServer, CA, redirect, scheduler, ipAutoUpdate, speedTestSchedule, cloudflare, logging, active job, last results, event cursor) |
+| `GET` | `/api/v1/snapshot` | Full atomic operational snapshot (active operating modes `hostsOptimize`/`sniGuard`/`effectiveMode`, versions, config, rules, groups, subscriptions, hosts, proxy, dnsServer, CA, redirect, scheduler, ipAutoUpdate, speedTestSchedule, alerts, cloudflare, logging, active job, last results, event cursor) |
 | `POST` | `/api/v1/events/ticket` | Issue a single-use 30-second SSE authentication ticket (`ticket`, `expiresAt`) |
 | `GET` | `/api/v1/events` | SSE event stream (`?cursor=N` or `Last-Event-ID`, optional `?includeLogs=false` to omit `log.entry` events, Bearer header or single-use `?ticket=`). Emits `resync_required` if cursor fell behind ring buffer |
 | `GET` | `/api/v1/logs/stream` | Dedicated log-only SSE stream (`?cursor=N` or `Last-Event-ID`, Bearer header or single-use `?ticket=`) isolated from the main control-plane `EventBus` |
@@ -88,18 +88,21 @@ All `4xx` / `5xx` responses return:
 | `POST` | `/api/v1/rules/{id}/reset` | Remove sparse overlay/tombstone for a single built-in rule and restore its default definition |
 | `POST` | `/api/v1/rules/reset-builtins` | Remove all built-in rule overlays and tombstones (preserving user-created and subscription rules) |
 | `POST` | `/api/v1/rules/group-toggle` | Batch enable/disable all rules in a group (pass `group="*"` to toggle all rules atomically; writes sparse `{id, enabled}` overlays for unmodified built-ins and short-circuits on zero changes) |
-| `POST` | `/api/v1/rules/import` | Import YAML/JSON rule pack (raw payload or URL; strict node & 8 MiB expanded-scalar DoS budgets, optional `expectedSha256`/`ed25519PublicKey`/`signature`, merges optional `cloudflareCustomIPs`/`cdnCustomIPs`/`ipFeeds`, strips forged `subscriptionId`, protects built-ins unless `allowOverwrite=true`) |
+| `POST` | `/api/v1/rules/import` | Auto-detect and import CloudPack YAML/JSON, Clash/Mihomo (`payload:`, `DOMAIN,`, `DOMAIN-SUFFIX,`, `+.domain`), Hosts files, Geosite lists (`domain:`, `full:`), or plain domain lists (raw payload or URL; strict node & 8 MiB expanded-scalar DoS budgets, optional `expectedSha256`/`ed25519PublicKey`/`signature`, merges optional `cloudflareCustomIPs`/`cdnCustomIPs`/`ipFeeds`, strips forged `subscriptionId`, protects built-ins unless `allowOverwrite=true`) |
 | `GET` | `/api/v1/rules/export` | Export active effective rules as YAML |
 | `GET` | `/api/v1/config` | Get effective config and current `configVersion` |
-| `PATCH` | `/api/v1/config` | Transactional config update with optimistic `expectedVersion`, including `hostsOptimize`/`sniGuard` mode toggles, `resolvers`/`fallbackToSystem`, `probe`/`speed`/`score`/`hosts` patches, `preferFamily` (`dual`/`ipv4`/`ipv6`/`ipv4_only`/`ipv6_only`), `proxySniMode` (`auto`/`real`/`random`/`empty`/`fragment`), `proxyIdleTimeoutSec`/`proxyMaxConnections`/`proxyResponseHeaderTimeoutSec`, `dnsServer`, `cdnCustomIPs`/`cloudflareCustomIPs`, `cdnSources`, `speedTestSchedule` (rejects out-of-range `intervalSec`), `logging` (rejects out-of-range `logMaxFileMB`/`logMaxBackups`), and live `control.allowedOrigins` enforcement |
-| `GET` | `/api/v1/proxy/status` | Proxy runtime status, stats, `httpListenError`, and `restartRequired` flag |
-| `GET` | `/api/v1/proxy/upstreams` | Inspect active `domain -> upstream IP[]` routing map used by the local reverse proxy |
+| `PATCH` | `/api/v1/config` | Transactional config update with optimistic `expectedVersion`, including `hostsOptimize`/`sniGuard` mode toggles, `resolvers`/`fallbackToSystem`, `probe`/`speed`/`score`/`hosts` (including `dualStackLoopback`) patches, `preferFamily` (`dual`/`ipv4`/`ipv6`/`ipv4_only`/`ipv6_only`), `proxySniMode` (`auto`/`real`/`random`/`empty`/`fragment`/`passthrough`), `proxyForwardListen` (loopback-only HTTP CONNECT + SOCKS5), `proxyExtraPorts` (up to 8 extra loopback HTTPS ports), `proxyBlockQuic`, `proxyIdleTimeoutSec`/`proxyMaxConnections`/`proxyResponseHeaderTimeoutSec`, `dnsServer`, `cdnCustomIPs`/`cloudflareCustomIPs` (8 built-in + custom provider slugs), `cdnSources`, `speedTestSchedule`, `alerts` (`webhook`/`telegram`/`gotify`/`bark`), `logging`, and live `control.allowedOrigins` enforcement |
+| `GET` | `/api/v1/proxy/status` | Proxy runtime status, forward proxy & QUIC-drop counters, aggregate `bytesIn`/`bytesOut`, `httpListenError`, `forwardListenError`, and `restartRequired` flag |
+| `GET` | `/api/v1/proxy/stats` | Query bounded per-domain live proxy traffic telemetry (`?limit=`, requests, errors, `caTrustErrors`, bytes, avg latency, SNI hits, last seen) plus proxy totals |
+| `DELETE` | `/api/v1/proxy/stats` | Reset in-memory per-domain proxy traffic stats (`{"cleared": true}`, audited) |
+| `GET` | `/api/v1/proxy/upstreams` | Inspect active `domain -> upstream IP[]` routing map used by the local reverse & forward proxy |
 | `GET` | `/api/v1/proxy/sni-cache` | Inspect non-expired cached upstream SNI strategy decisions and expiry timestamps |
 | `POST` | `/api/v1/proxy/start` | Start local MITM reverse proxy |
 | `POST` | `/api/v1/proxy/stop` | Stop proxy and restore loopback hosts mappings if active (returns `400 VALIDATION_FAILED` while `modes.sniGuard` is enabled) |
 | `POST` | `/api/v1/proxy/restart` | Stop and restart proxy applying staged config |
 | `GET` | `/api/v1/ca/status` | Read-only CA certificate & trust store inspection (short TTL cached, never creates files) |
 | `GET` | `/api/v1/ca/cert` | Download the local Root CA public certificate in PEM format (`application/x-pem-file`) |
+| `GET` | `/api/v1/ca/firefox-policy` | Return a ready-to-use Firefox Enterprise `policies.json` snippet (`ImportEnterpriseRoots: true` + local CA certificate path) and OS installation path |
 | `POST` | `/api/v1/ca/init` | Explicitly generate local root CA keypair if absent |
 | `POST` | `/api/v1/ca/install` | Initialize (if absent) and install CA into OS + Chromium NSS trust stores |
 | `POST` | `/api/v1/ca/remove` | Remove CA from OS + Chromium NSS trust stores |
@@ -112,8 +115,8 @@ All `4xx` / `5xx` responses return:
 | `GET` | `/api/v1/scheduler/status` | Inspect dual-cycle scheduler status and recent events |
 | `POST` | `/api/v1/scheduler/start` | Start scheduler (optional runtime overrides) |
 | `POST` | `/api/v1/scheduler/stop` | Stop scheduler |
-| `GET` | `/api/v1/cloudflare/status` | Inspect multi-provider CDN (`providers`: `cloudflare`, `fastly`, `cloudfront`, `akamai`, `gcore`, `bunny`, with per-provider `source`, `origin`, `updatedAt`, `lastError`) and Cloudflare edge IP pool metadata & sample IPs |
-| `POST` | `/api/v1/cloudflare/refresh` | Force-refresh all public CDN edge IP pools (or a specific `?provider=<id>`) and emit `cloudflare.updated` SSE event |
+| `GET` | `/api/v1/cloudflare/status` | Inspect multi-provider CDN (`providers`: 8 built-ins `cloudflare`, `fastly`, `cloudfront`, `akamai`, `gcore`, `bunny`, `google-gfe`, `azure-frontdoor` plus configured custom provider slugs) and Cloudflare edge IP pool metadata & sample IPs |
+| `POST` | `/api/v1/cloudflare/refresh` | Force-refresh all public CDN edge IP pools (or a specific built-in/configured `?provider=<id>`) and emit `cloudflare.updated` SSE event |
 | `GET` | `/api/v1/subscriptions` | List configured remote cloud subscription sources |
 | `POST` | `/api/v1/subscriptions` | Create or update a cloud subscription acceleration source |
 | `PATCH` | `/api/v1/subscriptions/{id}` | Partially update a subscription (URL, interval, autoApply, groupPrefix, enabled) |
@@ -130,7 +133,10 @@ All `4xx` / `5xx` responses return:
 | `POST` | `/api/v1/speed-test/stop` | Stop periodic scheduled speed test background loop |
 | `POST` | `/api/v1/speed-test/run` | Start an immediate async speed-test job (`202 JobSnapshot`, `409 JOB_BUSY` if another job is active) |
 | `GET` | `/api/v1/locales` | Return configured/active BCP-47 locale and supported locales (`en-US`, `zh-CN`, `zh-TW`, `ja-JP`) |
-| `GET` | `/api/v1/doctor` | Execute read-only system diagnostics (honors `?lang=` and `Accept-Language`) |
+| `GET` | `/api/v1/doctor` | Execute read-only system diagnostics including VPN/TUN/Clash conflict detection (`vpn-conflict`; honors `?lang=` and `Accept-Language`) |
+| `POST` | `/api/v1/diagnostics/domain` | Run end-to-end single-domain diagnostics (5s DNS cascade with cached-upstream fallback, DNS `HTTPS`(65) ECH inspection `echSupported`, TCP check, and 5-strategy SNI probe) |
+| `GET` | `/api/v1/diagnostics/history` | Query persisted 200-point probe/apply/speedtest/health history ring (`?limit=`) |
+| `POST` | `/api/v1/alerts/test` | Send a live SSRF-guarded test notification to the configured headless alert provider (`webhook`, `telegram`, `gotify`, `bark`) |
 | `GET` | `/api/v1/logs` | Query structured log ring buffer (`?level=&minLevel=&component=&q=&limit=&sinceSeq=`, limit up to 2000) |
 | `DELETE` | `/api/v1/logs` | Clear the in-memory structured log ring buffer (`{"cleared": true}`, audited) |
 | `GET` | `/api/v1/logs/download` | Download the active or rotated daemon log file (`?file=core.log` or `core.log.1..20`, `text/plain`, bounded to 16 MiB) |

@@ -263,6 +263,43 @@ func entryKey(e v1.HostsEntry) string {
 	return strings.ToLower(e.Domain) + "|" + fam
 }
 
+// ExpandDualStackLoopback expands loopback hosts entries so every exact domain mapped to a
+// loopback IP emits both loopbackIP and ::1 (deduplicated per domain+family, skipping wildcards).
+func ExpandDualStackLoopback(entries []v1.HostsEntry, loopbackIP string) []v1.HostsEntry {
+	lb := strings.TrimSpace(loopbackIP)
+	if lb == "" {
+		lb = "127.0.0.1"
+	}
+	seen := make(map[string]bool, len(entries)*2)
+	out := make([]v1.HostsEntry, 0, len(entries)*2)
+	add := func(e v1.HostsEntry) {
+		dom := strings.ToLower(strings.TrimSpace(e.Domain))
+		if dom == "" || catalog.IsWildcardDomain(dom) {
+			return
+		}
+		k := entryKey(e)
+		if seen[k] {
+			return
+		}
+		seen[k] = true
+		out = append(out, e)
+	}
+	for _, e := range entries {
+		dom := strings.ToLower(strings.TrimSpace(e.Domain))
+		if dom == "" || catalog.IsWildcardDomain(dom) {
+			continue
+		}
+		ip := net.ParseIP(strings.TrimSpace(e.IP))
+		if ip == nil || !ip.IsLoopback() {
+			add(e)
+			continue
+		}
+		add(v1.HostsEntry{Domain: e.Domain, IP: lb, RuleID: e.RuleID})
+		add(v1.HostsEntry{Domain: e.Domain, IP: "::1", RuleID: e.RuleID})
+	}
+	return out
+}
+
 func splitLines(s string) []string {
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	s = strings.ReplaceAll(s, "\r", "\n")

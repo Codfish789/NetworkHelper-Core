@@ -97,7 +97,7 @@ func (d *Daemon) computeApplyPlanWithOptions(ctx context.Context, req v1.ProbeJo
 		freshEntries = entriesForResultsByRuleMode(results, ruleByID, cfg)
 	}
 	if len(sniOnlyRules) > 0 {
-		freshEntries = appendUniqueHostsEntries(freshEntries, loopbackEntriesForRules(sniOnlyRules, cfg.Hosts.LoopbackIP))
+		freshEntries = appendUniqueHostsEntries(freshEntries, loopbackEntriesForRulesWithConfig(sniOnlyRules, cfg.Hosts))
 	}
 
 	if len(probeRules) > 0 && len(sniOnlyRules) == 0 && len(freshEntries) == 0 && !anyResultHasSelections(results) {
@@ -414,7 +414,7 @@ func (d *Daemon) commitEvaluatedResults(
 				}
 			}
 			if len(sniOnly) > 0 {
-				entries = appendUniqueHostsEntries(entries, loopbackEntriesForRules(sniOnly, cfg.Hosts.LoopbackIP))
+				entries = appendUniqueHostsEntries(entries, loopbackEntriesForRulesWithConfig(sniOnly, cfg.Hosts))
 			}
 			liveHosts := d.hostsMgr.Inspect(cfg.Hosts)
 			if len(results) > 0 && len(entries) == 0 && !anyResultHasSelections(results) && len(liveHosts.Entries) > 0 {
@@ -422,7 +422,7 @@ func (d *Daemon) commitEvaluatedResults(
 			}
 		} else {
 			selectedRules := filterRules(allRules, nil)
-			entries = loopbackEntriesForRules(selectedRules, cfg.Hosts.LoopbackIP)
+			entries = loopbackEntriesForRulesWithConfig(selectedRules, cfg.Hosts)
 		}
 
 		onHostsCommitted := func() {
@@ -509,6 +509,9 @@ func (d *Daemon) commitEntries(
 	}
 
 	d.setRestoreOnStartup(false)
+	if d.history != nil {
+		d.history.Add(historyPointFromResults("apply", results, len(entries)))
+	}
 	if err := d.persistState(ctx, true, true, entries); err != nil {
 		outcome.StateUpdated = false
 		outcome.StateError = err.Error()
@@ -826,12 +829,24 @@ func entriesForResultsByRuleMode(results []v1.RuleProbeResult, ruleByID map[stri
 	for _, r := range results {
 		rule := ruleByID[r.RuleID]
 		if effectiveRuleMode(rule, cfg) == "combined" {
-			out = appendUniqueHostsEntries(out, loopbackEntriesFromResults([]v1.RuleProbeResult{r}, cfg.Hosts.LoopbackIP))
+			lbEntries := loopbackEntriesFromResults([]v1.RuleProbeResult{r}, cfg.Hosts.LoopbackIP)
+			if cfg.Hosts.Mode == "loopback" && cfg.Hosts.DualStackLoopback {
+				lbEntries = hosts.ExpandDualStackLoopback(lbEntries, cfg.Hosts.LoopbackIP)
+			}
+			out = appendUniqueHostsEntries(out, lbEntries)
 		} else {
 			out = appendUniqueHostsEntries(out, entriesFromResults([]v1.RuleProbeResult{r}))
 		}
 	}
 	return out
+}
+
+func loopbackEntriesForRulesWithConfig(selected []v1.Rule, hCfg v1.HostsConfig) []v1.HostsEntry {
+	entries := loopbackEntriesForRules(selected, hCfg.LoopbackIP)
+	if hCfg.Mode == "loopback" && hCfg.DualStackLoopback {
+		return hosts.ExpandDualStackLoopback(entries, hCfg.LoopbackIP)
+	}
+	return entries
 }
 
 func appendUniqueHostsEntries(dst, extra []v1.HostsEntry) []v1.HostsEntry {

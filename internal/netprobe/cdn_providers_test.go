@@ -48,8 +48,8 @@ func TestCloudflarePoolMultiProviderStatusAndCandidates(t *testing.T) {
 	}
 
 	st := pool.Status(cfg)
-	if len(st.Providers) != 6 {
-		t.Fatalf("expected 6 CDN providers, got %d", len(st.Providers))
+	if len(st.Providers) != 8 {
+		t.Fatalf("expected 8 CDN providers, got %d", len(st.Providers))
 	}
 	wantOrder := []string{
 		CDNProviderCloudflare,
@@ -58,6 +58,8 @@ func TestCloudflarePoolMultiProviderStatusAndCandidates(t *testing.T) {
 		CDNProviderAkamai,
 		CDNProviderGcore,
 		CDNProviderBunny,
+		CDNProviderGoogleGFE,
+		CDNProviderAzureFrontDoor,
 	}
 	for i, wantID := range wantOrder {
 		if st.Providers[i].ID != wantID {

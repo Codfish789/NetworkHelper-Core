@@ -432,6 +432,20 @@ func (c *Client) ProxySNICache(ctx context.Context) (ProxySNICacheResponse, erro
 	return out, err
 }
 
+func (c *Client) ProxyStats(ctx context.Context, limit int) (ProxyDomainStatsResponse, error) {
+	path := "/api/v1/proxy/stats"
+	if limit > 0 {
+		path += "?limit=" + strconv.Itoa(limit)
+	}
+	var out ProxyDomainStatsResponse
+	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
+	return out, err
+}
+
+func (c *Client) ResetProxyStats(ctx context.Context) error {
+	return c.doJSON(ctx, http.MethodDelete, "/api/v1/proxy/stats", nil, nil)
+}
+
 func (c *Client) ProxyStart(ctx context.Context) (ProxyStatus, error) {
 	var out ProxyStatus
 	err := c.doJSON(ctx, http.MethodPost, "/api/v1/proxy/start", map[string]any{}, &out)
@@ -458,6 +472,12 @@ func (c *Client) CAStatus(ctx context.Context) (CAStatus, error) {
 
 func (c *Client) DownloadCACert(ctx context.Context) ([]byte, error) {
 	return c.doRaw(ctx, http.MethodGet, "/api/v1/ca/cert", "application/x-pem-file", 1<<20)
+}
+
+func (c *Client) CAFirefoxPolicy(ctx context.Context) (FirefoxPolicyResponse, error) {
+	var out FirefoxPolicyResponse
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/ca/firefox-policy", nil, &out)
+	return out, err
 }
 
 func (c *Client) ResolveDNS(ctx context.Context, domain string, fresh bool) (DNSResolveResponse, error) {
@@ -688,6 +708,22 @@ func (c *Client) DoctorWithLang(ctx context.Context, lang string) (DoctorReport,
 func (c *Client) DiagnoseDomain(ctx context.Context, req DomainDiagnoseRequest) (DomainDiagnoseReport, error) {
 	var out DomainDiagnoseReport
 	err := c.doJSON(ctx, http.MethodPost, "/api/v1/diagnostics/domain", req, &out)
+	return out, err
+}
+
+func (c *Client) DiagnosticsHistory(ctx context.Context, limit int) (DiagnosticsHistoryResponse, error) {
+	path := "/api/v1/diagnostics/history"
+	if limit > 0 {
+		path += "?limit=" + strconv.Itoa(limit)
+	}
+	var out DiagnosticsHistoryResponse
+	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
+	return out, err
+}
+
+func (c *Client) TestAlerts(ctx context.Context) (AlertTestResponse, error) {
+	var out AlertTestResponse
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/alerts/test", map[string]any{}, &out)
 	return out, err
 }
 
