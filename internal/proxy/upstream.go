@@ -289,9 +289,8 @@ func (s *Server) dialECHHandshakeWithRetry(
 		retryCfg := append([]byte(nil), echRej.RetryConfigList...)
 		s.updateECHConfig(domain, retryCfg, echRetryCacheTTL)
 
-		var d net.Dialer
 		dialCtx, dCancel := context.WithTimeout(ctx, upstreamTLSHandshakeTimeout)
-		retryRaw, derr := d.DialContext(dialCtx, "tcp", net.JoinHostPort(upIP, strconv.Itoa(port)))
+		retryRaw, derr := netguard.DialOutboundContext(dialCtx, s.OutboundInterface(), upstreamTLSHandshakeTimeout, "tcp", net.JoinHostPort(upIP, strconv.Itoa(port)))
 		dCancel()
 		if derr != nil {
 			return nil, fmt.Errorf("ech_rejected (retry TCP dial failed: %v): %w", derr, err)
@@ -495,8 +494,7 @@ func (s *Server) raceDialUpstreamIPs(ctx context.Context, domain string, port in
 		wg.Add(1)
 		go func(ip string) {
 			defer wg.Done()
-			var d net.Dialer
-			c, derr := d.DialContext(dialCtx, "tcp", net.JoinHostPort(ip, strconv.Itoa(port)))
+			c, derr := netguard.DialOutboundContext(dialCtx, s.OutboundInterface(), 10*time.Second, "tcp", net.JoinHostPort(ip, strconv.Itoa(port)))
 			ch <- dialRes{conn: c, ip: ip, err: derr}
 		}(targetIP)
 	}

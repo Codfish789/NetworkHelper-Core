@@ -84,34 +84,36 @@ type Daemon struct {
 	history     *HistoryRing
 	alerts      *AlertManager
 
-	configPatchMu           sync.Mutex
-	proxyOpMu               sync.Mutex
-	stateSaveMu             sync.Mutex
-	startupMu               sync.Mutex
-	startupCancel           context.CancelFunc
-	startupDone             chan struct{}
-	startupNudge            chan struct{}
-	startupActive           bool
-	caCacheMu               sync.Mutex
-	caCacheKey              string
-	caCacheVal              v1.CAStatus
-	caCacheAt               time.Time
-	fullProbeSem            chan struct{}
-	icmpSem                 chan struct{}
-	snapMu                  sync.RWMutex
-	secretConfigured        bool
-	dnsCascade              *resolver.Cascade
-	directIPCascade         *resolver.Cascade
-	dnsCacheHitsAcc         int64
-	dnsCacheMissesAcc       int64
-	restoreNetguardFallback func()
-	restoreNetguardLoopback func()
-	limiter                 *netprobe.Limiter
-	lastResults             []v1.RuleProbeResult
-	activeEntries           []v1.HostsEntry
-	optimizedUpstreams      map[string][]string
-	lastAppliedAt           time.Time
-	restoreOnStartup        bool
+	configPatchMu                sync.Mutex
+	proxyOpMu                    sync.Mutex
+	stateSaveMu                  sync.Mutex
+	startupMu                    sync.Mutex
+	startupCancel                context.CancelFunc
+	startupDone                  chan struct{}
+	startupNudge                 chan struct{}
+	startupActive                bool
+	caCacheMu                    sync.Mutex
+	caCacheKey                   string
+	caCacheVal                   v1.CAStatus
+	caCacheAt                    time.Time
+	fullProbeSem                 chan struct{}
+	icmpSem                      chan struct{}
+	snapMu                       sync.RWMutex
+	secretConfigured             bool
+	dnsCascade                   *resolver.Cascade
+	directIPCascade              *resolver.Cascade
+	dnsCacheHitsAcc              int64
+	dnsCacheMissesAcc            int64
+	restoreNetguardFallback      func()
+	restoreNetguardLoopback      func()
+	restoreNetguardOutboundIface func()
+	restoreNetguardBindWarn      func()
+	limiter                      *netprobe.Limiter
+	lastResults                  []v1.RuleProbeResult
+	activeEntries                []v1.HostsEntry
+	optimizedUpstreams           map[string][]string
+	lastAppliedAt                time.Time
+	restoreOnStartup             bool
 
 	// Injectable hooks for deterministic unit tests (nil/zero in production).
 	redirectStatusFn             func(context.Context, v1.Config) v1.RedirectStatus
@@ -236,7 +238,8 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 	d.jobs.SetLogs(logs)
 
 	d.proxySrv = proxy.NewServer(proxy.ServerOptions{
-		UpstreamResolver: d,
+		UpstreamResolver:  d,
+		OutboundInterface: initCfg.OutboundInterface,
 		ECHLookup: func(ctx context.Context, domain string) ([]byte, error) {
 			if cas := d.currentResolver(); cas != nil {
 				return cas.LookupECHConfig(ctx, domain)
@@ -316,6 +319,13 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 		return out, nil
 	})
 	d.restoreNetguardLoopback = netguard.SetManagedLoopbackHostChecker(d.isManagedLoopbackHost)
+	d.restoreNetguardBindWarn = netguard.SetInterfaceBindWarningHandler(func(iface, msg string) {
+		d.logs.Warn("netguard", msg, map[string]any{"outboundInterface": iface})
+	})
+	d.restoreNetguardOutboundIface = netguard.SetDefaultOutboundInterface(initCfg.OutboundInterface)
+	if initCfg.OutboundInterface != "" {
+		d.warnIfOutboundInterfaceUnavailable(initCfg.OutboundInterface)
+	}
 
 	cfg, _ := cfgStore.Snapshot()
 	// Crash recovery: if a prior crash left sysdns_backup.json on disk while local DNS or
@@ -494,6 +504,12 @@ func (d *Daemon) Close(ctx context.Context) error {
 			_ = d.proxySrv.Stop()
 		}
 	}
+	if d.restoreNetguardOutboundIface != nil {
+		d.restoreNetguardOutboundIface()
+	}
+	if d.restoreNetguardBindWarn != nil {
+		d.restoreNetguardBindWarn()
+	}
 	if d.restoreNetguardLoopback != nil {
 		d.restoreNetguardLoopback()
 	}
@@ -521,6 +537,61 @@ func (d *Daemon) isSecretConfigured() bool {
 	d.snapMu.RLock()
 	defer d.snapMu.RUnlock()
 	return d.secretConfigured
+}
+
+// NetworkInterfaces enumerates eligible non-loopback host network interfaces along with the
+// currently configured outboundInterface.
+func (d *Daemon) NetworkInterfaces() v1.NetworkInterfacesResponse {
+	cfg, _ := d.cfgStore.Snapshot()
+	ifaces, err := netguard.ListNetworkInterfaces()
+	if err != nil {
+		d.logs.Warn("netguard", fmt.Sprintf("Failed to enumerate network interfaces: %v", err), map[string]any{"error": err.Error()})
+		ifaces = []v1.NetworkInterfaceInfo{}
+	}
+	if ifaces == nil {
+		ifaces = []v1.NetworkInterfaceInfo{}
+	}
+	return v1.NetworkInterfacesResponse{
+		Interfaces: ifaces,
+		Configured: cfg.OutboundInterface,
+	}
+}
+
+func (d *Daemon) warnIfOutboundInterfaceUnavailable(ifaceName string) {
+	name := strings.TrimSpace(ifaceName)
+	if name == "" {
+		return
+	}
+	iface, err := net.InterfaceByName(name)
+	if err != nil {
+		d.logs.Warn("netguard", fmt.Sprintf("Configured outboundInterface %q is currently not present; outbound dials will fail until it is available", name), map[string]any{
+			"outboundInterface": name,
+			"error":             err.Error(),
+		})
+		return
+	}
+	if iface.Flags&net.FlagUp == 0 {
+		d.logs.Warn("netguard", fmt.Sprintf("Configured outboundInterface %q is currently down", name), map[string]any{
+			"outboundInterface": name,
+			"index":             iface.Index,
+		})
+	}
+}
+
+func (d *Daemon) applyOutboundInterface(iface string) {
+	d.snapMu.Lock()
+	if d.restoreNetguardOutboundIface != nil {
+		d.restoreNetguardOutboundIface()
+	}
+	d.restoreNetguardOutboundIface = netguard.SetDefaultOutboundInterface(iface)
+	d.snapMu.Unlock()
+	if d.proxySrv != nil {
+		d.proxySrv.SetOutboundInterface(iface)
+		d.proxySrv.CloseIdleUpstreams()
+	}
+	if strings.TrimSpace(iface) != "" {
+		d.warnIfOutboundInterfaceUnavailable(iface)
+	}
 }
 
 // ConfigResponse returns the current versioned configuration with runtime secret status populated
@@ -1293,7 +1364,8 @@ func cloneUpstreamsMap(in map[string][]string) map[string][]string {
 }
 
 func dnsConfigChanged(a, b v1.Config) bool {
-	if a.FallbackToSystem != b.FallbackToSystem ||
+	if a.OutboundInterface != b.OutboundInterface ||
+		a.FallbackToSystem != b.FallbackToSystem ||
 		a.Probe.PreferFamily != b.Probe.PreferFamily ||
 		a.Probe.ResolveConcurrency != b.Probe.ResolveConcurrency ||
 		a.Probe.ResolveTimeoutMs != b.Probe.ResolveTimeoutMs ||
@@ -1317,19 +1389,21 @@ func dnsConfigChanged(a, b v1.Config) bool {
 
 func (d *Daemon) buildDNSResolvers(cfg v1.Config) (*resolver.Cascade, *resolver.Cascade) {
 	cas := resolver.NewCascade(resolver.Options{
-		Resolvers:        cfg.Resolvers,
-		FallbackToSystem: cfg.FallbackToSystem,
-		PreferFamily:     cfg.Probe.PreferFamily,
-		Concurrency:      cfg.Probe.ResolveConcurrency,
-		NodeTimeout:      time.Duration(cfg.Probe.ResolveTimeoutMs) * time.Millisecond,
-		EarlyExit:        time.Duration(cfg.Probe.ResolveEarlyExitMs) * time.Millisecond,
+		Resolvers:         cfg.Resolvers,
+		FallbackToSystem:  cfg.FallbackToSystem,
+		PreferFamily:      cfg.Probe.PreferFamily,
+		Concurrency:       cfg.Probe.ResolveConcurrency,
+		NodeTimeout:       time.Duration(cfg.Probe.ResolveTimeoutMs) * time.Millisecond,
+		EarlyExit:         time.Duration(cfg.Probe.ResolveEarlyExitMs) * time.Millisecond,
+		OutboundInterface: cfg.OutboundInterface,
 	})
 	directCas := resolver.NewCascade(resolver.Options{
-		Resolvers:        directIPResolversFromConfig(cfg.Resolvers),
-		FallbackToSystem: false,
-		Concurrency:      6,
-		NodeTimeout:      2500 * time.Millisecond,
-		EarlyExit:        800 * time.Millisecond,
+		Resolvers:         directIPResolversFromConfig(cfg.Resolvers),
+		FallbackToSystem:  false,
+		Concurrency:       6,
+		NodeTimeout:       2500 * time.Millisecond,
+		EarlyExit:         800 * time.Millisecond,
+		OutboundInterface: cfg.OutboundInterface,
 	})
 	return cas, directCas
 }
@@ -1631,6 +1705,9 @@ func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v
 		before = config.Clone(*c)
 		if req.Language != nil {
 			c.Language = *req.Language
+		}
+		if req.OutboundInterface != nil {
+			c.OutboundInterface = *req.OutboundInterface
 		}
 		if req.HostsMode != nil {
 			mode := strings.ToLower(strings.TrimSpace(*req.HostsMode))
@@ -2043,6 +2120,9 @@ func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v
 	}
 
 	d.reconcileRuntimeSnapshot(before, updated)
+	if before.OutboundInterface != updated.OutboundInterface {
+		d.applyOutboundInterface(updated.OutboundInterface)
+	}
 	d.planner.InvalidateAll()
 	var changedCDNProviders []string
 	cdnCheckSet := make(map[string]bool)
@@ -2080,6 +2160,9 @@ func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v
 						})
 					}
 					d.reconcileRuntimeSnapshot(updated, before)
+					if before.OutboundInterface != updated.OutboundInterface {
+						d.applyOutboundInterface(before.OutboundInterface)
+					}
 					d.SyncProxyAllowlist()
 					d.auditLog.Record("config.patch", "api", "error", fmt.Sprintf("proxy auto-start failed: %v", perr), nil)
 					return v1.ConfigResponse{}, v1.NewAPIError(v1.ErrCodeProxyNotReady, fmt.Sprintf("failed to start SNI Proxy for SNI Guard: %v", perr), false, nil)
@@ -2100,6 +2183,9 @@ func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v
 					})
 				}
 				d.reconcileRuntimeSnapshot(updated, before)
+				if before.OutboundInterface != updated.OutboundInterface {
+					d.applyOutboundInterface(before.OutboundInterface)
+				}
 				if !d.proxySrv.Status().Running {
 					if rerr := d.StartProxy(); rerr != nil {
 						d.logs.Error("proxy", fmt.Sprintf("Failed to restore previous SNI Proxy listener after rollback: %v", rerr), map[string]any{

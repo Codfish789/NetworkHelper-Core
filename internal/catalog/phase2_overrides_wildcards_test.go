@@ -14,6 +14,11 @@ func TestWildcardDomainValidationAndMatching(t *testing.T) {
 		"*.githubusercontent.com",
 		"*.fastly.steamstatic.com",
 		"*.sub.example.org",
+		"a.*.example.com",
+		"cdn-*.example.com",
+		"s*.steamstatic.com",
+		"img-*-v2.cdn.example.net",
+		`re:^cdn-[0-9]+\.example\.com$`,
 	}
 	for _, d := range valid {
 		if err := ValidateDomain(d); err != nil {
@@ -25,12 +30,15 @@ func TestWildcardDomainValidationAndMatching(t *testing.T) {
 		"*",
 		"*.",
 		"*.com",
-		"a.*.example.com",
+		"cdn-*.com",
+		"a.*.com",
 		"**.example.com",
 		"*.localhost",
 		"*.local",
 		"*.1.2.3.4",
 		"127.0.0.1",
+		"re:.*",
+		"re:.+",
 	}
 	for _, d := range invalid {
 		if err := ValidateDomain(d); err == nil {

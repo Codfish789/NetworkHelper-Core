@@ -414,6 +414,12 @@ func (c *Client) PatchConfig(ctx context.Context, req ConfigPatchRequest) (Confi
 	return out, err
 }
 
+func (c *Client) ListNetworkInterfaces(ctx context.Context) (NetworkInterfacesResponse, error) {
+	var out NetworkInterfacesResponse
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/network/interfaces", nil, &out)
+	return out, err
+}
+
 func (c *Client) ProxyStatus(ctx context.Context) (ProxyStatus, error) {
 	var out ProxyStatus
 	err := c.doJSON(ctx, http.MethodGet, "/api/v1/proxy/status", nil, &out)

@@ -191,7 +191,7 @@ func (m *AlertManager) Notify(event, dedupeKey, title, message string, details m
 		}()
 		ctx, cancel := context.WithTimeout(m.ctx, alertDeliveryTimeout)
 		defer cancel()
-		statusCode, err := m.deliver(ctx, cfg, event, scrubbedTitle, scrubbedMsg, scrubbedDetails)
+		statusCode, err := m.deliver(ctx, cfg, fullCfg.OutboundInterface, event, scrubbedTitle, scrubbedMsg, scrubbedDetails)
 		m.recordDelivery(cfg.Provider, event, statusCode, err)
 	}()
 }
@@ -213,6 +213,7 @@ func (m *AlertManager) SendTest(ctx context.Context) v1.AlertTestResponse {
 	statusCode, err := m.deliver(
 		runCtx,
 		cfg,
+		fullCfg.OutboundInterface,
 		"test",
 		"NetworkHelper-Core Alert Test",
 		fmt.Sprintf("Test notification from NetworkHelper-Core %s", buildinfo.Version),
@@ -288,6 +289,7 @@ func (m *AlertManager) recordDelivery(provider, event string, statusCode int, er
 func (m *AlertManager) deliver(
 	ctx context.Context,
 	cfg v1.AlertsConfig,
+	outboundIface string,
 	event, title, message string,
 	details map[string]any,
 ) (int, error) {
@@ -401,7 +403,10 @@ func (m *AlertManager) deliver(
 
 	// Enforce netguard SSRF dial guard: loopback targets allow loopback only with zero redirects;
 	// non-loopback targets enforce strict public-only HTTPS policy with zero redirects.
-	policy := netguard.Policy{AllowLoopback: isLoopbackTarget}
+	policy := netguard.Policy{
+		AllowLoopback:     isLoopbackTarget,
+		OutboundInterface: outboundIface,
+	}
 	client := policy.NewSafeHTTPClient(alertDeliveryTimeout, 0, isLoopbackTarget)
 	defer client.CloseIdleConnections()
 

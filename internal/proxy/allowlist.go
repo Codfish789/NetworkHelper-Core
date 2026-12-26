@@ -15,8 +15,10 @@ type AllowlistRule struct {
 type compiledRule struct {
 	exact           map[string]bool
 	wildcards       []string // stored as ".example.com"
+	patterns        []*netguard.CompiledPattern
 	excludeExact    map[string]bool
 	excludeWildcard []string // stored as ".example.com"
+	excludePatterns []*netguard.CompiledPattern
 }
 
 func (r compiledRule) matches(host string) bool {
@@ -28,6 +30,11 @@ func (r compiledRule) matches(host string) bool {
 			return false
 		}
 	}
+	for _, pat := range r.excludePatterns {
+		if pat.MatchNormalizedHost(host) {
+			return false
+		}
+	}
 	if r.exact[host] {
 		return true
 	}
@@ -36,16 +43,24 @@ func (r compiledRule) matches(host string) bool {
 			return true
 		}
 	}
+	for _, pat := range r.patterns {
+		if pat.MatchNormalizedHost(host) {
+			return true
+		}
+	}
 	return false
 }
 
-// Allowlist implements fail-closed MITM/passthrough domain matching with wildcard and exclusion support.
+// Allowlist implements fail-closed MITM/passthrough domain matching with exact, prefix wildcard,
+// mid-wildcard glob, linear-time RE2 regex, and exclusion support.
 type Allowlist struct {
 	allowAll        bool
 	exact           map[string]bool
 	wildcards       []string // stored as ".example.com"
+	patterns        []*netguard.CompiledPattern
 	excludeExact    map[string]bool
 	excludeWildcard []string // stored as ".example.com"
+	excludePatterns []*netguard.CompiledPattern
 	rules           []compiledRule
 	ruleDomainCount int
 }
@@ -63,8 +78,8 @@ func NewAllowlistWithExcludes(allowAll bool, entries, excludes []string) *Allowl
 		exact:        make(map[string]bool, len(entries)),
 		excludeExact: make(map[string]bool, len(excludes)),
 	}
-	addPatterns(entries, al.exact, &al.wildcards)
-	addPatterns(excludes, al.excludeExact, &al.excludeWildcard)
+	addPatterns(entries, al.exact, &al.wildcards, &al.patterns)
+	addPatterns(excludes, al.excludeExact, &al.excludeWildcard, &al.excludePatterns)
 	return al
 }
 
@@ -77,9 +92,9 @@ func NewAllowlistFromRules(allowAll bool, explicitEntries []string, rules []Allo
 			exact:        make(map[string]bool, len(rawRule.Domains)),
 			excludeExact: make(map[string]bool, len(rawRule.ExcludeDomains)),
 		}
-		addPatterns(rawRule.Domains, cr.exact, &cr.wildcards)
-		addPatterns(rawRule.ExcludeDomains, cr.excludeExact, &cr.excludeWildcard)
-		domCnt := len(cr.exact) + len(cr.wildcards)
+		addPatterns(rawRule.Domains, cr.exact, &cr.wildcards, &cr.patterns)
+		addPatterns(rawRule.ExcludeDomains, cr.excludeExact, &cr.excludeWildcard, &cr.excludePatterns)
+		domCnt := len(cr.exact) + len(cr.wildcards) + len(cr.patterns)
 		if domCnt == 0 {
 			continue
 		}
@@ -89,27 +104,27 @@ func NewAllowlistFromRules(allowAll bool, explicitEntries []string, rules []Allo
 	return al
 }
 
-func addPatterns(entries []string, exact map[string]bool, wildcards *[]string) {
+func addPatterns(entries []string, exact map[string]bool, wildcards *[]string, patterns *[]*netguard.CompiledPattern) {
 	seenWild := make(map[string]bool)
+	seenPat := make(map[string]bool)
 	for _, raw := range entries {
-		d := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(raw)), ".")
-		if d == "" || d == "*" {
+		cp, err := netguard.CompileRuleDomainPattern(raw)
+		if err != nil {
 			continue
 		}
-		if strings.HasPrefix(d, "*.") {
-			if strings.Count(d, "*") != 1 {
-				continue
+		switch cp.Kind {
+		case netguard.PatternExact:
+			exact[cp.Canonical] = true
+		case netguard.PatternPrefixWildcard:
+			if !seenWild[cp.Suffix] {
+				seenWild[cp.Suffix] = true
+				*wildcards = append(*wildcards, cp.Suffix)
 			}
-			base := d[2:]
-			if netguard.IsValidDNSName(base) {
-				suffix := d[1:] // ".example.com"
-				if !seenWild[suffix] {
-					seenWild[suffix] = true
-					*wildcards = append(*wildcards, suffix)
-				}
+		case netguard.PatternGlob, netguard.PatternRegex:
+			if !seenPat[cp.Canonical] {
+				seenPat[cp.Canonical] = true
+				*patterns = append(*patterns, cp)
 			}
-		} else if netguard.IsValidDNSName(d) {
-			exact[d] = true
 		}
 	}
 }
@@ -119,7 +134,7 @@ func (a *Allowlist) Count() int {
 	if a == nil {
 		return 0
 	}
-	return len(a.exact) + len(a.wildcards) + a.ruleDomainCount
+	return len(a.exact) + len(a.wildcards) + len(a.patterns) + a.ruleDomainCount
 }
 
 // Allowed returns true if host is a valid concrete DNS hostname permitted by the allowlist
@@ -142,6 +157,11 @@ func (a *Allowlist) Allowed(host string) bool {
 			return false
 		}
 	}
+	for _, pat := range a.excludePatterns {
+		if pat.MatchNormalizedHost(host) {
+			return false
+		}
+	}
 	if a.allowAll {
 		return true
 	}
@@ -150,6 +170,11 @@ func (a *Allowlist) Allowed(host string) bool {
 	}
 	for _, suffix := range a.wildcards {
 		if strings.HasSuffix(host, suffix) && len(host) > len(suffix) {
+			return true
+		}
+	}
+	for _, pat := range a.patterns {
+		if pat.MatchNormalizedHost(host) {
 			return true
 		}
 	}

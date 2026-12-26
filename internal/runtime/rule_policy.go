@@ -6,24 +6,38 @@ import (
 
 	"github.com/Codfish789/NetworkHelper-Core/internal/catalog"
 	"github.com/Codfish789/NetworkHelper-Core/internal/config"
+	"github.com/Codfish789/NetworkHelper-Core/internal/netguard"
 	"github.com/Codfish789/NetworkHelper-Core/internal/netprobe"
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
 )
 
+func patternMatchRank(kind netguard.PatternKind) int {
+	switch kind {
+	case netguard.PatternExact:
+		return 3
+	case netguard.PatternGlob:
+		return 2
+	case netguard.PatternPrefixWildcard:
+		return 1
+	default: // PatternRegex
+		return 0
+	}
+}
+
 // findMatchingRule finds the best matching enabled rule for domain, honoring ExcludeDomains.
-// Exact matches take precedence over wildcard matches; among wildcards, longer (more specific)
-// suffixes win; ties break by rule slice order.
+// Precedence: exact domain > mid-wildcard glob > prefix wildcard (*.example.com) > RE2 regex;
+// ties within the same kind break by longer pattern length, then rule slice order.
 func findMatchingRule(rules []v1.Rule, domain string) (v1.Rule, string, bool) {
 	dom := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
 	if dom == "" {
 		return v1.Rule{}, "", false
 	}
 	var (
-		bestRule  v1.Rule
-		bestPat   string
-		bestExact bool
-		bestLen   int
-		found     bool
+		bestRule v1.Rule
+		bestPat  string
+		bestRank int
+		bestLen  int
+		found    bool
 	)
 	for _, r := range rules {
 		if !r.Enabled {
@@ -33,16 +47,16 @@ func findMatchingRule(rules []v1.Rule, domain string) (v1.Rule, string, bool) {
 			continue
 		}
 		for _, rawPat := range r.Domains {
-			pat := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(rawPat)), ".")
-			if !catalog.MatchDomainPattern(dom, pat) {
+			cp, err := netguard.CompileRuleDomainPattern(rawPat)
+			if err != nil || !cp.Match(dom) {
 				continue
 			}
-			isExact := !catalog.IsWildcardDomain(pat)
-			patLen := len(pat)
-			if !found || (isExact && !bestExact) || (isExact == bestExact && patLen > bestLen) {
+			rank := patternMatchRank(cp.Kind)
+			patLen := len(cp.Canonical)
+			if !found || rank > bestRank || (rank == bestRank && patLen > bestLen) {
 				bestRule = r
-				bestPat = pat
-				bestExact = isExact
+				bestPat = cp.Canonical
+				bestRank = rank
 				bestLen = patLen
 				found = true
 			}
@@ -178,11 +192,18 @@ func anyEntriesAreLoopback(entries []v1.HostsEntry) bool {
 }
 
 // probeHostnameForPattern returns a concrete DNS hostname to use for TLS/HTTP verification of pat.
-// Exact domains are returned as-is; wildcards ("*.example.com") prefer a matching entry from
-// resolveDomains if present, falling back to "www.<base>".
+//   - Exact domains are returned as-is.
+//   - Prefix wildcards ("*.example.com") prefer a matching entry in resolveDomains, else "www.<base>".
+//   - Mid-wildcard globs ("cdn-*.example.com") prefer a matching entry in resolveDomains, then any
+//     valid resolveDomain, then a deterministic concrete label sample (or concrete suffix).
+//   - RE2 regex patterns ("re:...") prefer a matching entry in resolveDomains, then the first valid
+//     resolveDomain, or "" when no concrete probe hostname is available.
 func probeHostnameForPattern(pat string, resolveDomains []string) string {
-	norm := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(pat)), ".")
-	if !catalog.IsWildcardDomain(norm) {
+	norm := netguard.NormalizeRuleDomainPattern(pat)
+	if norm == "" {
+		return ""
+	}
+	if netguard.IsStaticExactDomain(norm) {
 		return norm
 	}
 	for _, rd := range resolveDomains {
@@ -191,5 +212,26 @@ func probeHostnameForPattern(pat string, resolveDomains []string) string {
 			return clean
 		}
 	}
-	return "www." + norm[2:]
+	if strings.HasPrefix(norm, "*.") && strings.Count(norm, "*") == 1 {
+		return "www." + norm[2:]
+	}
+	for _, rd := range resolveDomains {
+		clean := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(rd)), ".")
+		if netguard.IsStaticExactDomain(clean) {
+			return clean
+		}
+	}
+	if strings.HasPrefix(norm, "re:") {
+		return ""
+	}
+	sample := norm
+	if strings.HasPrefix(sample, "*.") {
+		sample = "www." + strings.ReplaceAll(sample[2:], "*", "1")
+	} else {
+		sample = strings.ReplaceAll(sample, "*", "1")
+	}
+	if netguard.IsStaticExactDomain(sample) {
+		return sample
+	}
+	return netguard.GlobConcreteSuffix(norm)
 }

@@ -84,6 +84,7 @@ components:
         enabled: { type: boolean }
         domains:
           type: array
+          description: Exact hostnames, prefix wildcards (*.example.com), mid-wildcard globs (cdn-*.example.com), or linear-time RE2 regex patterns (re:<expr>, max 128 chars).
           items: { type: string }
         resolveDomains:
           type: array
@@ -105,6 +106,7 @@ components:
         customSni: { type: string }
         excludeDomains:
           type: array
+          description: Exclusion patterns (exact, prefix wildcard, mid-wildcard glob, or re:<expr>) that override matching domains.
           items: { type: string }
         note: { type: string }
         subscriptionId: { type: string }
@@ -251,6 +253,10 @@ components:
       properties:
         expectedVersion: { type: integer, format: int64 }
         language: { type: string }
+        outboundInterface:
+          type: string
+          maxLength: 64
+          description: Optional physical network interface name for outbound dials (empty string clears and uses OS default routing).
         hostsOptimize: { type: boolean }
         sniGuard: { type: boolean }
         hostsMode: { type: string, enum: [ip, direct, loopback] }
@@ -568,6 +574,28 @@ components:
         ed25519PublicKey: { type: string }
         signature: { type: string }
         allowOverwrite: { type: boolean }
+    NetworkInterfaceInfo:
+      type: object
+      required: [name, index, up, virtual]
+      properties:
+        name: { type: string }
+        index: { type: integer }
+        ipv4:
+          type: array
+          items: { type: string }
+        ipv6:
+          type: array
+          items: { type: string }
+        up: { type: boolean }
+        virtual: { type: boolean }
+    NetworkInterfacesResponse:
+      type: object
+      required: [interfaces]
+      properties:
+        interfaces:
+          type: array
+          items: { $ref: "#/components/schemas/NetworkInterfaceInfo" }
+        configured: { type: string }
     DomainDiagnoseRequest:
       type: object
       additionalProperties: false
@@ -699,6 +727,15 @@ paths:
         "400": { description: Validation failed (invalid IP, colliding provider key, or malformed setting) }
         "409": { description: Version conflict or SNI Proxy failed to bind under SNI Guard }
         "429": { description: Rate limited }
+  /api/v1/network/interfaces:
+    get:
+      summary: List non-loopback host network interfaces eligible for outbound interface binding
+      responses:
+        "200":
+          description: NetworkInterfacesResponse
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/NetworkInterfacesResponse" }
   /api/v1/rules:
     get:
       summary: List effective rules and groups

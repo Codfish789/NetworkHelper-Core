@@ -30,7 +30,7 @@ internal/runtime              Daemon facade, Job orchestrator, Preview planner,
         ├──► internal/audit                 Private JSONL privileged operational audit logger
         ├──► internal/redact                Recursive secret & credential scrubber for logs/audit/bundles
         ├──► internal/i18n                  Embedded BCP-47 localization catalogs
-        ├──► internal/netguard              Outbound HTTPS-only SSRF guard & RFC 1035 hostname validator
+        ├──► internal/netguard              Outbound HTTPS-only SSRF guard, OS physical NIC binding (SO_BINDTODEVICE/IP_BOUND_IF/IP_UNICAST_IF) & RFC 1035/glob/RE2 domain matcher
         └──► internal/config                YAML config, schema v2 migration, validation, hot-reload snapshots
                 │
                 ▼

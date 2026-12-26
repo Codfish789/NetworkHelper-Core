@@ -26,7 +26,7 @@
 
 1. **分級加密 DNS 串聯解析**：使用純 Go 實作的 RFC 1035 協定編解碼器解析候選 A/AAAA 紀錄，優先經由加密層級（RFC 8484 DoH 與 RFC 7858 DoT）查詢並配合 singleflight 去重、TTL 與 ECH（`HTTPS` Type 65）快取。選用的本機回環 DNS 轉發器（`dnsServer.listen`）支援 RFC 7766 TCP 連線複用、萬用字元、QUIC 抑制、無迴圈私網域名直通（`privateDomains` / `allowPrivateForward`），以及系統 DNS 自動接管與崩潰回滾（`autoConfigureSystemDns`，限回環 53 連接埠）。
 2. **多廠商與自訂 CDN 邊緣 IP 池**：支援偵測並展開 8 家內建 CDN 廠商（`cloudflare`、`fastly`、`cloudfront`、`akamai`、`gcore`、`bunny`、`google-gfe`、`azure-frontdoor`）以及使用者在 `probe.cdnCustomIPs`（公網 IP/CIDR）與 `probe.cdnSources`（HTTPS 來源）中自訂的 CDN 廠商 ID（`^[a-z0-9][a-z0-9-]{1,31}$`）。
-3. **多輪並行探測與單規則覆寫**：並行執行 TCP 連線、選用 ICMP、TLS-SNI 憑證／交握驗證與選用 HTTPS 下載吞吐量基準測試（每條規則支援最多 3 個網域的多網域回退測速）。規則支援細粒度覆寫（`mode`、`sniMode`、`customSni`、`preferFamily`、`tlsCheck`、`cdnProvider`、`excludeDomains` 與 `*.example.com` 萬用字元），並以真實遠端 TLS 交握 RTT 排序以避免本機 TUN 介面造成的延遲失真。
+3. **多輪並行探測、實體網卡繫結與彈性網域比對**：支援選用的 `outboundInterface` 出站實體網卡繫結（`GET /api/v1/network/interfaces`，跨平台支援 `SO_BINDTODEVICE` / `IP_BOUND_IF` / `IP_UNICAST_IF`）以與 VPN/TUN 和平共存；規則支援精確網域、`*.example.com`、中間萬用字元（`cdn-*.example.com`）與線性時間 RE2 正規表達式（`re:...`）及單規則覆寫。
 
 ### 交易式 Hosts 管理與本機反 SNI 代理（嚴格單機回環）
 

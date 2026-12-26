@@ -378,6 +378,7 @@ func (d *Daemon) DiagnoseDomain(ctx context.Context, req v1.DomainDiagnoseReques
 	defer cancel()
 
 	cfg, _ := d.cfgStore.Snapshot()
+	diagCtx = netguard.WithOutboundInterface(diagCtx, cfg.OutboundInterface)
 	rules, _, _ := d.ruleStore.Snapshot()
 	hStatus := d.hostsMgr.Inspect(cfg.Hosts)
 

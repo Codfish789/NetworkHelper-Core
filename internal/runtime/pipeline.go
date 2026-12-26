@@ -82,6 +82,7 @@ func (d *Daemon) evaluateRulesInternal(
 	}
 
 	cfg, _ := d.cfgStore.Snapshot()
+	ctx = netguard.WithOutboundInterface(ctx, cfg.OutboundInterface)
 	allRules, _, _ := d.ruleStore.Snapshot()
 	selected := filterRules(allRules, ruleIDs)
 	if len(selected) == 0 {
@@ -203,13 +204,14 @@ ruleLoop:
 
 func probeConfigDigest(cfg v1.Config) string {
 	h := sha256.New()
-	_, _ = fmt.Fprintf(h, "cfOpt=%v\nsniRescue=%v\nscore=%s,%s\nspeedURL=%s\ncfSrc=%s\n",
+	_, _ = fmt.Fprintf(h, "cfOpt=%v\nsniRescue=%v\nscore=%s,%s\nspeedURL=%s\ncfSrc=%s\noutboundIface=%s\n",
 		cfg.Probe.CloudflareOptimize,
 		cfg.Probe.SNIRescue,
 		strconv.FormatFloat(cfg.Score.LatencyWeight, 'g', -1, 64),
 		strconv.FormatFloat(cfg.Score.SpeedWeight, 'g', -1, 64),
 		strings.TrimSpace(cfg.Speed.ProbeURL),
 		strings.TrimSpace(cfg.Probe.CloudflareSource),
+		strings.TrimSpace(cfg.OutboundInterface),
 	)
 	if len(cfg.Probe.CDNSources) > 0 {
 		srcKeys := make([]string, 0, len(cfg.Probe.CDNSources))
@@ -1091,16 +1093,16 @@ func (a *domainAffinity) eligible(m v1.CandidateMetric, dom string) bool {
 	if m.Source == "static" {
 		return true
 	}
-	normDom := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(dom)), ".")
+	normDom := netguard.NormalizeRuleDomainPattern(dom)
 	if m.Source == "dns" {
 		// Never let a sibling domain's wildcard-cert DNS VIP hijack another domain
 		// in a multi-domain rule, even if the target domain had a transient DNS timeout
 		// (e.g., codeload.github.com or github.com VIP serving *.github.com returns
 		// HTTP 400 Bad Request for Host: api.github.com).
-		if catalog.IsWildcardDomain(normDom) {
-			base := normDom[2:]
+		if !netguard.IsStaticExactDomain(normDom) {
+			suffix := netguard.GlobConcreteSuffix(normDom)
 			for _, rd := range a.ipDomains[m.IP] {
-				if rd == base || catalog.MatchDomainPattern(rd, normDom) {
+				if (suffix != "" && rd == suffix) || catalog.MatchDomainPattern(rd, normDom) {
 					return true
 				}
 			}
@@ -1195,9 +1197,13 @@ func (d *Daemon) verifyTLSBatchForDomainsCustom(
 					if !affinity.eligible(*m, dom) {
 						continue
 					}
+					probeHost := probeHostnameForPattern(dom, resolveDomains)
+					if probeHost == "" {
+						continue
+					}
 					probed[j] = true
 					eligibleIdxs = append(eligibleIdxs, j)
-					eligibleHosts = append(eligibleHosts, probeHostnameForPattern(dom, resolveDomains))
+					eligibleHosts = append(eligibleHosts, probeHost)
 				}
 				if len(eligibleHosts) > 0 && ctx.Err() == nil {
 					modeForProbe := sniMode
@@ -1217,8 +1223,11 @@ func (d *Daemon) verifyTLSBatchForDomainsCustom(
 					if !affinity.eligible(*m, dom) {
 						continue
 					}
-					probed[j] = true
 					probeHost := probeHostnameForPattern(dom, resolveDomains)
+					if probeHost == "" {
+						continue
+					}
+					probed[j] = true
 					domWG.Add(1)
 					go func(dIdx int, host string) {
 						defer domWG.Done()

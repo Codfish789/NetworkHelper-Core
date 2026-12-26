@@ -106,9 +106,8 @@ func MeasureTCP(ctx context.Context, lim *Limiter, ip string, port, samples, rou
 					defer lim.Release()
 				}
 				totalAttempts.Add(1)
-				d := net.Dialer{Timeout: timeout}
 				start := time.Now()
-				conn, err := d.DialContext(ctx, "tcp", addr)
+				conn, err := netguard.DialOutboundContext(ctx, "", timeout, "tcp", addr)
 				elapsed := float64(time.Since(start).Microseconds()) / 1000.0
 				if err == nil {
 					_ = conn.Close()
@@ -263,8 +262,7 @@ func dialTLSECHOnce(ctx context.Context, ip string, port int, domain string, ech
 	dCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	var netDialer net.Dialer
-	rawConn, err := netDialer.DialContext(dCtx, "tcp", addr)
+	rawConn, err := netguard.DialOutboundContext(dCtx, "", timeout, "tcp", addr)
 	if err != nil {
 		return TLSResult{OK: false, Kind: ClassifyTLSError(err), Error: err.Error()}, nil
 	}
@@ -876,8 +874,7 @@ func dialTLSMultiVerify(
 	dCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	var netDialer net.Dialer
-	rawConn, err := netDialer.DialContext(dCtx, "tcp", addr)
+	rawConn, err := netguard.DialOutboundContext(dCtx, "", timeout, "tcp", addr)
 	if err != nil {
 		res := TLSResult{OK: false, Kind: ClassifyTLSError(err), Error: err.Error()}
 		for i := range results {
@@ -1020,8 +1017,7 @@ func dialTLSCustomVerify(ctx context.Context, lim *Limiter, ip string, port int,
 	dCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	var netDialer net.Dialer
-	rawConn, err := netDialer.DialContext(dCtx, "tcp", addr)
+	rawConn, err := netguard.DialOutboundContext(dCtx, "", timeout, "tcp", addr)
 	if err != nil {
 		return TLSResult{OK: false, Kind: ClassifyTLSError(err), Error: err.Error()}
 	}
@@ -1081,8 +1077,7 @@ func dialTLSMode(ctx context.Context, lim *Limiter, ip string, port int, sni str
 	dCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	var netDialer net.Dialer
-	rawConn, err := netDialer.DialContext(dCtx, "tcp", addr)
+	rawConn, err := netguard.DialOutboundContext(dCtx, "", timeout, "tcp", addr)
 	if err != nil {
 		return TLSResult{OK: false, Kind: ClassifyTLSError(err), Error: err.Error()}
 	}
@@ -1509,7 +1504,7 @@ func MeasureThroughputWithSNIECH(
 		measureURL := func(rawURL string, perReqBudget time.Duration) (bytesRead int64, elapsed float64, statusCode int, err error) {
 			reqCtx, cancel := context.WithTimeout(ctx, perReqBudget)
 			defer cancel()
-			safeDial := netguard.SafeDialContext(perReqBudget)
+			safeDial := netguard.Policy{OutboundInterface: netguard.OutboundInterfaceFromContext(ctx)}.SafeDialContext(perReqBudget)
 			// Use DialTLSContext so net/http.Transport does not overwrite an intentionally empty
 			// TLS ServerName with the URL host in "empty" SNI evasion mode.
 			tr := &http.Transport{

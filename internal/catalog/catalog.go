@@ -172,27 +172,22 @@ func EffectivePort(r v1.Rule) int {
 	return r.Port
 }
 
-// IsWildcardDomain reports whether d is a wildcard pattern starting with "*.".
+// IsWildcardDomain reports whether d is a prefix wildcard pattern starting with "*.".
 func IsWildcardDomain(d string) bool {
 	d = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(d)), ".")
 	return strings.HasPrefix(d, "*.")
 }
 
-// MatchDomainPattern reports whether concrete hostname domain matches exact or "*.example.com" pattern.
+// IsDynamicDomainPattern reports whether d is a non-exact pattern (prefix wildcard,
+// mid-wildcard glob, or RE2 regex "re:...").
+func IsDynamicDomainPattern(d string) bool {
+	return !netguard.IsStaticExactDomain(d)
+}
+
+// MatchDomainPattern reports whether concrete hostname domain matches an exact domain,
+// prefix wildcard (*.example.com), mid-wildcard glob (cdn-*.example.com), or RE2 regex (re:<expr>).
 func MatchDomainPattern(domain, pattern string) bool {
-	domain = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
-	pattern = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(pattern)), ".")
-	if domain == "" || pattern == "" {
-		return false
-	}
-	if domain == pattern {
-		return true
-	}
-	if strings.HasPrefix(pattern, "*.") {
-		suffix := pattern[1:] // ".example.com"
-		return len(domain) > len(suffix) && strings.HasSuffix(domain, suffix)
-	}
-	return false
+	return netguard.MatchRuleDomain(pattern, domain)
 }
 
 // RuleMatchesDomain reports whether concrete hostname domain matches r.Domains while not excluded by r.ExcludeDomains.
@@ -215,36 +210,36 @@ func RuleMatchesDomain(r v1.Rule, domain string) bool {
 }
 
 // EffectiveResolveDomains returns ResolveDomains when specified, otherwise exact domains from Domains
-// (falling back to stripped base domains of wildcard patterns when no exact domain is listed).
+// (falling back to concrete non-wildcard base suffixes of wildcard/glob patterns when no exact domain
+// is listed; regex patterns without ResolveDomains are skipped cleanly).
 func EffectiveResolveDomains(r v1.Rule) []string {
 	if len(r.ResolveDomains) > 0 {
 		return r.ResolveDomains
 	}
 	var exact []string
-	var wildcardBases []string
+	var globBases []string
 	seen := make(map[string]bool, len(r.Domains))
 	for _, raw := range r.Domains {
-		d := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(raw)), ".")
+		d := netguard.NormalizeRuleDomainPattern(raw)
 		if d == "" {
 			continue
 		}
-		if strings.HasPrefix(d, "*.") {
-			base := d[2:]
-			if base != "" && !seen[base] {
-				wildcardBases = append(wildcardBases, base)
+		if netguard.IsStaticExactDomain(d) {
+			if !seen[d] {
+				seen[d] = true
+				exact = append(exact, d)
 			}
 			continue
 		}
-		if !seen[d] {
-			seen[d] = true
-			exact = append(exact, d)
+		if base := netguard.GlobConcreteSuffix(d); base != "" && !seen[base] {
+			globBases = append(globBases, base)
 		}
 	}
 	if len(exact) > 0 {
 		return exact
 	}
 	var out []string
-	for _, b := range wildcardBases {
+	for _, b := range globBases {
 		if !seen[b] {
 			seen[b] = true
 			out = append(out, b)
@@ -275,25 +270,11 @@ func ValidateExactDomain(d string) error {
 	return nil
 }
 
-// ValidateDomain checks whether d is either a safe concrete DNS hostname or a strictly
-// controlled wildcard pattern of the form "*.<valid-domain-with-at-least-2-labels>"
-// (forbidding bare "*", "*.com", mid-string "*", and "**").
+// ValidateDomain checks whether d is a safe concrete DNS hostname, prefix wildcard (*.example.com),
+// mid-wildcard glob (e.g. cdn-*.example.com), or bounded linear-time RE2 regex (re:<expr>).
 func ValidateDomain(d string) error {
-	d = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(d)), ".")
-	if d == "" || len(d) > 253 {
-		return fmt.Errorf("invalid domain %q: empty or exceeds 253 characters", d)
-	}
-	if strings.Contains(d, "*") {
-		if strings.Count(d, "*") != 1 || !strings.HasPrefix(d, "*.") {
-			return fmt.Errorf("invalid wildcard domain %q: must be strictly *.example.com", d)
-		}
-		base := d[2:]
-		if err := ValidateExactDomain(base); err != nil {
-			return fmt.Errorf("invalid wildcard domain %q: %w", d, err)
-		}
-		return nil
-	}
-	return ValidateExactDomain(d)
+	_, err := netguard.ValidateRuleDomainPattern(d)
+	return err
 }
 
 // ValidateRule enforces complete schema and safety checks on a rule.
@@ -403,9 +384,9 @@ func normalizeRule(r *v1.Rule) {
 	if r.Group == "" {
 		r.Group = "Custom"
 	}
-	r.Domains = dedupeLower(r.Domains)
+	r.Domains = dedupePatterns(r.Domains)
 	r.ResolveDomains = dedupeLower(r.ResolveDomains)
-	r.ExcludeDomains = dedupeLower(r.ExcludeDomains)
+	r.ExcludeDomains = dedupePatterns(r.ExcludeDomains)
 	rawStatic := dedupeTrim(r.StaticIPs)
 	if len(rawStatic) > 0 {
 		normStatic := make([]string, 0, len(rawStatic))
@@ -431,6 +412,23 @@ func normalizeRule(r *v1.Rule) {
 	r.CustomSNI = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(r.CustomSNI)), ".")
 	r.Note = strings.TrimSpace(r.Note)
 	r.SubscriptionID = strings.TrimSpace(r.SubscriptionID)
+}
+
+func dedupePatterns(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		s = netguard.NormalizeRuleDomainPattern(s)
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
 }
 
 func dedupeLower(in []string) []string {

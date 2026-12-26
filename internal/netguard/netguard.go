@@ -61,9 +61,10 @@ var (
 	}
 )
 
-// Policy controls outbound SSRF checks without requiring global mutation.
+// Policy controls outbound SSRF checks and optional physical interface binding without requiring global mutation.
 type Policy struct {
-	AllowLoopback bool
+	AllowLoopback     bool
+	OutboundInterface string
 }
 
 // DefaultPolicy enforces strict public-only outbound destinations.
@@ -334,6 +335,10 @@ func lookupSystemIPs(ctx context.Context, lookupNet, host string) ([]netip.Addr,
 }
 
 func resolveBypassingFakeIP(ctx context.Context, lookupNet, host string) ([]netip.Addr, error) {
+	return resolveBypassingFakeIPWithInterface(ctx, lookupNet, host, EffectiveOutboundInterface(ctx, ""))
+}
+
+func resolveBypassingFakeIPWithInterface(ctx context.Context, lookupNet, host, outboundIface string) ([]netip.Addr, error) {
 	var fallbackErr error
 	if ctx.Value(fallbackResolveCtxKey{}) == nil {
 		if fn := fallbackResolverPtr.Load(); fn != nil && *fn != nil {
@@ -386,8 +391,7 @@ func resolveBypassingFakeIP(ctx context.Context, lookupNet, host string) ([]neti
 					if dialNet == "" {
 						dialNet = "udp"
 					}
-					d := &net.Dialer{Timeout: 2 * time.Second}
-					return d.DialContext(dCtx, dialNet, srv)
+					return DialOutboundContext(dCtx, outboundIface, 2*time.Second, dialNet, srv)
 				},
 			}
 			addrs, err := r.LookupNetIP(raceCtx, lookupNet, host)
@@ -871,20 +875,18 @@ func (p Policy) SafeDialContext(dialTimeout time.Duration) func(ctx context.Cont
 	if dialTimeout <= 0 {
 		dialTimeout = 10 * time.Second
 	}
-	dialer := &net.Dialer{
-		Timeout:   dialTimeout,
-		KeepAlive: 30 * time.Second,
-	}
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(address)
 		if err != nil {
 			return nil, err
 		}
+		iface := EffectiveOutboundInterface(ctx, p.OutboundInterface)
 		if ip, perr := netip.ParseAddr(strings.Trim(host, "[]")); perr == nil {
 			if !p.isPermittedDialAddr(ip) {
 				return nil, fmt.Errorf("%w: refusing connection to non-public IP %s", ErrBlockedAddress, ip.Unmap())
 			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+			target := net.JoinHostPort(ip.Unmap().String(), port)
+			return DialOutboundContext(ctx, iface, dialTimeout, network, target)
 		}
 
 		lookupNet := lookupNetworkFor(network)
@@ -904,7 +906,7 @@ func (p Policy) SafeDialContext(dialTimeout time.Duration) func(ctx context.Cont
 		fallbackKind := ""
 		if shouldBypassFakeIP(ips) {
 			fallbackKind = "Fake-IP"
-			if resolved, ferr := resolveBypassingFakeIP(ctx, lookupNet, host); ferr == nil && len(resolved) > 0 {
+			if resolved, ferr := resolveBypassingFakeIPWithInterface(ctx, lookupNet, host, iface); ferr == nil && len(resolved) > 0 {
 				ips = resolved
 			} else {
 				fallbackErr = ferr
@@ -915,7 +917,7 @@ func (p Policy) SafeDialContext(dialTimeout time.Duration) func(ctx context.Cont
 			}
 		} else if !p.loopbackAllowed() && shouldBypassManagedLoopback(host, ips) {
 			fallbackKind = "managed-loopback"
-			if resolved, ferr := resolveBypassingFakeIP(ctx, lookupNet, host); ferr == nil && len(resolved) > 0 {
+			if resolved, ferr := resolveBypassingFakeIPWithInterface(ctx, lookupNet, host, iface); ferr == nil && len(resolved) > 0 {
 				ips = resolved
 			} else {
 				fallbackErr = ferr
@@ -935,7 +937,8 @@ func (p Policy) SafeDialContext(dialTimeout time.Duration) func(ctx context.Cont
 		}
 		var lastErr error
 		for _, ip := range ips {
-			conn, derr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+			target := net.JoinHostPort(ip.Unmap().String(), port)
+			conn, derr := DialOutboundContext(ctx, iface, dialTimeout, network, target)
 			if derr == nil {
 				return conn, nil
 			}

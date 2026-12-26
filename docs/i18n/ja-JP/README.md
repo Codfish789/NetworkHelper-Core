@@ -26,7 +26,7 @@
 
 1. **階層型暗号化 DNS カスケード**：RFC 8484 DoH / RFC 7858 DoT 優先の名前解決と singleflight・TTL・ECH（`HTTPS` Type 65）キャッシュを備えます。ループバック DNS フォワーダ（`dnsServer.listen`）は RFC 7766 TCP 再利用・ワイルドカード・QUIC 抑制・ループ防止付きプライベート/LAN ドメイン転送（`privateDomains` / `allowPrivateForward`）および OS システム DNS 自動切替・クラッシュ復旧（`autoConfigureSystemDns`、ループバック 53 ポート限定）に対応します。
 2. **マルチプロバイダおよびカスタム CDN エッジ IP プール**：8 つの組み込み CDN プロバイダ（`cloudflare`、`fastly`、`cloudfront`、`akamai`、`gcore`、`bunny`、`google-gfe`、`azure-frontdoor`）に加え、`probe.cdnCustomIPs` および `probe.cdnSources` で定義したカスタム CDN プロバイダ ID（`^[a-z0-9][a-z0-9-]{1,31}$`）を展開します。
-3. **複数ラウンド並列プローブとルール別上書き**：TCP 接続、オプション ICMP、TLS-SNI 証明書検証、および最大 3 ドメインのフォールバック付き HTTPS ダウンロード速度測定を並列実行します。ルールごとに `mode`・`sniMode`・`customSni`・`preferFamily`・`tlsCheck`・`cdnProvider`・`excludeDomains`・ワイルドカードを上書きでき、ローカル TUN の擬似 TCP 遅延を除外して実際のリモート TLS ハンドシェイク RTT で順位付けします。
+3. **複数ラウンド並列プローブ・物理 NIC バインド・柔軟なドメイン照合**：オプションの `outboundInterface`（`GET /api/v1/network/interfaces`、Linux `SO_BINDTODEVICE` / macOS `IP_BOUND_IF` / Windows `IP_UNICAST_IF`）で VPN/TUN 環境下でも物理 NIC へ固定送出でき、規則は完全一致・`*.example.com`・中間ワイルドカード（`cdn-*.example.com`）・線形時間 RE2 正規表現（`re:...`）と個別上書きに対応します。
 
 ### トランザクション型 Hosts 管理とローカルアンチ SNI プロキシ（厳格な単一マシン・ループバック限定）
 

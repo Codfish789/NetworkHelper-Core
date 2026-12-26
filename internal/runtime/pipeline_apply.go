@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Codfish789/NetworkHelper-Core/internal/catalog"
 	"github.com/Codfish789/NetworkHelper-Core/internal/config"
 	"github.com/Codfish789/NetworkHelper-Core/internal/hosts"
+	"github.com/Codfish789/NetworkHelper-Core/internal/netguard"
 	"github.com/Codfish789/NetworkHelper-Core/internal/netprobe"
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
 )
@@ -859,7 +859,7 @@ func appendUniqueHostsEntries(dst, extra []v1.HostsEntry) []v1.HostsEntry {
 		seen[key] = true
 	}
 	for _, e := range extra {
-		if catalog.IsWildcardDomain(e.Domain) {
+		if !netguard.IsStaticExactDomain(e.Domain) {
 			continue
 		}
 		key := strings.ToLower(strings.TrimSpace(e.Domain)) + "|" + netprobe.IPFamily(e.IP)
@@ -897,7 +897,7 @@ func loopbackEntriesFromResults(results []v1.RuleProbeResult, loopbackIP string)
 				continue
 			}
 			norm := strings.ToLower(strings.TrimSpace(sel.Domain))
-			if norm == "" || catalog.IsWildcardDomain(norm) || seen[norm] {
+			if norm == "" || !netguard.IsStaticExactDomain(norm) || seen[norm] {
 				continue
 			}
 			seen[norm] = true
@@ -960,7 +960,7 @@ func loopbackEntriesForRules(selected []v1.Rule, loopbackIP string) []v1.HostsEn
 	for _, r := range selected {
 		for _, dom := range r.Domains {
 			norm := strings.ToLower(strings.TrimSpace(dom))
-			if norm != "" && !catalog.IsWildcardDomain(norm) && !seenDom[norm] {
+			if norm != "" && netguard.IsStaticExactDomain(norm) && !seenDom[norm] {
 				seenDom[norm] = true
 				entries = append(entries, v1.HostsEntry{
 					Domain: dom,
@@ -996,7 +996,7 @@ func optimizedUpstreamsFromResults(results []v1.RuleProbeResult, tlsCheck bool, 
 		}
 		restrictAffinity := rule.ID != "" && len(rule.ResolveDomains) == 0 && len(rule.Domains) > 1
 		for _, sel := range r.Selections {
-			dom := strings.ToLower(strings.TrimSpace(sel.Domain))
+			dom := netguard.NormalizeRuleDomainPattern(sel.Domain)
 			if dom == "" {
 				continue
 			}
@@ -1087,7 +1087,7 @@ func entriesFromResults(results []v1.RuleProbeResult) []v1.HostsEntry {
 		}
 		for _, sel := range r.Selections {
 			norm := strings.ToLower(strings.TrimSpace(sel.Domain))
-			if norm == "" || catalog.IsWildcardDomain(norm) {
+			if norm == "" || !netguard.IsStaticExactDomain(norm) {
 				continue
 			}
 			if sel.IPv4 != "" {
@@ -1114,28 +1114,28 @@ func (d *Daemon) mergeOptimizedUpstreams(activeEntries []v1.HostsEntry, allRules
 	for _, e := range activeEntries {
 		activeDomains[strings.ToLower(strings.TrimSpace(e.Domain))] = true
 	}
-	enabledWildcards := make(map[string]bool)
+	enabledDynamic := make(map[string]bool)
 	for _, r := range allRules {
 		if !r.Enabled {
 			continue
 		}
 		for _, dom := range r.Domains {
-			norm := strings.ToLower(strings.TrimSpace(dom))
-			if catalog.IsWildcardDomain(norm) {
-				enabledWildcards[norm] = true
+			norm := netguard.NormalizeRuleDomainPattern(dom)
+			if norm != "" && !netguard.IsStaticExactDomain(norm) {
+				enabledDynamic[norm] = true
 			}
 		}
 	}
 	d.snapMu.Lock()
-	merged := make(map[string][]string, len(activeDomains)+len(enabledWildcards))
+	merged := make(map[string][]string, len(activeDomains)+len(enabledDynamic))
 	for dom, ips := range d.optimizedUpstreams {
-		if activeDomains[dom] || enabledWildcards[dom] {
+		if activeDomains[dom] || enabledDynamic[dom] {
 			merged[dom] = append([]string(nil), ips...)
 		}
 	}
 	for dom, ips := range fresh {
 		if len(ips) > 0 {
-			merged[strings.ToLower(strings.TrimSpace(dom))] = append([]string(nil), ips...)
+			merged[netguard.NormalizeRuleDomainPattern(dom)] = append([]string(nil), ips...)
 		}
 	}
 	changed := !upstreamsMapsEqual(d.optimizedUpstreams, merged)

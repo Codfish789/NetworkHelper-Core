@@ -497,6 +497,7 @@ type LoggingStatus struct {
 type Config struct {
 	SchemaVersion     int                     `yaml:"schemaVersion,omitempty" json:"schemaVersion,omitempty"`
 	Language          string                  `yaml:"language" json:"language"`
+	OutboundInterface string                  `yaml:"outboundInterface,omitempty" json:"outboundInterface,omitempty"`
 	Modes             ModeConfig              `yaml:"modes" json:"modes"`
 	Control           ControlConfig           `yaml:"control" json:"control"`
 	Logging           LoggingConfig           `yaml:"logging" json:"logging"`
@@ -524,6 +525,7 @@ type ConfigResponse struct {
 type ConfigPatchRequest struct {
 	ExpectedVersion               *int64                  `json:"expectedVersion,omitempty"`
 	Language                      *string                 `json:"language,omitempty"`
+	OutboundInterface             *string                 `json:"outboundInterface,omitempty"`
 	HostsOptimize                 *bool                   `json:"hostsOptimize,omitempty"`
 	SNIGuard                      *bool                   `json:"sniGuard,omitempty"`
 	HostsMode                     *string                 `json:"hostsMode,omitempty"`
@@ -572,7 +574,7 @@ type CARotateRequest struct {
 	ReinstallTrust bool `json:"reinstallTrust,omitempty"`
 }
 
-// Rule defines an acceleration rule targeting one or more domains (exact or strict *.example.com wildcards).
+// Rule defines an acceleration rule targeting one or more domains (exact, prefix *.example.com, mid-wildcard globs, or RE2 re:...).
 type Rule struct {
 	ID              string   `yaml:"id" json:"id"`
 	Name            string   `yaml:"name" json:"name"`
@@ -1212,6 +1214,22 @@ type StateResetResponse struct {
 type SSETicketResponse struct {
 	Ticket    string    `json:"ticket"`
 	ExpiresAt time.Time `json:"expiresAt"`
+}
+
+// NetworkInterfaceInfo describes a host network adapter eligible for outbound interface binding.
+type NetworkInterfaceInfo struct {
+	Name    string   `json:"name"`
+	Index   int      `json:"index"`
+	IPv4    []string `json:"ipv4,omitempty"`
+	IPv6    []string `json:"ipv6,omitempty"`
+	Up      bool     `json:"up"`
+	Virtual bool     `json:"virtual"`
+}
+
+// NetworkInterfacesResponse lists host network interfaces and the currently configured outboundInterface.
+type NetworkInterfacesResponse struct {
+	Interfaces []NetworkInterfaceInfo `json:"interfaces"`
+	Configured string                 `json:"configured,omitempty"`
 }
 
 // DomainDiagnoseRequest requests a targeted single-domain end-to-end diagnostic check.

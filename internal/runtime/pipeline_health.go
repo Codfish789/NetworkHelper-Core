@@ -219,6 +219,7 @@ func (d *Daemon) healthCandidatesForDomain(ctx context.Context, domain string) (
 // probe upstream reachability (TCP + SNI-mode-compatible TLS verification) under the shared Limiter.
 func (d *Daemon) RunHealthCheck(ctx context.Context, rep JobReporter) (v1.HealthReport, error) {
 	cfg, _ := d.cfgStore.Snapshot()
+	ctx = netguard.WithOutboundInterface(ctx, cfg.OutboundInterface)
 	rules, _, _ := d.ruleStore.Snapshot()
 	hStatus := d.hostsMgr.Inspect(cfg.Hosts)
 	proxySt := d.proxySrv.Status()

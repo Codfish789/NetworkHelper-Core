@@ -354,6 +354,9 @@ func validateRaw(c v1.Config) error {
 	if _, ok := i18n.NormalizeConfigTag(c.Language); !ok {
 		return fmt.Errorf("unsupported language %q: use auto, en-US, zh-CN, zh-TW, or ja-JP", c.Language)
 	}
+	if _, err := netguard.ValidateOutboundInterfaceName(c.OutboundInterface); err != nil {
+		return err
+	}
 	if lvl := strings.ToLower(strings.TrimSpace(c.Logging.Level)); lvl != "" {
 		switch lvl {
 		case "debug", "info", "warn", "error":
@@ -370,18 +373,11 @@ func validateRaw(c v1.Config) error {
 		if low == "" || low == "*" {
 			return fmt.Errorf("invalid proxy.allowedDomains entry %q: use *.example.com or set proxy.allowAll=true", d)
 		}
-		if strings.Contains(s, "://") || strings.Contains(s, "/") || strings.ContainsAny(s, " \t\r\n\x00") {
-			return fmt.Errorf("invalid proxy.allowedDomains entry %q: domain only, no URL, path, or whitespace", d)
+		if strings.Contains(s, "://") || strings.ContainsAny(s, "\r\n\x00") {
+			return fmt.Errorf("invalid proxy.allowedDomains entry %q: domain or pattern only, no URL or control characters", d)
 		}
-		if strings.Contains(s, ":") {
-			return fmt.Errorf("invalid proxy.allowedDomains entry %q: omit port number or IP literal", d)
-		}
-		if starCount := strings.Count(low, "*"); starCount > 0 {
-			if starCount > 1 || !strings.HasPrefix(low, "*.") || !netguard.IsValidDNSName(low[2:]) {
-				return fmt.Errorf("invalid wildcard in proxy.allowedDomains entry %q: must be *.example.com", d)
-			}
-		} else if !netguard.IsValidDNSName(low) {
-			return fmt.Errorf("invalid proxy.allowedDomains entry %q: must be a valid DNS hostname", d)
+		if _, err := netguard.ValidateRuleDomainPattern(s); err != nil {
+			return fmt.Errorf("invalid proxy.allowedDomains entry %q: %w", d, err)
 		}
 	}
 	if len(c.Probe.CloudflareCustomIPs) > netprobe.MaxCDNCustomIPsPerProvider {
@@ -581,6 +577,7 @@ func normalize(c *v1.Config) {
 	} else {
 		c.Language = d.Language
 	}
+	c.OutboundInterface = strings.TrimSpace(c.OutboundInterface)
 	c.Control.Listen = strings.TrimSpace(c.Control.Listen)
 	if c.Control.Listen == "" {
 		c.Control.Listen = d.Control.Listen
@@ -728,7 +725,7 @@ func normalize(c *v1.Config) {
 	seen := map[string]bool{}
 	var cleaned []string
 	for _, dom := range c.Proxy.AllowedDomains {
-		dom = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(dom)), ".")
+		dom = netguard.NormalizeRuleDomainPattern(dom)
 		if dom == "" || seen[dom] {
 			continue
 		}

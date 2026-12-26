@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/Codfish789/NetworkHelper-Core/internal/catalog"
+	"github.com/Codfish789/NetworkHelper-Core/internal/netguard"
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
 )
 
@@ -107,9 +108,9 @@ func ReplaceManagedBlock(raw []byte, tag string, entries []v1.HostsEntry) ([]byt
 		if net.ParseIP(strings.TrimSpace(e.IP)) == nil {
 			return nil, fmt.Errorf("invalid hosts IP %q", e.IP)
 		}
-		// OS hosts files cannot express wildcards: strictly skip valid wildcard patterns
-		// while rejecting malformed wildcard syntax and non-DNS hostnames.
-		if catalog.IsWildcardDomain(e.Domain) {
+		// OS hosts files cannot express wildcards, mid-wildcard globs, or regex patterns:
+		// strictly skip valid dynamic patterns while rejecting malformed patterns and invalid hostnames.
+		if !netguard.IsStaticExactDomain(e.Domain) {
 			if err := catalog.ValidateDomain(e.Domain); err != nil {
 				return nil, fmt.Errorf("invalid hosts domain %q: %w", e.Domain, err)
 			}
@@ -274,7 +275,7 @@ func ExpandDualStackLoopback(entries []v1.HostsEntry, loopbackIP string) []v1.Ho
 	out := make([]v1.HostsEntry, 0, len(entries)*2)
 	add := func(e v1.HostsEntry) {
 		dom := strings.ToLower(strings.TrimSpace(e.Domain))
-		if dom == "" || catalog.IsWildcardDomain(dom) {
+		if dom == "" || !netguard.IsStaticExactDomain(dom) {
 			return
 		}
 		k := entryKey(e)
@@ -286,7 +287,7 @@ func ExpandDualStackLoopback(entries []v1.HostsEntry, loopbackIP string) []v1.Ho
 	}
 	for _, e := range entries {
 		dom := strings.ToLower(strings.TrimSpace(e.Domain))
-		if dom == "" || catalog.IsWildcardDomain(dom) {
+		if dom == "" || !netguard.IsStaticExactDomain(dom) {
 			continue
 		}
 		ip := net.ParseIP(strings.TrimSpace(e.IP))

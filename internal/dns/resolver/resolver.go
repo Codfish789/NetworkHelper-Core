@@ -134,16 +134,17 @@ type Cascade struct {
 
 // Options configures a Cascade resolver instance.
 type Options struct {
-	Resolvers        []v1.ResolverConfig
-	FallbackToSystem bool
-	PreferFamily     string
-	Concurrency      int
-	NodeTimeout      time.Duration
-	EarlyExit        time.Duration
-	HTTPClient       *http.Client
-	DialContext      func(ctx context.Context, network, addr string) (net.Conn, error)
-	DoTTLSConfig     *tls.Config
-	AllowLoopback    bool // test-only policy override for local mock DNS servers
+	Resolvers         []v1.ResolverConfig
+	FallbackToSystem  bool
+	PreferFamily      string
+	Concurrency       int
+	NodeTimeout       time.Duration
+	EarlyExit         time.Duration
+	OutboundInterface string
+	HTTPClient        *http.Client
+	DialContext       func(ctx context.Context, network, addr string) (net.Conn, error)
+	DoTTLSConfig      *tls.Config
+	AllowLoopback     bool // test-only policy override for local mock DNS servers
 }
 
 // NewCascade builds a tiered DNS resolver cascade protected by netguard SSRF controls.
@@ -157,7 +158,10 @@ func NewCascade(opts Options) *Cascade {
 	if opts.EarlyExit < 0 {
 		opts.EarlyExit = 0
 	}
-	policy := netguard.Policy{AllowLoopback: opts.AllowLoopback}
+	policy := netguard.Policy{
+		AllowLoopback:     opts.AllowLoopback,
+		OutboundInterface: strings.TrimSpace(opts.OutboundInterface),
+	}
 	hc := opts.HTTPClient
 	customHTTP := hc != nil
 	if hc == nil {

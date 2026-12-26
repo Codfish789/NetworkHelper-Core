@@ -373,7 +373,7 @@ func (s *Server) registerRoutes() {
 		_, _ = w.Write(raw)
 	})
 
-	// Config
+	// Config & Network Interfaces
 	m.HandleFunc("GET /api/v1/config", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, s.daemon.ConfigResponse())
 	})
@@ -392,6 +392,9 @@ func (s *Server) registerRoutes() {
 			return
 		}
 		writeJSON(w, http.StatusOK, resp)
+	})
+	m.HandleFunc("GET /api/v1/network/interfaces", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.daemon.NetworkInterfaces())
 	})
 
 	// Proxy

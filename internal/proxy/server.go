@@ -190,6 +190,7 @@ type Server struct {
 	upstreamPort          int // default 443; overridable in tests
 	upstreamHTTPPort      int // default 80; overridable in tests
 	allowLoopbackUpstream bool
+	outboundInterface     atomic.Value // string
 	onLog                 LogFunc
 	stats                 *TrafficStats
 
@@ -210,13 +211,14 @@ type Server struct {
 
 // ServerOptions configures a new Proxy Server instance.
 type ServerOptions struct {
-	UpstreamResolver UpstreamResolver
-	ECHLookup        func(ctx context.Context, domain string) ([]byte, error)
-	ECHUpdate        func(domain string, retryConfigList []byte, ttl time.Duration)
-	UpstreamRootCAs  *x509.CertPool
-	UpstreamPort     int
-	UpstreamHTTPPort int
-	OnLog            LogFunc
+	UpstreamResolver  UpstreamResolver
+	ECHLookup         func(ctx context.Context, domain string) ([]byte, error)
+	ECHUpdate         func(domain string, retryConfigList []byte, ttl time.Duration)
+	UpstreamRootCAs   *x509.CertPool
+	UpstreamPort      int
+	UpstreamHTTPPort  int
+	OutboundInterface string
+	OnLog             LogFunc
 }
 
 // NewServer creates a stopped proxy Server ready to be started.
@@ -229,7 +231,7 @@ func NewServer(opts ServerOptions) *Server {
 	if upHTTP <= 0 {
 		upHTTP = 80
 	}
-	return &Server{
+	s := &Server{
 		upstreamResolver: opts.UpstreamResolver,
 		echLookup:        opts.ECHLookup,
 		echUpdate:        opts.ECHUpdate,
@@ -239,6 +241,28 @@ func NewServer(opts ServerOptions) *Server {
 		onLog:            opts.OnLog,
 		stats:            NewTrafficStats(),
 	}
+	s.outboundInterface.Store(strings.TrimSpace(opts.OutboundInterface))
+	return s
+}
+
+// SetOutboundInterface atomically updates the physical network interface used for non-loopback
+// upstream dials (empty string restores OS default routing).
+func (s *Server) SetOutboundInterface(iface string) {
+	if s == nil {
+		return
+	}
+	s.outboundInterface.Store(strings.TrimSpace(iface))
+}
+
+// OutboundInterface returns the configured outbound interface name for upstream dials.
+func (s *Server) OutboundInterface() string {
+	if s == nil {
+		return ""
+	}
+	if v, ok := s.outboundInterface.Load().(string); ok {
+		return v
+	}
+	return ""
 }
 
 // SetDualStackLoopback toggles best-effort [::1] companion listening alongside 127.0.0.1 listeners.
