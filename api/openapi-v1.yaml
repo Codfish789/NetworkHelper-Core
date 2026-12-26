@@ -94,7 +94,7 @@ components:
         port: { type: integer, minimum: 0, maximum: 65535 }
         probeUrl: { type: string }
         forceCloudflare: { type: boolean }
-        sniMode: { type: string, enum: [auto, real, random, empty, fragment, passthrough] }
+        sniMode: { type: string, enum: [auto, real, random, empty, fragment, passthrough, ech] }
         mode: { type: string, enum: [hosts_optimize, sni_guard, combined] }
         preferFamily: { type: string, enum: [auto, dual, ipv4, ipv6, ipv4_only, ipv6_only] }
         tlsCheck: { type: boolean }
@@ -270,7 +270,7 @@ components:
           maxItems: 8
           items: { type: integer, minimum: 1, maximum: 65535 }
         proxyBlockQuic: { type: boolean }
-        proxySniMode: { type: string, enum: [auto, real, random, empty, fragment, passthrough] }
+        proxySniMode: { type: string, enum: [auto, real, random, empty, fragment, passthrough, ech] }
         proxyAllowAll: { type: boolean }
         proxyAllowedDomains: { type: array, items: { type: string } }
         controlAllowedOrigins: { type: array, items: { type: string } }
@@ -310,7 +310,64 @@ components:
           properties:
             enabled: { type: boolean }
             listen: { type: string }
+            autoConfigureSystemDns: { type: boolean }
+            allowPrivateForward: { type: boolean }
+            privateDomains:
+              type: array
+              maxItems: 64
+              items:
+                type: string
+                pattern: "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$"
         alerts: { $ref: "#/components/schemas/AlertsPatch" }
+    DNSServerConfig:
+      type: object
+      properties:
+        enabled: { type: boolean }
+        listen: { type: string }
+        autoConfigureSystemDns: { type: boolean }
+        allowPrivateForward: { type: boolean, default: true }
+        privateDomains:
+          type: array
+          maxItems: 64
+          items: { type: string }
+    DNSServerStatus:
+      type: object
+      required: [running, enabled, listen, autoConfigureSystemDns, allowPrivateForward, systemDnsActive, queries, ruleHits, privateForwarded]
+      properties:
+        running: { type: boolean }
+        enabled: { type: boolean }
+        listen: { type: string }
+        autoConfigureSystemDns: { type: boolean }
+        allowPrivateForward: { type: boolean }
+        privateDomains:
+          type: array
+          items: { type: string }
+        systemDnsActive: { type: boolean }
+        systemDnsInterfaces:
+          type: array
+          items: { type: string }
+        systemDnsError: { type: string }
+        queries: { type: integer, format: int64 }
+        ruleHits: { type: integer, format: int64 }
+        httpsSuppressed: { type: integer, format: int64 }
+        privateForwarded: { type: integer, format: int64 }
+        lastError: { type: string }
+    SystemDNSResult:
+      type: object
+      required: [applied, restored, active]
+      properties:
+        applied: { type: boolean }
+        restored: { type: boolean }
+        active: { type: boolean }
+        interfaces:
+          type: array
+          items: { type: string }
+        originalServers:
+          type: array
+          items: { type: string }
+        backupPath: { type: string }
+        message: { type: string }
+        error: { type: string }
     AlertsConfig:
       type: object
       properties:
@@ -395,6 +452,40 @@ components:
           type: object
           additionalProperties: { type: string }
         certPath: { type: string }
+    FirefoxPolicyApplyResponse:
+      type: object
+      required: [applied, removed, installed, restartRequired]
+      properties:
+        applied: { type: boolean }
+        removed: { type: boolean }
+        installed: { type: boolean }
+        path: { type: string }
+        certPath: { type: string }
+        message: { type: string }
+        restartRequired: { type: boolean }
+    CAStatus:
+      type: object
+      required: [caDir, certPath, keyPath, exists, valid, permissionsSafe, systemTrusted, nssTrusted, firefoxPolicyInstalled]
+      properties:
+        caDir: { type: string }
+        certPath: { type: string }
+        keyPath: { type: string }
+        bundlePath: { type: string }
+        exists: { type: boolean }
+        valid: { type: boolean }
+        permissionsSafe: { type: boolean }
+        fingerprintSha256: { type: string }
+        subject: { type: string }
+        notBefore: { type: string, format: date-time }
+        notAfter: { type: string, format: date-time }
+        systemTrusted: { type: boolean }
+        systemUntrusted: { type: boolean }
+        systemTrustDetail: { type: string }
+        nssTrusted: { type: boolean }
+        nssDetail: { type: string }
+        firefoxPolicyInstalled: { type: boolean }
+        firefoxPolicyPath: { type: string }
+        error: { type: string }
     ProbeHistoryPoint:
       type: object
       required: [timestamp, kind, totalRules, okRules, noCandidate, avgLatencyMs]
@@ -488,7 +579,7 @@ components:
       type: object
       required: [strategy, ok]
       properties:
-        strategy: { type: string, enum: [real, random, empty, fragment, passthrough] }
+        strategy: { type: string, enum: [real, random, empty, fragment, passthrough, ech] }
         ok: { type: boolean }
         latencyMs: { type: number }
         errorKind: { type: string }
@@ -518,7 +609,7 @@ components:
           enum: [healthy, sni_blocked, dns_failed, tcp_unreachable, http_error, no_candidate]
         recommendedAction:
           type: string
-          enum: [none, enable_sni_guard, use_passthrough, use_fragment, refresh_cdn_pool, check_network]
+          enum: [none, enable_sni_guard, use_ech, use_passthrough, use_fragment, refresh_cdn_pool, check_network]
         summary: { type: string }
         durationMs: { type: integer, format: int64 }
     RulesResponse:
@@ -979,6 +1070,16 @@ paths:
             application/x-pem-file:
               schema: { type: string }
         "404": { description: CA not initialized }
+  /api/v1/ca/bundle:
+    get:
+      summary: Download combined OS system roots + local Root CA PEM bundle (public certificates only)
+      responses:
+        "200":
+          description: PEM-encoded combined CA bundle
+          content:
+            application/x-pem-file:
+              schema: { type: string }
+        "404": { description: CA not initialized }
   /api/v1/ca/firefox-policy:
     get:
       summary: Generate ready-to-use Firefox Enterprise policies.json template for the local Root CA
@@ -988,6 +1089,27 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/FirefoxPolicyResponse" }
+  /api/v1/ca/firefox-policy/apply:
+    post:
+      summary: Merge local Root CA into Firefox Enterprise policies.json (preserving existing policies)
+      responses:
+        "200":
+          description: FirefoxPolicyApplyResponse
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FirefoxPolicyApplyResponse" }
+        "404": { description: CA not initialized }
+        "429": { description: Rate limited }
+  /api/v1/ca/firefox-policy/remove:
+    post:
+      summary: Remove local Root CA from Firefox Enterprise policies.json (preserving unrelated policies)
+      responses:
+        "200":
+          description: FirefoxPolicyApplyResponse
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FirefoxPolicyApplyResponse" }
+        "429": { description: Rate limited }
   /api/v1/ca/init:
     post:
       summary: Generate local Root CA keypair inside dataDir/ca
@@ -1264,6 +1386,31 @@ paths:
       responses:
         "200": { description: Cache cleared }
         "429": { description: Rate limited }
+  /api/v1/dns/system/apply:
+    post:
+      summary: Back up original OS DNS settings and switch host DNS to loopback localdns (port 53 required)
+      responses:
+        "200":
+          description: SystemDNSResult
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SystemDNSResult" }
+        "400": { description: Validation failed (non-loopback, non-port-53, or localdns not running) }
+        "403": { description: Insufficient privileges (HOSTS_PERMISSION_DENIED) }
+        "429": { description: Rate limited }
+        "501": { description: Unsupported platform (UNSUPPORTED_PLATFORM) }
+  /api/v1/dns/system/restore:
+    post:
+      summary: Restore original OS DNS settings from sysdns_backup.json
+      responses:
+        "200":
+          description: SystemDNSResult
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SystemDNSResult" }
+        "403": { description: Insufficient privileges (HOSTS_PERMISSION_DENIED) }
+        "429": { description: Rate limited }
+        "501": { description: Unsupported platform (UNSUPPORTED_PLATFORM) }
   /api/v1/audit:
     get:
       summary: Query recent structured privileged audit log entries

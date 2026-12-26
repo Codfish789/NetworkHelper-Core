@@ -482,8 +482,42 @@ func (s *Server) registerRoutes() {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(pemBytes)
 	})
+	m.HandleFunc("GET /api/v1/ca/bundle", func(w http.ResponseWriter, r *http.Request) {
+		pemBytes, err := s.daemon.CACombinedBundlePEM()
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-pem-file")
+		w.Header().Set("Content-Disposition", `attachment; filename="ca-bundle.pem"`)
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(pemBytes)
+	})
 	m.HandleFunc("GET /api/v1/ca/firefox-policy", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, s.daemon.CAFirefoxPolicy())
+	})
+	m.HandleFunc("POST /api/v1/ca/firefox-policy/apply", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		res, err := s.daemon.CAApplyFirefoxPolicy(r.Context())
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+	m.HandleFunc("POST /api/v1/ca/firefox-policy/remove", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		res, err := s.daemon.CARemoveFirefoxPolicy(r.Context())
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
 	})
 	m.HandleFunc("POST /api/v1/ca/init", func(w http.ResponseWriter, r *http.Request) {
 		if !s.checkMutationRate(w, r) {
@@ -639,6 +673,28 @@ func (s *Server) registerRoutes() {
 		}
 		s.daemon.ClearDNSCache()
 		writeJSON(w, http.StatusOK, map[string]bool{"cleared": true})
+	})
+	m.HandleFunc("POST /api/v1/dns/system/apply", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		res, err := s.daemon.ApplySystemDNS(r.Context())
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+	m.HandleFunc("POST /api/v1/dns/system/restore", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		res, err := s.daemon.RestoreSystemDNS(r.Context())
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
 	})
 
 	// Cloud Subscriptions

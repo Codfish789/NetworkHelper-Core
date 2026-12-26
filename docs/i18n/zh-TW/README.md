@@ -24,7 +24,7 @@
 
 ### 解析與探測管線
 
-1. **分級加密 DNS 串聯解析**：使用純 Go 實作的 RFC 1035 協定編解碼器解析候選 A/AAAA 紀錄，優先經由加密層級（RFC 8484 DoH 與 RFC 7858 DoT，支援提前結束的法定人數機制）查詢，必要時回退至公開 UDP DNS 與選用的系統解析器，並搭配 singleflight 去重、TTL 快取及快取命中率遙測。選用的本機回環 DNS 轉發器（`dnsServer.listen`）支援精確與 `*.example.com` 萬用字元規則，並針對加速網域抑制 `HTTPS`/`SVCB` QUIC 升級通告。
+1. **分級加密 DNS 串聯解析**：使用純 Go 實作的 RFC 1035 協定編解碼器解析候選 A/AAAA 紀錄，優先經由加密層級（RFC 8484 DoH 與 RFC 7858 DoT）查詢並配合 singleflight 去重、TTL 與 ECH（`HTTPS` Type 65）快取。選用的本機回環 DNS 轉發器（`dnsServer.listen`）支援 RFC 7766 TCP 連線複用、萬用字元、QUIC 抑制、無迴圈私網域名直通（`privateDomains` / `allowPrivateForward`），以及系統 DNS 自動接管與崩潰回滾（`autoConfigureSystemDns`，限回環 53 連接埠）。
 2. **多廠商與自訂 CDN 邊緣 IP 池**：支援偵測並展開 8 家內建 CDN 廠商（`cloudflare`、`fastly`、`cloudfront`、`akamai`、`gcore`、`bunny`、`google-gfe`、`azure-frontdoor`）以及使用者在 `probe.cdnCustomIPs`（公網 IP/CIDR）與 `probe.cdnSources`（HTTPS 來源）中自訂的 CDN 廠商 ID（`^[a-z0-9][a-z0-9-]{1,31}$`）。
 3. **多輪並行探測與單規則覆寫**：並行執行 TCP 連線、選用 ICMP、TLS-SNI 憑證／交握驗證與選用 HTTPS 下載吞吐量基準測試（每條規則支援最多 3 個網域的多網域回退測速）。規則支援細粒度覆寫（`mode`、`sniMode`、`customSni`、`preferFamily`、`tlsCheck`、`cdnProvider`、`excludeDomains` 與 `*.example.com` 萬用字元），並以真實遠端 TLS 交握 RTT 排序以避免本機 TUN 介面造成的延遲失真。
 
@@ -32,10 +32,10 @@
 
 - **交易式 Hosts 管理**：透過作業系統檔案鎖（`flock` / `LockFileEx`）序列化更新並執行原子檔案取代，寫入範圍嚴格限制於 `#networkhelper-start` 與 `#networkhelper-end` 標記之間。支援選用的雙堆疊回環寫入（`hosts.dualStackLoopback: true` 同時輸出 `loopbackIP` 與 `::1` 並盡力啟動 `[::1]` 代理監聽），亦提供先預覽後提交、不可變基準備份、歷史備份及多作業系統 DNS 快取清除。
 - **故障關閉本機 TLS 反向代理與正向代理**：
-  - **反向代理（`proxy.listen`、`proxy.httpListen`、`proxy.extraPorts`）**：僅繫結本機回環介面（透過 `extraPorts` 最多追加 8 個回環 HTTPS 連接埠），將允許清單網域經由上游 SNI 規避策略（`auto` / `real` / `random` / `empty` / `fragment` / `passthrough`）轉發並嚴格驗證上游憑證。`passthrough` 提供零 MITM 的 ClientHello SNI 分片透傳，無需本機 Root CA；完整保留 HTTP/2 回應 Trailer 以支援 gRPC。
+  - **反向代理（`proxy.listen`、`proxy.httpListen`、`proxy.extraPorts`）**：僅繫結本機回環介面（最多追加 8 個回環 HTTPS 連接埠），支援 `auto` / `ech`（原生 TLS 1.3 RFC 9460 加密 ClientHello，含自動重試與回退）/ `real` / `random` / `empty` / `fragment` / `passthrough` 策略並完整保留 HTTP/2 Trailer。
   - **本機 QUIC 阻斷（`proxy.blockQuic`）**：選用繫結回環 UDP 連接埠丟棄本機 QUIC 封包，促使瀏覽器迅速回退至 TCP/443。
   - **本機正向代理（`proxy.forwardListen`）**：選用雙協定回環監聽器，自動處理 HTTP `CONNECT` 與 SOCKS5（`CONNECT` IPv4/網域/IPv6），強制允許清單與 SSRF 公網 IP 檢查、複用 Core 最佳化上游 IP 表並對 HTTPS 執行零 MITM SNI 分片。
-  - **CA 信任管理**：支援按需產生、輪替 Root CA，安裝至作業系統與 Chromium NSS 信任存放區（Windows 非提權時自動回退至 `CurrentUser\Root`），並提供 Firefox 企業原則範本（`GET /api/v1/ca/firefox-policy`）。
+  - **CA 信任管理**：支援按需產生、輪替 Root CA，安裝至作業系統與 Chromium NSS（Windows 非提權自動回退至 `CurrentUser\Root`），匯出合併系統根憑證與本地 CA 的憑證包（`GET /api/v1/ca/bundle`），並提供 Firefox 企業原則一鍵原子套用／移除（`POST /api/v1/ca/firefox-policy/apply`、`/remove`）。
 
 ### 控制平面、診斷、遙測與自動化
 

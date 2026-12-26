@@ -796,9 +796,9 @@ func (d *Daemon) evaluateSingleRule(
 					if d.measureThroughputFn != nil {
 						bps = d.measureThroughputFn(ctx, metrics[idx].IP, port, st.probeHost, probeURL, budget)
 					} else {
-						bps = netprobe.MeasureThroughputWithSNICustom(
+						bps = netprobe.MeasureThroughputWithSNIECH(
 							ctx, lim, metrics[idx].IP, port, st.probeHost, probeURL, budget, cfg.Speed.MaxBytes,
-							useSNIEvasion, effSNIMode, effCustomSNI, nil,
+							useSNIEvasion, effSNIMode, effCustomSNI, d.echProbeOptions(), nil,
 						)
 					}
 					if bps > 0 {
@@ -1204,7 +1204,7 @@ func (d *Daemon) verifyTLSBatchForDomainsCustom(
 					if !useSNIEvasion {
 						modeForProbe = "real"
 					}
-					batchRes := netprobe.VerifyTLSBatchWithSNIEvasionCustom(ctx, lim, m.IP, port, eligibleHosts, modeForProbe, customSNI, timeout, nil)
+					batchRes := netprobe.VerifyTLSBatchWithSNIEvasionECH(ctx, lim, m.IP, port, eligibleHosts, modeForProbe, customSNI, d.echProbeOptions(), timeout, nil)
 					for k, dIdx := range eligibleIdxs {
 						if k < len(batchRes) {
 							domResults[dIdx] = batchRes[k]

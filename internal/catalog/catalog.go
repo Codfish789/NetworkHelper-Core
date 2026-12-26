@@ -361,9 +361,9 @@ func ValidateRule(r v1.Rule) error {
 	}
 	if sm := strings.ToLower(strings.TrimSpace(r.SNIMode)); sm != "" {
 		switch sm {
-		case "auto", "real", "random", "empty", "fragment", "passthrough":
+		case "auto", "real", "random", "empty", "fragment", "passthrough", "ech":
 		default:
-			return fmt.Errorf("rule %q has invalid sniMode %q (use auto, real, random, empty, fragment, or passthrough)", id, r.SNIMode)
+			return fmt.Errorf("rule %q has invalid sniMode %q (use auto, real, random, empty, fragment, passthrough, or ech)", id, r.SNIMode)
 		}
 	}
 	if md := strings.ToLower(strings.TrimSpace(r.Mode)); md != "" {

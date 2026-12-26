@@ -237,7 +237,85 @@ const (
 	primaryDialHeadStart        = 80 * time.Millisecond
 	fallbackDialStepDelay       = 60 * time.Millisecond
 	upstreamTLSHandshakeTimeout = 5 * time.Second
+	echAutoLookupTimeout        = 800 * time.Millisecond
+	echExplicitLookupTimeout    = 3 * time.Second
+	echRetryCacheTTL            = 5 * time.Minute
 )
+
+func (s *Server) lookupECHConfig(ctx context.Context, domain string, budget time.Duration) ([]byte, error) {
+	if s.echLookup == nil {
+		return nil, fmt.Errorf("ech_unavailable: ECH resolver not configured")
+	}
+	lCtx, cancel := context.WithTimeout(stripContextValues(ctx), budget)
+	defer cancel()
+	cfg, err := s.echLookup(lCtx, domain)
+	if err != nil {
+		return nil, err
+	}
+	if len(cfg) == 0 {
+		return nil, fmt.Errorf("ech_unavailable: no ECHConfigList published for %s", domain)
+	}
+	return cfg, nil
+}
+
+func (s *Server) updateECHConfig(domain string, retryConfigList []byte, ttl time.Duration) {
+	if s.echUpdate != nil && len(retryConfigList) > 0 {
+		s.echUpdate(domain, append([]byte(nil), retryConfigList...), ttl)
+	}
+}
+
+func (s *Server) dialECHHandshakeWithRetry(
+	gen *proxyGeneration,
+	ctx context.Context,
+	rawConn net.Conn,
+	upIP string,
+	domain string,
+	port int,
+	echConfigList []byte,
+	nextProtos []string,
+) (net.Conn, error) {
+	tlsCfg := gen.sniStrategy.BuildECHTLSConfig(domain, echConfigList, nextProtos)
+	tlsConn := tls.Client(rawConn, tlsCfg)
+	hsCtx, cancel := context.WithTimeout(ctx, upstreamTLSHandshakeTimeout)
+	err := tlsConn.HandshakeContext(hsCtx)
+	cancel()
+	if err == nil {
+		return tlsConn, nil
+	}
+	_ = rawConn.Close()
+
+	var echRej *tls.ECHRejectionError
+	if errors.As(err, &echRej) && len(echRej.RetryConfigList) > 0 && ctx.Err() == nil {
+		retryCfg := append([]byte(nil), echRej.RetryConfigList...)
+		s.updateECHConfig(domain, retryCfg, echRetryCacheTTL)
+
+		var d net.Dialer
+		dialCtx, dCancel := context.WithTimeout(ctx, upstreamTLSHandshakeTimeout)
+		retryRaw, derr := d.DialContext(dialCtx, "tcp", net.JoinHostPort(upIP, strconv.Itoa(port)))
+		dCancel()
+		if derr != nil {
+			return nil, fmt.Errorf("ech_rejected (retry TCP dial failed: %v): %w", derr, err)
+		}
+		retryTLSCfg := gen.sniStrategy.BuildECHTLSConfig(domain, retryCfg, nextProtos)
+		retryTLS := tls.Client(retryRaw, retryTLSCfg)
+		rHsCtx, rCancel := context.WithTimeout(ctx, upstreamTLSHandshakeTimeout)
+		rerr := retryTLS.HandshakeContext(rHsCtx)
+		rCancel()
+		if rerr == nil {
+			return retryTLS, nil
+		}
+		_ = retryRaw.Close()
+		var echRej2 *tls.ECHRejectionError
+		if errors.As(rerr, &echRej2) {
+			return nil, fmt.Errorf("ech_rejected for %s: %w", domain, rerr)
+		}
+		return nil, rerr
+	}
+	if errors.As(err, &echRej) {
+		return nil, fmt.Errorf("ech_rejected for %s: %w", domain, err)
+	}
+	return nil, err
+}
 
 func (s *Server) dialUpstreamTCP(ctx context.Context, domain string, port int) (net.Conn, string, error) {
 	return s.dialUpstreamTCPExcluding(ctx, domain, port, nil)
@@ -546,7 +624,58 @@ func (s *Server) dialUpstreamTLSInfo(gen *proxyGeneration, ctx context.Context, 
 	effSNIMode, customSNI, hasExplicitMode := s.effectiveSNIModeForHost(gen, domain)
 	modes := gen.sniStrategy.AttemptOrderForMode(domain, effSNIMode, customSNI, hasExplicitMode)
 	autoMode := effSNIMode == "auto" || effSNIMode == ""
-	// When a single fixed SNI mode is configured (e.g. "empty" or "random"), allow trying a second
+	explicitECH := effSNIMode == "ech"
+
+	var echConfigList []byte
+	if explicitECH {
+		var echErr error
+		echConfigList, echErr = s.lookupECHConfig(ctx, domain, echExplicitLookupTimeout)
+		if echErr != nil || len(echConfigList) == 0 {
+			if echErr == nil {
+				echErr = fmt.Errorf("ech_unavailable: no ECHConfigList available for %s", domain)
+			} else if !strings.Contains(echErr.Error(), "ech_unavailable") {
+				echErr = fmt.Errorf("ech_unavailable: %w", echErr)
+			}
+			s.emitLog("debug", fmt.Sprintf("Upstream ECH config unavailable for %s", domain), map[string]any{
+				"host":       domain,
+				"sniMode":    "ech",
+				"outcome":    "ech_unavailable",
+				"durationMs": time.Since(start).Milliseconds(),
+				"error":      echErr.Error(),
+			})
+			return nil, "", "ech", echErr
+		}
+	} else if autoMode && s.echLookup != nil {
+		cachedMode := gen.sniStrategy.CachedMode(domain)
+		if cachedMode == "" || cachedMode == "ech" {
+			if cfg, err := s.lookupECHConfig(ctx, domain, echAutoLookupTimeout); err == nil && len(cfg) > 0 {
+				echConfigList = cfg
+				hasECH := false
+				for _, m := range modes {
+					if m == "ech" {
+						hasECH = true
+						break
+					}
+				}
+				if !hasECH {
+					modes = append([]string{"ech"}, modes...)
+				}
+			} else if cachedMode == "ech" {
+				// Cached ECH is no longer available; strip "ech" from auto attempt list cleanly.
+				filtered := make([]string, 0, len(modes))
+				for _, m := range modes {
+					if m != "ech" {
+						filtered = append(filtered, m)
+					}
+				}
+				if len(filtered) > 0 {
+					modes = filtered
+				}
+			}
+		}
+	}
+
+	// When a single fixed SNI mode is configured (e.g. "empty", "random", or "ech"), allow trying a second
 	// candidate IP if the first IP accepted synthetic local TCP but failed TLS handshake.
 	singleMode := len(modes) == 1
 	attemptModes := append([]string(nil), modes...)
@@ -624,6 +753,49 @@ func (s *Server) dialUpstreamTLSInfo(gen *proxyGeneration, ctx context.Context, 
 		}
 		triedIPMode[upIP+"|"+mode] = true
 		lastIP = upIP
+		if mode == "ech" {
+			if len(echConfigList) == 0 {
+				_ = rawConn.Close()
+				if autoMode {
+					continue
+				}
+				lastErr = fmt.Errorf("ech_unavailable: no ECHConfigList available for %s", domain)
+				break
+			}
+			tlsConn, echErr := s.dialECHHandshakeWithRetry(gen, ctx, rawConn, upIP, domain, port, echConfigList, nextProtos)
+			if echErr == nil {
+				gen.clearIPUnhealthy(upIP)
+				gen.sniStrategy.RecordSuccessForMode(domain, effSNIMode, "ech")
+				gen.setLastHostIP(domain, upIP)
+				s.stats.RecordSNIHit("ech")
+				s.emitLog("debug", fmt.Sprintf("Upstream TLS 1.3 ECH handshake succeeded for %s", domain), map[string]any{
+					"host":       domain,
+					"upstream":   upIP,
+					"sniMode":    "ech",
+					"outcome":    "tls_ech_connected",
+					"durationMs": time.Since(start).Milliseconds(),
+				})
+				return tlsConn, upIP, "ech", nil
+			}
+			lastErr = echErr
+			var echRej *tls.ECHRejectionError
+			if errors.As(echErr, &echRej) {
+				if autoMode {
+					// ECH rejected by server: keep upIP healthy and fall back cleanly to next SNI strategy.
+					continue
+				}
+				// Explicit "ech" mode already retried once with RetryConfigList; fail clearly.
+				break
+			}
+			if !singleMode && isSNIOrCertRejection(echErr) {
+				continue
+			}
+			markFailedIP(upIP)
+			if !isSNIOrCertRejection(echErr) {
+				gen.markIPUnhealthy(upIP, unhealthyIPCooldown)
+			}
+			continue
+		}
 		tlsCfg := gen.sniStrategy.BuildTLSConfigWithCustomSNI(domain, mode, customSNI, nextProtos)
 		var wireConn net.Conn = rawConn
 		if mode == "fragment" {

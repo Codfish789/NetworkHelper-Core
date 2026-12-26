@@ -21,7 +21,7 @@ internal/control              HTTP/1.1 + SSE Control API v1 over Loopback/UDS/Na
         ▼
 internal/runtime              Daemon facade, Job orchestrator, Preview planner,
         │                     Pipeline, Scheduler, EventBus, LogRing, Doctor
-        ├──► internal/dns/{wire,resolver,localdns} RFC 1035/HTTPS(65) codec + DoH/DoT/UDP/System cascade + loopback DNS forwarder
+        ├──► internal/dns/{wire,resolver,localdns,sysdns} RFC 1035/HTTPS(65) ECH codec + DoH/DoT/UDP cascade + loopback DNS (TCP reuse, private passthrough) + OS system DNS auto-switch/rollback
         ├──► internal/netprobe              TCP/ICMP/TLS/SNI/Throughput/Scorer/8+ Multi-CDN pools
         ├──► internal/hosts                 Managed marker blocks (dual-stack loopback), backups, multi-OS DNS flush
         ├──► internal/proxy                 Loopback MITM/passthrough/HTTP CONNECT+SOCKS5 proxy, extraPorts, QUIC drop, traffic stats, CA rotation, OS/NSS/Firefox trust

@@ -24,7 +24,7 @@
 
 ### 名前解決・プローブパイプライン
 
-1. **階層型暗号化 DNS カスケード**：純 Go の RFC 1035 ワイヤコーデックにより候補 A/AAAA レコードを解決します。暗号化プライマリ層（RFC 8484 DoH / RFC 7858 DoT、早期終了クォーラム対応）を優先し、必要に応じてパブリック UDP DNS・システムリゾルバへフォールバックし、singleflight 重複排除・TTL キャッシュおよびヒット率テレメトリを備えます。オプションのループバック DNS フォワーダ（`dnsServer.listen`）は完全一致および `*.example.com` ワイルドカード規則を解決し、高速化ドメインの `HTTPS`/`SVCB` QUIC アップグレード通知を抑制します。
+1. **階層型暗号化 DNS カスケード**：RFC 8484 DoH / RFC 7858 DoT 優先の名前解決と singleflight・TTL・ECH（`HTTPS` Type 65）キャッシュを備えます。ループバック DNS フォワーダ（`dnsServer.listen`）は RFC 7766 TCP 再利用・ワイルドカード・QUIC 抑制・ループ防止付きプライベート/LAN ドメイン転送（`privateDomains` / `allowPrivateForward`）および OS システム DNS 自動切替・クラッシュ復旧（`autoConfigureSystemDns`、ループバック 53 ポート限定）に対応します。
 2. **マルチプロバイダおよびカスタム CDN エッジ IP プール**：8 つの組み込み CDN プロバイダ（`cloudflare`、`fastly`、`cloudfront`、`akamai`、`gcore`、`bunny`、`google-gfe`、`azure-frontdoor`）に加え、`probe.cdnCustomIPs` および `probe.cdnSources` で定義したカスタム CDN プロバイダ ID（`^[a-z0-9][a-z0-9-]{1,31}$`）を展開します。
 3. **複数ラウンド並列プローブとルール別上書き**：TCP 接続、オプション ICMP、TLS-SNI 証明書検証、および最大 3 ドメインのフォールバック付き HTTPS ダウンロード速度測定を並列実行します。ルールごとに `mode`・`sniMode`・`customSni`・`preferFamily`・`tlsCheck`・`cdnProvider`・`excludeDomains`・ワイルドカードを上書きでき、ローカル TUN の擬似 TCP 遅延を除外して実際のリモート TLS ハンドシェイク RTT で順位付けします。
 
@@ -32,10 +32,10 @@
 
 - **トランザクション型 Hosts 管理**：OS ファイルロック（`flock` / `LockFileEx`）とアトミック置換により `#networkhelper-start`〜`#networkhelper-end` ブロックを安全に更新します。オプションのデュアルスタック・ループバック出力（`hosts.dualStackLoopback: true` で `loopbackIP` と `::1` を併記し `[::1]` プロキシを自動併設）、プレビュー後コミット、不変ベースラインバックアップ、時点バックアップ、マルチ OS DNS キャッシュフラッシュに対応します。
 - **フェイルクローズ・ループバック TLS リバースプロキシ & フォワードプロキシ**：
-  - **リバースプロキシ（`proxy.listen`、`proxy.httpListen`、`proxy.extraPorts`）**：ループバックのみにバインドし（`extraPorts` で追加最大 8 HTTPS ポート対応）、`auto` / `real` / `random` / `empty` / `fragment` / `passthrough` の SNI 回避戦略と実ホスト名証明書検証を実施します。`passthrough` はローカル Root CA 不要のゼロ MITM ClientHello SNI フラグメント転送を提供し、HTTP/2 レスポンス Trailer（gRPC）も完全透過します。
+  - **リバースプロキシ（`proxy.listen`、`proxy.httpListen`、`proxy.extraPorts`）**：ループバック限定で `auto` / `ech`（ネイティブ TLS 1.3 RFC 9460 暗号化 ClientHello＋自動リトライ）/ `real` / `random` / `empty` / `fragment` / `passthrough` を提供し、HTTP/2 Trailer（gRPC）も透過します。
   - **ローカル QUIC 遮断（`proxy.blockQuic`）**：HTTPS ポートのループバック UDP ソケットでローカル QUIC パケットを破棄し、ブラウザを即座に TCP/443 へフォールバックさせます。
   - **ループバック・フォワードプロキシ（`proxy.forwardListen`）**：HTTP `CONNECT` と SOCKS5（`CONNECT` IPv4/ドメイン/IPv6）を自動判別し、許可リストと SSRF 公衆 IP 検証・Core 最適化アップストリーム IP・ゼロ MITM ClientHello SNI 分割を適用します。
-  - **CA トラスト管理**：Root CA 生成・ローテーション、OS / Chromium NSS トラストストア登録（Windows 非昇格時は `CurrentUser\Root` へ自動フォールバック）、Firefox Enterprise ポリシー出力（`GET /api/v1/ca/firefox-policy`）を提供します。
+  - **CA トラスト管理**：Root CA 生成・ローテーション、OS / Chromium NSS 登録（Windows 非昇格時は `CurrentUser\Root` 自動フォールバック）、統合公開 CA バンドル出力（`GET /api/v1/ca/bundle`）、および Firefox Enterprise ポリシーのワンクリック適用／削除（`POST /api/v1/ca/firefox-policy/apply`・`/remove`）を提供します。
 
 ### コントロールプレーン・診断・テレメトリ・自動化
 

@@ -122,7 +122,7 @@ type ProxyConfig struct {
 	NSSUser                  string   `yaml:"nssUser,omitempty" json:"nssUser,omitempty"`         // Optional Linux username whose Chromium NSS DB (~/.pki/nssdb) is targeted in user mode; cleared in service mode
 	NSSDataHome              string   `yaml:"nssDataHome,omitempty" json:"nssDataHome,omitempty"` // Optional Linux base directory containing .pki/nssdb or pki/nssdb in user mode; cleared in service mode
 	InsecureUpstream         bool     `yaml:"insecureUpstream" json:"insecureUpstream"`
-	SNIMode                  string   `yaml:"sniMode" json:"sniMode"` // auto | real | random | empty | fragment | passthrough
+	SNIMode                  string   `yaml:"sniMode" json:"sniMode"` // auto | real | random | empty | fragment | passthrough | ech
 	AllowedDomains           []string `yaml:"allowedDomains,omitempty" json:"allowedDomains,omitempty"`
 	AllowAll                 bool     `yaml:"allowAll" json:"allowAll"`
 	IdleTimeoutSec           int      `yaml:"idleTimeoutSec" json:"idleTimeoutSec"`
@@ -132,25 +132,50 @@ type ProxyConfig struct {
 
 // DNSServerConfig configures the optional lightweight loopback DNS forwarder (disabled by default).
 type DNSServerConfig struct {
-	Enabled bool   `yaml:"enabled" json:"enabled"`
-	Listen  string `yaml:"listen" json:"listen"`
+	Enabled                bool     `yaml:"enabled" json:"enabled"`
+	Listen                 string   `yaml:"listen" json:"listen"`
+	AutoConfigureSystemDNS bool     `yaml:"autoConfigureSystemDns" json:"autoConfigureSystemDns"`
+	AllowPrivateForward    bool     `yaml:"allowPrivateForward" json:"allowPrivateForward"`
+	PrivateDomains         []string `yaml:"privateDomains,omitempty" json:"privateDomains,omitempty"`
 }
 
 // DNSServerPatch applies explicit partial updates to DNSServerConfig.
 type DNSServerPatch struct {
-	Enabled *bool   `json:"enabled,omitempty"`
-	Listen  *string `json:"listen,omitempty"`
+	Enabled                *bool     `json:"enabled,omitempty"`
+	Listen                 *string   `json:"listen,omitempty"`
+	AutoConfigureSystemDNS *bool     `json:"autoConfigureSystemDns,omitempty"`
+	AllowPrivateForward    *bool     `json:"allowPrivateForward,omitempty"`
+	PrivateDomains         *[]string `json:"privateDomains,omitempty"`
 }
 
 // DNSServerStatus reports live status of the optional loopback DNS forwarder.
 type DNSServerStatus struct {
-	Running         bool   `json:"running"`
-	Enabled         bool   `json:"enabled"`
-	Listen          string `json:"listen"`
-	Queries         int64  `json:"queries"`
-	RuleHits        int64  `json:"ruleHits"`
-	HTTPSSuppressed int64  `json:"httpsSuppressed,omitempty"`
-	LastError       string `json:"lastError,omitempty"`
+	Running                bool     `json:"running"`
+	Enabled                bool     `json:"enabled"`
+	Listen                 string   `json:"listen"`
+	AutoConfigureSystemDNS bool     `json:"autoConfigureSystemDns"`
+	AllowPrivateForward    bool     `json:"allowPrivateForward"`
+	PrivateDomains         []string `json:"privateDomains,omitempty"`
+	SystemDNSActive        bool     `json:"systemDnsActive"`
+	SystemDNSInterfaces    []string `json:"systemDnsInterfaces,omitempty"`
+	SystemDNSError         string   `json:"systemDnsError,omitempty"`
+	Queries                int64    `json:"queries"`
+	RuleHits               int64    `json:"ruleHits"`
+	HTTPSSuppressed        int64    `json:"httpsSuppressed,omitempty"`
+	PrivateForwarded       int64    `json:"privateForwarded"`
+	LastError              string   `json:"lastError,omitempty"`
+}
+
+// SystemDNSResult reports the outcome of applying or restoring OS system DNS settings.
+type SystemDNSResult struct {
+	Applied         bool     `json:"applied"`
+	Restored        bool     `json:"restored"`
+	Active          bool     `json:"active"`
+	Interfaces      []string `json:"interfaces,omitempty"`
+	OriginalServers []string `json:"originalServers,omitempty"`
+	BackupPath      string   `json:"backupPath,omitempty"`
+	Message         string   `json:"message,omitempty"`
+	Error           string   `json:"error,omitempty"`
 }
 
 // ProbePatch applies explicit partial updates to ProbeConfig.
@@ -900,6 +925,17 @@ type FirefoxPolicyResponse struct {
 	CertPath   string            `json:"certPath"`
 }
 
+// FirefoxPolicyApplyResponse reports the outcome of applying or removing the Firefox Enterprise policy.
+type FirefoxPolicyApplyResponse struct {
+	Applied         bool   `json:"applied"`
+	Removed         bool   `json:"removed"`
+	Installed       bool   `json:"installed"`
+	Path            string `json:"path,omitempty"`
+	CertPath        string `json:"certPath,omitempty"`
+	Message         string `json:"message,omitempty"`
+	RestartRequired bool   `json:"restartRequired"`
+}
+
 // ProbeHistoryPoint records one historical summary sample from a probe, apply, speedtest, or health run.
 type ProbeHistoryPoint struct {
 	Timestamp    time.Time `json:"timestamp"`
@@ -919,22 +955,25 @@ type DiagnosticsHistoryResponse struct {
 
 // CAStatus is a strictly read-only inspection snapshot of local root CA & trust.
 type CAStatus struct {
-	CADir             string    `json:"caDir"`
-	CertPath          string    `json:"certPath"`
-	KeyPath           string    `json:"keyPath"`
-	Exists            bool      `json:"exists"`
-	Valid             bool      `json:"valid"`
-	PermissionsSafe   bool      `json:"permissionsSafe"`
-	FingerprintSHA256 string    `json:"fingerprintSha256,omitempty"`
-	Subject           string    `json:"subject,omitempty"`
-	NotBefore         time.Time `json:"notBefore,omitzero"`
-	NotAfter          time.Time `json:"notAfter,omitzero"`
-	SystemTrusted     bool      `json:"systemTrusted"`
-	SystemUntrusted   bool      `json:"systemUntrusted,omitempty"`
-	SystemTrustDetail string    `json:"systemTrustDetail,omitempty"`
-	NSSTrusted        bool      `json:"nssTrusted"`
-	NSSDetail         string    `json:"nssDetail,omitempty"`
-	Error             string    `json:"error,omitempty"`
+	CADir                  string    `json:"caDir"`
+	CertPath               string    `json:"certPath"`
+	KeyPath                string    `json:"keyPath"`
+	BundlePath             string    `json:"bundlePath,omitempty"`
+	Exists                 bool      `json:"exists"`
+	Valid                  bool      `json:"valid"`
+	PermissionsSafe        bool      `json:"permissionsSafe"`
+	FingerprintSHA256      string    `json:"fingerprintSha256,omitempty"`
+	Subject                string    `json:"subject,omitempty"`
+	NotBefore              time.Time `json:"notBefore,omitzero"`
+	NotAfter               time.Time `json:"notAfter,omitzero"`
+	SystemTrusted          bool      `json:"systemTrusted"`
+	SystemUntrusted        bool      `json:"systemUntrusted,omitempty"`
+	SystemTrustDetail      string    `json:"systemTrustDetail,omitempty"`
+	NSSTrusted             bool      `json:"nssTrusted"`
+	NSSDetail              string    `json:"nssDetail,omitempty"`
+	FirefoxPolicyInstalled bool      `json:"firefoxPolicyInstalled"`
+	FirefoxPolicyPath      string    `json:"firefoxPolicyPath,omitempty"`
+	Error                  string    `json:"error,omitempty"`
 }
 
 // RedirectStatus describes loopback 443 redirection state.

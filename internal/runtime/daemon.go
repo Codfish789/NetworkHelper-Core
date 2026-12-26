@@ -23,6 +23,7 @@ import (
 	"github.com/Codfish789/NetworkHelper-Core/internal/config"
 	"github.com/Codfish789/NetworkHelper-Core/internal/dns/localdns"
 	"github.com/Codfish789/NetworkHelper-Core/internal/dns/resolver"
+	"github.com/Codfish789/NetworkHelper-Core/internal/dns/sysdns"
 	"github.com/Codfish789/NetworkHelper-Core/internal/hosts"
 	"github.com/Codfish789/NetworkHelper-Core/internal/i18n"
 	"github.com/Codfish789/NetworkHelper-Core/internal/netguard"
@@ -42,12 +43,14 @@ var (
 
 // DaemonOptions configures a NetworkHelper-Core Daemon runtime.
 type DaemonOptions struct {
-	DataDir    string
-	HostsPath  string // empty = OS default
-	IPCAddress string
-	Mode       string // "user" | "service"
-	LogMirror  io.Writer
-	OnShutdown func()
+	DataDir           string
+	HostsPath         string // empty = OS default
+	IPCAddress        string
+	Mode              string // "user" | "service"
+	LogMirror         io.Writer
+	OnShutdown        func()
+	SysDNSBackend     sysdns.Backend // optional test backend override (nil = host OS backend)
+	FirefoxPolicyPath string         // optional test override for Firefox policies.json path
 }
 
 // Daemon is the top-level runtime facade owning all Core subsystems cleanly via dependency injection.
@@ -72,6 +75,7 @@ type Daemon struct {
 	planner     *PlanRegistry
 	proxySrv    *proxy.Server
 	dnsSrv      *localdns.Server
+	sysdnsMgr   *sysdns.Manager
 	netWatch    *networkWatcher
 	scheduler   *Scheduler
 	subMgr      *SubscriptionManager
@@ -122,7 +126,9 @@ type Daemon struct {
 	diagnoseTCPFn                func(context.Context, string, int, time.Duration) netprobe.TCPMeasurement
 	diagnoseStrategyFn           func(context.Context, string, int, string, string, string, time.Duration) netprobe.TLSResult
 	diagnoseECHFn                func(context.Context, string) bool
+	diagnoseECHConfigFn          func(context.Context, string) ([]byte, error)
 	diagnoseAllowLoopback        bool
+	firefoxPolicyPath            string
 }
 
 // NewDaemon initializes and wires all Core subsystems for dataDir.
@@ -218,6 +224,12 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 		optimizedUpstreams: cloneUpstreamsMap(stateDoc.OptimizedUpstreams),
 		lastAppliedAt:      stateDoc.LastAppliedAt,
 		restoreOnStartup:   stateDoc.RestoreOnStartup,
+		firefoxPolicyPath:  strings.TrimSpace(opts.FirefoxPolicyPath),
+	}
+	if opts.SysDNSBackend != nil {
+		d.sysdnsMgr = sysdns.NewManagerWithBackend(opts.DataDir, opts.SysDNSBackend)
+	} else {
+		d.sysdnsMgr = sysdns.NewManager(opts.DataDir)
 	}
 	d.history.Load(stateDoc.ProbeHistory)
 	d.alerts = NewAlertManager(d)
@@ -225,6 +237,17 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 
 	d.proxySrv = proxy.NewServer(proxy.ServerOptions{
 		UpstreamResolver: d,
+		ECHLookup: func(ctx context.Context, domain string) ([]byte, error) {
+			if cas := d.currentResolver(); cas != nil {
+				return cas.LookupECHConfig(ctx, domain)
+			}
+			return nil, nil
+		},
+		ECHUpdate: func(domain string, retryConfigList []byte, ttl time.Duration) {
+			if cas := d.currentResolver(); cas != nil {
+				cas.UpdateECHConfig(domain, retryConfigList, ttl)
+			}
+		},
 		OnLog: func(level, msg string, fields map[string]any) {
 			switch level {
 			case "debug":
@@ -241,6 +264,18 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 	d.dnsSrv = localdns.NewServer(localdns.Options{
 		Lookup:   d.LookupLocalDNS,
 		Resolver: d.currentResolver,
+		PrivateUpstreams: func(ctx context.Context) ([]string, bool) {
+			if d.sysdnsMgr == nil {
+				return nil, false
+			}
+			st := d.sysdnsMgr.Status()
+			if st.Active {
+				return st.OriginalServers, true
+			}
+			return d.sysdnsMgr.DiscoverSystemDNSServers(ctx), false
+		},
+		AllowPrivateForward: initCfg.DNSServer.AllowPrivateForward,
+		PrivateDomains:      initCfg.DNSServer.PrivateDomains,
 		OnLog: func(level, msg string, fields map[string]any) {
 			switch level {
 			case "debug":
@@ -283,14 +318,45 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 	d.restoreNetguardLoopback = netguard.SetManagedLoopbackHostChecker(d.isManagedLoopbackHost)
 
 	cfg, _ := cfgStore.Snapshot()
+	// Crash recovery: if a prior crash left sysdns_backup.json on disk while local DNS or
+	// system DNS auto-configure is disabled, restore OS DNS immediately so the host is never stranded.
+	if d.sysdnsMgr != nil && d.sysdnsMgr.HasBackup() && (!cfg.DNSServer.Enabled || !cfg.DNSServer.AutoConfigureSystemDNS) {
+		rCtx, rCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		res, rerr := d.sysdnsMgr.Restore(rCtx)
+		rCancel()
+		if rerr != nil {
+			logs.Warn("sysdns", fmt.Sprintf("Startup crash recovery failed to restore system DNS: %v", rerr), map[string]any{"error": rerr.Error()})
+			d.auditLog.Record("dns.system_recover", "startup", "error", rerr.Error(), nil)
+		} else if res.Restored {
+			logs.Info("sysdns", "Recovered orphaned system DNS backup on startup", map[string]any{"interfaces": res.Interfaces})
+			d.auditLog.Record("dns.system_recover", "startup", "ok", res.Message, nil)
+		}
+	}
 	if cfg.Proxy.Enabled || cfg.Modes.SNIGuard {
 		if perr := d.StartProxy(); perr != nil {
 			logs.Warn("proxy", fmt.Sprintf("Auto-start local proxy failed: %v", perr), map[string]any{"error": perr.Error()})
 		}
 	}
+	d.dnsSrv.ApplyConfig(cfg.DNSServer)
 	if cfg.DNSServer.Enabled {
 		if derr := d.dnsSrv.Start(cfg.DNSServer.Listen); derr != nil {
 			logs.Warn("localdns", fmt.Sprintf("Auto-start local DNS forwarder failed: %v", derr), map[string]any{"listen": cfg.DNSServer.Listen, "error": derr.Error()})
+			if d.sysdnsMgr != nil && d.sysdnsMgr.HasBackup() {
+				rCtx, rCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				_, _ = d.sysdnsMgr.Restore(rCtx)
+				rCancel()
+			}
+		} else if cfg.DNSServer.AutoConfigureSystemDNS && d.sysdnsMgr != nil {
+			aCtx, aCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			res, aerr := d.sysdnsMgr.Apply(aCtx, cfg.DNSServer.Listen)
+			aCancel()
+			if aerr != nil {
+				logs.Warn("sysdns", fmt.Sprintf("Auto-configure system DNS failed: %v", aerr), map[string]any{"listen": cfg.DNSServer.Listen, "error": aerr.Error()})
+				d.auditLog.Record("dns.system_apply", "startup", "error", aerr.Error(), nil)
+			} else {
+				logs.Info("sysdns", res.Message, map[string]any{"interfaces": res.Interfaces})
+				d.auditLog.Record("dns.system_apply", "startup", "ok", res.Message, nil)
+			}
 		}
 	}
 	d.netWatch.Start()
@@ -350,6 +416,17 @@ func (d *Daemon) Close(ctx context.Context) error {
 			stopBudget = 200 * time.Millisecond
 		}
 	}
+	// Always restore OS system DNS before stopping localdns so clients never experience a blackhole.
+	if d.sysdnsMgr != nil && (d.sysdnsMgr.Active() || d.sysdnsMgr.HasBackup()) {
+		rCtx, rCancel := context.WithTimeout(context.WithoutCancel(ctx), daemonCloseRestoreTimeout)
+		if res, rerr := d.sysdnsMgr.Restore(rCtx); rerr != nil {
+			d.logs.Error("sysdns", fmt.Sprintf("Failed to restore system DNS during shutdown: %v", rerr), map[string]any{"error": rerr.Error()})
+		} else if res.Restored {
+			d.logs.Info("sysdns", "Restored system DNS during shutdown", map[string]any{"interfaces": res.Interfaces})
+		}
+		rCancel()
+	}
+
 	var stopWG sync.WaitGroup
 	stopOne := func(fn func()) {
 		stopWG.Add(1)
@@ -1517,7 +1594,7 @@ func (d *Daemon) Snapshot(ctx context.Context) v1.Snapshot {
 		Groups:            groups,
 		Hosts:             hostsStatus,
 		Proxy:             d.proxySrv.Status(),
-		DNSServer:         d.dnsSrv.Status(cfg.DNSServer),
+		DNSServer:         d.DNSServerStatus(),
 		Alerts:            d.alerts.Status(),
 		CA:                d.CAStatus(ctx),
 		Redirect:          d.checkRedirectStatus(ctx, cfg),
@@ -1903,6 +1980,15 @@ func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v
 			if req.DNSServer.Listen != nil {
 				c.DNSServer.Listen = *req.DNSServer.Listen
 			}
+			if req.DNSServer.AutoConfigureSystemDNS != nil {
+				c.DNSServer.AutoConfigureSystemDNS = *req.DNSServer.AutoConfigureSystemDNS
+			}
+			if req.DNSServer.AllowPrivateForward != nil {
+				c.DNSServer.AllowPrivateForward = *req.DNSServer.AllowPrivateForward
+			}
+			if req.DNSServer.PrivateDomains != nil {
+				c.DNSServer.PrivateDomains = append([]string(nil), (*req.DNSServer.PrivateDomains)...)
+			}
 		}
 		if req.Alerts != nil {
 			ap := req.Alerts
@@ -2058,7 +2144,7 @@ func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v
 	schedChanged := before.Scheduler != updated.Scheduler
 	ipChanged := ipAutoUpdateConfigChanged(before.IPAutoUpdate, updated.IPAutoUpdate)
 	speedChanged := before.SpeedTestSchedule != updated.SpeedTestSchedule
-	dnsSrvChanged := before.DNSServer != updated.DNSServer
+	dnsSrvChanged := dnsServerConfigChanged(before.DNSServer, updated.DNSServer)
 	updated.Control.SecretConfigured = d.isSecretConfigured() || strings.TrimSpace(updated.Control.Secret) != ""
 	updated.Alerts.TokenConfigured = strings.TrimSpace(updated.Alerts.Token) != ""
 	updated.Alerts.URL = scrubURLSecrets(updated.Alerts.URL)
@@ -2085,9 +2171,27 @@ func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v
 		d.speedSched.Reconfigure(updated.SpeedTestSchedule)
 	}
 	if dnsSrvChanged {
+		if (!updated.DNSServer.Enabled || !updated.DNSServer.AutoConfigureSystemDNS) && d.sysdnsMgr != nil && (d.sysdnsMgr.Active() || d.sysdnsMgr.HasBackup()) {
+			rCtx, rCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			if res, rerr := d.sysdnsMgr.Restore(rCtx); rerr != nil {
+				d.logs.Warn("sysdns", fmt.Sprintf("Failed to restore system DNS after config change: %v", rerr), map[string]any{"error": rerr.Error()})
+			} else if res.Restored {
+				d.logs.Info("sysdns", res.Message, map[string]any{"interfaces": res.Interfaces})
+			}
+			rCancel()
+		}
 		if derr := d.dnsSrv.Reconfigure(updated.DNSServer); derr != nil {
 			d.logs.Warn("localdns", fmt.Sprintf("Failed to reconfigure local DNS forwarder: %v", derr), map[string]any{"listen": updated.DNSServer.Listen, "error": derr.Error()})
+		} else if updated.DNSServer.Enabled && updated.DNSServer.AutoConfigureSystemDNS && d.sysdnsMgr != nil {
+			aCtx, aCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			if res, aerr := d.sysdnsMgr.Apply(aCtx, updated.DNSServer.Listen); aerr != nil {
+				d.logs.Warn("sysdns", fmt.Sprintf("Failed to auto-configure system DNS: %v", aerr), map[string]any{"listen": updated.DNSServer.Listen, "error": aerr.Error()})
+			} else {
+				d.logs.Info("sysdns", res.Message, map[string]any{"interfaces": res.Interfaces})
+			}
+			aCancel()
 		}
+		d.bus.Publish("dns.updated", "", d.DNSServerStatus())
 	}
 	return resp, nil
 }
@@ -2242,6 +2346,14 @@ func proxyConfigChanged(a, b v1.ProxyConfig) bool {
 		a.SNIMode != b.SNIMode || a.InsecureUpstream != b.InsecureUpstream ||
 		a.IdleTimeoutSec != b.IdleTimeoutSec || a.MaxConnections != b.MaxConnections ||
 		a.ResponseHeaderTimeoutSec != b.ResponseHeaderTimeoutSec
+}
+
+func dnsServerConfigChanged(a, b v1.DNSServerConfig) bool {
+	return a.Enabled != b.Enabled ||
+		a.Listen != b.Listen ||
+		a.AutoConfigureSystemDNS != b.AutoConfigureSystemDNS ||
+		a.AllowPrivateForward != b.AllowPrivateForward ||
+		!equalStringSlices(a.PrivateDomains, b.PrivateDomains)
 }
 
 func ipAutoUpdateConfigChanged(a, b v1.IPAutoUpdateConfig) bool {

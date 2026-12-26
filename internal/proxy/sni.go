@@ -27,7 +27,7 @@ type sniCacheEntry struct {
 // SNIStrategy selects which TLS ClientHello ServerName is sent upstream while ALWAYS
 // verifying the peer certificate chain against the real requested hostname.
 type SNIStrategy struct {
-	mode     string // auto | real | random | empty | fragment | passthrough
+	mode     string // auto | real | random | empty | fragment | passthrough | ech
 	insecure bool
 	rootCAs  *x509.CertPool
 
@@ -39,7 +39,7 @@ type SNIStrategy struct {
 func NewSNIStrategy(mode string, insecure bool, rootCAs *x509.CertPool) *SNIStrategy {
 	mode = strings.ToLower(strings.TrimSpace(mode))
 	switch mode {
-	case "real", "random", "empty", "fragment", "passthrough", "auto":
+	case "real", "random", "empty", "fragment", "passthrough", "ech", "auto":
 	default:
 		mode = "auto"
 	}
@@ -66,7 +66,7 @@ func (s *SNIStrategy) AttemptOrderForMode(realDomain, overrideMode, customSNI st
 		mode = s.mode
 	}
 	switch mode {
-	case "real", "random", "empty", "fragment", "passthrough", "auto":
+	case "real", "random", "empty", "fragment", "passthrough", "ech", "auto":
 	default:
 		mode = "auto"
 	}
@@ -197,6 +197,38 @@ func (s *SNIStrategy) Snapshot() []v1.ProxySNICacheEntry {
 	s.mu.RUnlock()
 	sort.Slice(out, func(i, j int) bool { return out[i].Host < out[j].Host })
 	return out
+}
+
+// CachedMode reports the non-expired cached SNI strategy for realDomain under auto mode, if any.
+func (s *SNIStrategy) CachedMode(realDomain string) string {
+	if s == nil {
+		return ""
+	}
+	key := strings.ToLower(strings.TrimSpace(realDomain))
+	now := time.Now()
+	s.mu.RLock()
+	ent, ok := s.cache[key]
+	s.mu.RUnlock()
+	if ok && now.Before(ent.expiresAt) {
+		return ent.mode
+	}
+	return ""
+}
+
+// BuildECHTLSConfig constructs an upstream TLS 1.3 tls.Config with EncryptedClientHelloConfigList.
+func (s *SNIStrategy) BuildECHTLSConfig(realDomain string, echConfigList []byte, nextProtos []string) *tls.Config {
+	cfg := &tls.Config{
+		ServerName:                     realDomain,
+		MinVersion:                     tls.VersionTLS13,
+		NextProtos:                     nextProtos,
+		EncryptedClientHelloConfigList: append([]byte(nil), echConfigList...),
+	}
+	if s.insecure {
+		cfg.InsecureSkipVerify = true
+	} else {
+		cfg.RootCAs = s.rootCAs
+	}
+	return cfg
 }
 
 // BuildTLSConfig constructs an upstream tls.Config for the given realDomain and attempt mode.

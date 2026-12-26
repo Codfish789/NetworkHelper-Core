@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Codfish789/NetworkHelper-Core/internal/config"
+	"github.com/Codfish789/NetworkHelper-Core/internal/dns/sysdns"
 	"github.com/Codfish789/NetworkHelper-Core/internal/netprobe"
 	"github.com/Codfish789/NetworkHelper-Core/internal/proxy"
 	"github.com/Codfish789/NetworkHelper-Core/internal/redirect"
@@ -169,6 +170,77 @@ func (d *Daemon) ResetProxyStats() {
 	d.auditLog.Record("proxy.stats_reset", "api", "ok", "reset proxy traffic stats", nil)
 }
 
+// DNSServerStatus returns the combined live status of localdns and system DNS auto-switching.
+func (d *Daemon) DNSServerStatus() v1.DNSServerStatus {
+	cfg, _ := d.cfgStore.Snapshot()
+	st := d.dnsSrv.Status(cfg.DNSServer)
+	if d.sysdnsMgr != nil {
+		sysSt := d.sysdnsMgr.Status()
+		st.SystemDNSActive = sysSt.Active
+		st.SystemDNSInterfaces = sysSt.Interfaces
+		st.SystemDNSError = sysSt.LastError
+	}
+	return st
+}
+
+func mapSysDNSAPIError(err error) error {
+	switch {
+	case errors.Is(err, sysdns.ErrUnsupportedPlatform):
+		return v1.NewAPIError(v1.ErrCodeUnsupportedPlatform, err.Error(), false, nil)
+	case errors.Is(err, sysdns.ErrPermissionDenied):
+		return v1.NewAPIError(v1.ErrCodeHostsPermissionDenied, err.Error(), false, nil)
+	default:
+		return v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), false, nil)
+	}
+}
+
+// ApplySystemDNS validates loopback port-53 binding and switches host OS DNS to localdns.
+func (d *Daemon) ApplySystemDNS(ctx context.Context) (v1.SystemDNSResult, error) {
+	cfg, _ := d.cfgStore.Snapshot()
+	if _, verr := sysdns.ValidateTargetListen(cfg.DNSServer.Listen); verr != nil {
+		d.auditLog.Record("dns.system_apply", "api", "error", verr.Error(), nil)
+		return v1.SystemDNSResult{Error: verr.Error()}, v1.NewAPIError(v1.ErrCodeValidationFailed, verr.Error(), false, nil)
+	}
+	dnsSt := d.dnsSrv.Status(cfg.DNSServer)
+	if !dnsSt.Running {
+		msg := "local DNS forwarder must be enabled and running before applying system DNS"
+		d.auditLog.Record("dns.system_apply", "api", "error", msg, nil)
+		return v1.SystemDNSResult{Error: msg}, v1.NewAPIError(v1.ErrCodeValidationFailed, msg, false, nil)
+	}
+	if d.sysdnsMgr == nil {
+		return v1.SystemDNSResult{Error: sysdns.ErrUnsupportedPlatform.Error()}, v1.NewAPIError(v1.ErrCodeUnsupportedPlatform, sysdns.ErrUnsupportedPlatform.Error(), false, nil)
+	}
+	res, err := d.sysdnsMgr.Apply(ctx, cfg.DNSServer.Listen)
+	if err != nil {
+		d.auditLog.Record("dns.system_apply", "api", "error", err.Error(), nil)
+		d.logs.Warn("sysdns", fmt.Sprintf("Apply system DNS failed: %v", err), map[string]any{"listen": cfg.DNSServer.Listen, "error": err.Error()})
+		d.bus.Publish("dns.updated", "", d.DNSServerStatus())
+		return res, mapSysDNSAPIError(err)
+	}
+	d.auditLog.Record("dns.system_apply", "api", "ok", res.Message, map[string]any{"interfaces": res.Interfaces})
+	d.logs.Info("sysdns", res.Message, map[string]any{"interfaces": res.Interfaces, "originalServers": res.OriginalServers})
+	d.bus.Publish("dns.updated", "", d.DNSServerStatus())
+	return res, nil
+}
+
+// RestoreSystemDNS reverts host OS DNS settings from sysdns_backup.json.
+func (d *Daemon) RestoreSystemDNS(ctx context.Context) (v1.SystemDNSResult, error) {
+	if d.sysdnsMgr == nil {
+		return v1.SystemDNSResult{}, nil
+	}
+	res, err := d.sysdnsMgr.Restore(ctx)
+	if err != nil {
+		d.auditLog.Record("dns.system_restore", "api", "error", err.Error(), nil)
+		d.logs.Warn("sysdns", fmt.Sprintf("Restore system DNS failed: %v", err), map[string]any{"error": err.Error()})
+		d.bus.Publish("dns.updated", "", d.DNSServerStatus())
+		return res, mapSysDNSAPIError(err)
+	}
+	d.auditLog.Record("dns.system_restore", "api", "ok", res.Message, map[string]any{"restored": res.Restored, "interfaces": res.Interfaces})
+	d.logs.Info("sysdns", res.Message, map[string]any{"restored": res.Restored, "interfaces": res.Interfaces})
+	d.bus.Publish("dns.updated", "", d.DNSServerStatus())
+	return res, nil
+}
+
 // CAFirefoxPolicy returns a ready-to-use Firefox Enterprise policies.json template for the effective Root CA.
 func (d *Daemon) CAFirefoxPolicy() v1.FirefoxPolicyResponse {
 	cfg, _ := d.cfgStore.Snapshot()
@@ -177,11 +249,85 @@ func (d *Daemon) CAFirefoxPolicy() v1.FirefoxPolicyResponse {
 	return proxy.BuildFirefoxPolicy(certPath)
 }
 
+// CAApplyFirefoxPolicy merges NetworkHelper's Root CA into Firefox Enterprise policies.json.
+func (d *Daemon) CAApplyFirefoxPolicy(ctx context.Context) (v1.FirefoxPolicyApplyResponse, error) {
+	cfg, _ := d.cfgStore.Snapshot()
+	caDir, _ := resolveEffectiveCA(d.mode, d.dataDir, cfg)
+	if _, err := proxy.ReadCACertPEM(caDir); err != nil {
+		if errors.Is(err, proxy.ErrCANotInitialized) {
+			return v1.FirefoxPolicyApplyResponse{}, v1.NewAPIError(v1.ErrCodeNotFound, err.Error(), false, nil)
+		}
+		return v1.FirefoxPolicyApplyResponse{}, v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), false, nil)
+	}
+	certPath, _ := proxy.CAPaths(caDir)
+	var (
+		res v1.FirefoxPolicyApplyResponse
+		err error
+	)
+	if d.firefoxPolicyPath != "" {
+		res, err = proxy.ApplyFirefoxPolicyAt(d.firefoxPolicyPath, certPath)
+	} else {
+		res, err = proxy.ApplyFirefoxPolicy(certPath)
+	}
+	d.invalidateCACache()
+	if err != nil {
+		d.auditLog.Record("ca.firefox_policy_apply", "api", "error", err.Error(), map[string]any{"path": res.Path})
+		d.logs.Warn("ca", fmt.Sprintf("Apply Firefox policy failed: %v", err), map[string]any{"path": res.Path, "error": err.Error()})
+		return res, v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), false, nil)
+	}
+	st := d.CAStatus(ctx)
+	d.auditLog.Record("ca.firefox_policy_apply", "api", "ok", res.Path, map[string]any{"certPath": certPath})
+	d.bus.Publish("ca.updated", "", st)
+	d.logs.Info("ca", res.Message, map[string]any{"path": res.Path, "certPath": certPath})
+	return res, nil
+}
+
+// CARemoveFirefoxPolicy removes NetworkHelper's Root CA from Firefox Enterprise policies.json.
+func (d *Daemon) CARemoveFirefoxPolicy(ctx context.Context) (v1.FirefoxPolicyApplyResponse, error) {
+	cfg, _ := d.cfgStore.Snapshot()
+	caDir, _ := resolveEffectiveCA(d.mode, d.dataDir, cfg)
+	certPath, _ := proxy.CAPaths(caDir)
+	var (
+		res v1.FirefoxPolicyApplyResponse
+		err error
+	)
+	if d.firefoxPolicyPath != "" {
+		res, err = proxy.RemoveFirefoxPolicyAt(d.firefoxPolicyPath, certPath)
+	} else {
+		res, err = proxy.RemoveFirefoxPolicy(certPath)
+	}
+	d.invalidateCACache()
+	if err != nil {
+		d.auditLog.Record("ca.firefox_policy_remove", "api", "error", err.Error(), map[string]any{"path": res.Path})
+		d.logs.Warn("ca", fmt.Sprintf("Remove Firefox policy failed: %v", err), map[string]any{"path": res.Path, "error": err.Error()})
+		return res, v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), false, nil)
+	}
+	st := d.CAStatus(ctx)
+	d.auditLog.Record("ca.firefox_policy_remove", "api", "ok", res.Path, map[string]any{"removed": res.Removed})
+	d.bus.Publish("ca.updated", "", st)
+	d.logs.Info("ca", res.Message, map[string]any{"path": res.Path, "removed": res.Removed})
+	return res, nil
+}
+
 // CARootCertPEM reads the public Root CA certificate PEM bytes from the effective CA directory.
 func (d *Daemon) CARootCertPEM() ([]byte, error) {
 	cfg, _ := d.cfgStore.Snapshot()
 	caDir, _ := resolveEffectiveCA(d.mode, d.dataDir, cfg)
 	pemBytes, err := proxy.ReadCACertPEM(caDir)
+	if err != nil {
+		if errors.Is(err, proxy.ErrCANotInitialized) {
+			return nil, v1.NewAPIError(v1.ErrCodeNotFound, err.Error(), false, nil)
+		}
+		return nil, v1.NewAPIError(v1.ErrCodeInternalError, err.Error(), false, nil)
+	}
+	return pemBytes, nil
+}
+
+// CACombinedBundlePEM returns the combined OS system roots + local Root CA PEM bundle (public certs only).
+func (d *Daemon) CACombinedBundlePEM() ([]byte, error) {
+	cfg, _ := d.cfgStore.Snapshot()
+	caDir, _ := resolveEffectiveCA(d.mode, d.dataDir, cfg)
+	pemBytes, err := proxy.ReadCABundlePEM(caDir)
 	if err != nil {
 		if errors.Is(err, proxy.ErrCANotInitialized) {
 			return nil, v1.NewAPIError(v1.ErrCodeNotFound, err.Error(), false, nil)
@@ -213,6 +359,11 @@ func (d *Daemon) CAStatus(ctx context.Context) v1.CAStatus {
 	d.caCacheMu.Unlock()
 
 	st := proxy.InspectCA(ctx, caDir, proxyCfg)
+	if d.firefoxPolicyPath != "" && st.CertPath != "" {
+		ffInstalled, ffPath := proxy.InspectFirefoxPolicyAt(d.firefoxPolicyPath, st.CertPath)
+		st.FirefoxPolicyInstalled = ffInstalled
+		st.FirefoxPolicyPath = ffPath
+	}
 	d.caCacheMu.Lock()
 	d.caCacheKey = key
 	d.caCacheVal = st

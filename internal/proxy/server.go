@@ -36,7 +36,7 @@ type UpstreamPortResolver interface {
 
 // DomainPolicy holds optional per-domain proxy SNI overrides sourced from matching rules.
 type DomainPolicy struct {
-	SNIMode   string // "" (inherit) | auto | real | random | empty | fragment | passthrough
+	SNIMode   string // "" (inherit) | auto | real | random | empty | fragment | passthrough | ech
 	CustomSNI string // optional decoy upstream SNI hostname for MITM mode
 }
 
@@ -184,6 +184,8 @@ type Server struct {
 	allowlistPtr          atomic.Pointer[Allowlist]
 	gen                   *proxyGeneration
 	upstreamResolver      UpstreamResolver
+	echLookup             func(ctx context.Context, domain string) ([]byte, error)
+	echUpdate             func(domain string, retryConfigList []byte, ttl time.Duration)
 	upstreamRootCAs       *x509.CertPool
 	upstreamPort          int // default 443; overridable in tests
 	upstreamHTTPPort      int // default 80; overridable in tests
@@ -209,6 +211,8 @@ type Server struct {
 // ServerOptions configures a new Proxy Server instance.
 type ServerOptions struct {
 	UpstreamResolver UpstreamResolver
+	ECHLookup        func(ctx context.Context, domain string) ([]byte, error)
+	ECHUpdate        func(domain string, retryConfigList []byte, ttl time.Duration)
 	UpstreamRootCAs  *x509.CertPool
 	UpstreamPort     int
 	UpstreamHTTPPort int
@@ -227,6 +231,8 @@ func NewServer(opts ServerOptions) *Server {
 	}
 	return &Server{
 		upstreamResolver: opts.UpstreamResolver,
+		echLookup:        opts.ECHLookup,
+		echUpdate:        opts.ECHUpdate,
 		upstreamRootCAs:  opts.UpstreamRootCAs,
 		upstreamPort:     upPort,
 		upstreamHTTPPort: upHTTP,
@@ -262,6 +268,11 @@ func (s *Server) ResetTrafficStats() {
 // SNIHits returns a snapshot of SNI strategy hit counts for observability / Prometheus metrics.
 func (s *Server) SNIHits() map[string]int64 {
 	return s.stats.SNIHits()
+}
+
+// RecordSNIHit increments the SNI strategy hit counter for observability / testing.
+func (s *Server) RecordSNIHit(strategy string) {
+	s.stats.RecordSNIHit(strategy)
 }
 
 // TotalBytes returns proxy-wide total ingress and egress bytes.

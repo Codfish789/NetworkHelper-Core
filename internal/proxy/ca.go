@@ -39,14 +39,15 @@ var ErrCANotInitialized = errors.New("local root CA is not initialized")
 
 // Package-level trust store hooks (overridable in unit tests to verify atomic/fail-closed behavior).
 var (
-	inspectSystemTrustFn = platformInspectSystemTrust
-	inspectNSSTrustFn    = platformInspectNSSTrust
-	installSystemTrustFn = platformInstallSystemTrust
-	removeSystemTrustFn  = platformRemoveSystemTrust
-	installNSSTrustFn    = platformInstallNSSTrust
-	removeNSSTrustFn     = platformRemoveNSSTrust
-	writeCACertFileFn    = func(path string, data []byte) error { return atomic.WriteFile(path, data, 0o644) }
-	writeCAKeyFileFn     = atomic.WritePrivateFile
+	inspectSystemTrustFn   = platformInspectSystemTrust
+	inspectNSSTrustFn      = platformInspectNSSTrust
+	inspectFirefoxPolicyFn = InspectFirefoxPolicy
+	installSystemTrustFn   = platformInstallSystemTrust
+	removeSystemTrustFn    = platformRemoveSystemTrust
+	installNSSTrustFn      = platformInstallNSSTrust
+	removeNSSTrustFn       = platformRemoveNSSTrust
+	writeCACertFileFn      = func(path string, data []byte) error { return atomic.WriteFile(path, data, 0o644) }
+	writeCAKeyFileFn       = atomic.WritePrivateFile
 )
 
 // CAPair holds a validated local Root CA certificate and private key.
@@ -122,6 +123,14 @@ func InspectCA(ctx context.Context, caDir string, cfg v1.ProxyConfig) v1.CAStatu
 	nssTrusted, nssDetail := inspectNSSTrustFn(ctx, pair, cfg)
 	st.NSSTrusted = nssTrusted
 	st.NSSDetail = nssDetail
+
+	bundlePath := CABundlePath(caDir)
+	if bInfo, berr := os.Lstat(bundlePath); berr == nil && bInfo.Mode()&os.ModeSymlink == 0 && bInfo.Mode().IsRegular() {
+		st.BundlePath = bundlePath
+	}
+	ffInstalled, ffPath := inspectFirefoxPolicyFn(certPath)
+	st.FirefoxPolicyInstalled = ffInstalled
+	st.FirefoxPolicyPath = ffPath
 	return st
 }
 
@@ -259,7 +268,15 @@ func initCALocked(caDir string) (*CAPair, error) {
 		if err := atomic.CheckPrivateFile(keyPath); err != nil {
 			return nil, fmt.Errorf("existing CA key has unsafe permissions: %w", err)
 		}
-		return LoadCA(caDir)
+		pair, lerr := LoadCA(caDir)
+		if lerr != nil {
+			return nil, lerr
+		}
+		bundlePath := CABundlePath(caDir)
+		if _, berr := os.Lstat(bundlePath); os.IsNotExist(berr) {
+			_, _ = EnsureCombinedCABundle(pair.CertPEM, bundlePath)
+		}
+		return pair, nil
 	}
 	if !os.IsNotExist(certErr) || !os.IsNotExist(keyErr) {
 		return nil, fmt.Errorf("incomplete CA files in %s: refuse to overwrite partial state", caDir)
@@ -277,7 +294,12 @@ func initCALocked(caDir string) (*CAPair, error) {
 		_ = os.Remove(keyPath)
 		return nil, fmt.Errorf("write CA cert: %w", err)
 	}
-	return LoadCA(caDir)
+	pair, err := LoadCA(caDir)
+	if err != nil {
+		return nil, err
+	}
+	_, _ = EnsureCombinedCABundle(pair.CertPEM, CABundlePath(caDir))
+	return pair, nil
 }
 
 // InstallCATrust initializes (if absent) and installs the local Root CA into OS and Chromium NSS trust stores
@@ -304,6 +326,7 @@ func InstallCATrust(ctx context.Context, caDir string, cfg v1.ProxyConfig) (v1.C
 	if err := installNSSTrustFn(ctx, pair, cfg); err != nil {
 		return InspectCA(ctx, caDir, cfg), fmt.Errorf("install Chromium NSS CA trust: %w", err)
 	}
+	_, _ = EnsureCombinedCABundle(pair.CertPEM, CABundlePath(caDir))
 	return InspectCA(ctx, caDir, cfg), nil
 }
 
@@ -549,6 +572,7 @@ func RotateCA(ctx context.Context, caDir string, cfg v1.ProxyConfig, reinstallTr
 			return InspectCA(ctx, caDir, cfg), fmt.Errorf("install Chromium NSS CA trust after rotation: %w", err)
 		}
 	}
+	_, _ = EnsureCombinedCABundle(newCertPEM, CABundlePath(caDir))
 	return InspectCA(ctx, caDir, cfg), nil
 }
 

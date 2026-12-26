@@ -64,7 +64,7 @@ func effectiveRuleMode(rule v1.Rule, cfg v1.Config) string {
 // effectiveRuleSNIMode returns the rule's explicit SNIMode override or falls back to global proxy.sniMode.
 func effectiveRuleSNIMode(rule v1.Rule, cfg v1.Config) string {
 	switch m := strings.ToLower(strings.TrimSpace(rule.SNIMode)); m {
-	case "auto", "real", "random", "empty", "fragment", "passthrough":
+	case "auto", "real", "random", "empty", "fragment", "passthrough", "ech":
 		return m
 	}
 	gm := strings.ToLower(strings.TrimSpace(cfg.Proxy.SNIMode))

@@ -248,15 +248,133 @@ func randomProbeDecoySNI() string {
 	return "edge-" + hex.EncodeToString(b[:]) + ".invalid"
 }
 
+// ECHOptions supplies optional DNS HTTPS(65) ECHConfigList lookup and retry-config cache
+// update callbacks used during TLS 1.3 Encrypted ClientHello probing and throughput checks.
+type ECHOptions struct {
+	Lookup func(ctx context.Context, domain string) ([]byte, error)
+	Update func(domain string, retryConfigList []byte, ttl time.Duration)
+}
+
+func dialTLSECHOnce(ctx context.Context, ip string, port int, domain string, echConfigList []byte, timeout time.Duration, rootCAs *x509.CertPool) (TLSResult, *tls.ECHRejectionError) {
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
+	addr := net.JoinHostPort(ip, strconv.Itoa(port))
+	dCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	var netDialer net.Dialer
+	rawConn, err := netDialer.DialContext(dCtx, "tcp", addr)
+	if err != nil {
+		return TLSResult{OK: false, Kind: ClassifyTLSError(err), Error: err.Error()}, nil
+	}
+	defer rawConn.Close()
+	if dl, ok := dCtx.Deadline(); ok {
+		_ = rawConn.SetDeadline(dl)
+	}
+
+	tlsCfg := &tls.Config{
+		ServerName:                     domain,
+		RootCAs:                        rootCAs,
+		NextProtos:                     []string{"http/1.1"},
+		MinVersion:                     tls.VersionTLS13,
+		EncryptedClientHelloConfigList: append([]byte(nil), echConfigList...),
+	}
+	tlsConn := tls.Client(rawConn, tlsCfg)
+	tlsStart := time.Now()
+	if err := tlsConn.HandshakeContext(dCtx); err != nil {
+		var echRej *tls.ECHRejectionError
+		if errors.As(err, &echRej) {
+			return TLSResult{OK: false, Kind: TLSKindAlert, Error: "ech_rejected: " + err.Error()}, echRej
+		}
+		return TLSResult{OK: false, Kind: ClassifyTLSError(err), Error: err.Error()}, nil
+	}
+	latencyMs := float64(time.Since(tlsStart).Microseconds()) / 1000.0
+	dl, _ := dCtx.Deadline()
+	if code, ok := probeHTTPVhostOnConn(tlsConn, domain, dl); !ok {
+		return TLSResult{
+			OK:         false,
+			Kind:       TLSKindHTTP,
+			LatencyMs:  latencyMs,
+			HTTPStatus: code,
+			Error:      fmt.Sprintf("upstream HTTP vhost error %d", code),
+		}, nil
+	} else {
+		return TLSResult{
+			OK:         true,
+			LatencyMs:  latencyMs,
+			HTTPStatus: code,
+		}, nil
+	}
+}
+
+// ProbeTLSWithECH performs a TLS 1.3 handshake with EncryptedClientHelloConfigList against ip:port.
+// If the peer returns *tls.ECHRejectionError with a non-empty RetryConfigList, onRetry is invoked
+// (e.g., to refresh the resolver ECH cache) and the handshake is retried ONCE immediately.
+func ProbeTLSWithECH(
+	ctx context.Context,
+	lim *Limiter,
+	ip string,
+	port int,
+	domain string,
+	echConfigList []byte,
+	onRetry func(retryConfigList []byte),
+	timeout time.Duration,
+	rootCAs *x509.CertPool,
+) TLSResult {
+	if len(echConfigList) == 0 {
+		return TLSResult{OK: false, Kind: TLSKindOther, Error: "ech_unavailable: missing ECHConfigList"}
+	}
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
+	if lim != nil {
+		if err := lim.Acquire(ctx); err != nil {
+			return TLSResult{OK: false, Kind: TLSKindOther, Error: err.Error()}
+		}
+		defer lim.Release()
+	}
+	deadline := time.Now().Add(timeout)
+	res, echRej := dialTLSECHOnce(ctx, ip, port, domain, echConfigList, timeout, rootCAs)
+	if !res.OK && echRej != nil && len(echRej.RetryConfigList) > 0 && ctx.Err() == nil {
+		retryCfg := append([]byte(nil), echRej.RetryConfigList...)
+		if onRetry != nil {
+			onRetry(retryCfg)
+		}
+		rem := time.Until(deadline)
+		if rem < 400*time.Millisecond {
+			rem = min(timeout, 1500*time.Millisecond)
+		}
+		res, _ = dialTLSECHOnce(ctx, ip, port, domain, retryCfg, rem, rootCAs)
+	}
+	return res
+}
+
 // ProbeSingleStrategy tests a single explicit SNI strategy ("real", "random", "empty",
-// "fragment", or "passthrough") against ip:port while strictly validating the server certificate
-// against realDomain and performing a lightweight graceful HTTP vhost sanity check.
+// "fragment", "passthrough", or "ech") against ip:port while strictly validating the server
+// certificate against realDomain and performing a lightweight graceful HTTP vhost sanity check.
 func ProbeSingleStrategy(
 	ctx context.Context,
 	lim *Limiter,
 	ip string,
 	port int,
 	realDomain, strategy, customSNI string,
+	timeout time.Duration,
+	rootCAs *x509.CertPool,
+) TLSResult {
+	return ProbeSingleStrategyWithECH(ctx, lim, ip, port, realDomain, strategy, customSNI, nil, nil, timeout, rootCAs)
+}
+
+// ProbeSingleStrategyWithECH is like ProbeSingleStrategy with optional ECHConfigList bytes and
+// retry-config callback for strategy == "ech".
+func ProbeSingleStrategyWithECH(
+	ctx context.Context,
+	lim *Limiter,
+	ip string,
+	port int,
+	realDomain, strategy, customSNI string,
+	echConfigList []byte,
+	onECHRetry func(retryConfigList []byte),
 	timeout time.Duration,
 	rootCAs *x509.CertPool,
 ) TLSResult {
@@ -267,6 +385,8 @@ func ProbeSingleStrategy(
 		return dialTLSMode(ctx, lim, ip, port, realDomain, false, true, timeout, rootCAs)
 	case "empty", "none":
 		return dialTLSCustomVerify(ctx, lim, ip, port, "", realDomain, timeout, rootCAs)
+	case "ech":
+		return ProbeTLSWithECH(ctx, lim, ip, port, realDomain, echConfigList, onECHRetry, timeout, rootCAs)
 	default: // "random" / "custom"
 		wireSNI := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(customSNI)), ".")
 		if wireSNI == "" {
@@ -287,13 +407,46 @@ func VerifyTLSWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, port 
 
 // VerifyTLSWithSNIEvasionCustom is like VerifyTLSWithSNIEvasion with an optional custom decoy SNI.
 func VerifyTLSWithSNIEvasionCustom(ctx context.Context, lim *Limiter, ip string, port int, realDomain, sniMode, customSNI string, timeout time.Duration, rootCAs *x509.CertPool) TLSResult {
+	return VerifyTLSWithSNIEvasionECH(ctx, lim, ip, port, realDomain, sniMode, customSNI, ECHOptions{}, timeout, rootCAs)
+}
+
+func lookupProbeECH(ctx context.Context, echOpts ECHOptions, domain string, budget time.Duration) []byte {
+	if echOpts.Lookup == nil || strings.TrimSpace(domain) == "" {
+		return nil
+	}
+	if budget <= 0 || budget > 1200*time.Millisecond {
+		budget = 800 * time.Millisecond
+	}
+	lCtx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	cfg, err := echOpts.Lookup(lCtx, domain)
+	if err != nil || len(cfg) == 0 {
+		return nil
+	}
+	return cfg
+}
+
+// VerifyTLSWithSNIEvasionECH is like VerifyTLSWithSNIEvasionCustom with native ECH support
+// for sniMode == "ech" and opportunistic ECH with clean fallback under sniMode == "auto".
+func VerifyTLSWithSNIEvasionECH(ctx context.Context, lim *Limiter, ip string, port int, realDomain, sniMode, customSNI string, echOpts ECHOptions, timeout time.Duration, rootCAs *x509.CertPool) TLSResult {
 	if timeout <= 0 {
 		timeout = 2 * time.Second
 	}
 	customSNI = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(customSNI)), ".")
+	normMode := strings.ToLower(strings.TrimSpace(sniMode))
+	if normMode == "ech" {
+		echCfg := lookupProbeECH(ctx, echOpts, realDomain, min(timeout, 2*time.Second))
+		onRetry := func(retry []byte) {
+			if echOpts.Update != nil {
+				echOpts.Update(realDomain, retry, 5*time.Minute)
+			}
+		}
+		return ProbeTLSWithECH(ctx, lim, ip, port, realDomain, echCfg, onRetry, timeout, rootCAs)
+	}
 	autoMode := false
 	order := []string{"random", "empty", "fragment", "real"}
-	switch strings.ToLower(strings.TrimSpace(sniMode)) {
+	var echCfg []byte
+	switch normMode {
 	case "empty", "none":
 		order = []string{"empty"}
 	case "random", "fake":
@@ -304,6 +457,12 @@ func VerifyTLSWithSNIEvasionCustom(ctx context.Context, lim *Limiter, ip string,
 		order = []string{"real"}
 	default:
 		autoMode = true
+		if echOpts.Lookup != nil {
+			if cfg := lookupProbeECH(ctx, echOpts, realDomain, min(timeout/3, 800*time.Millisecond)); len(cfg) > 0 {
+				echCfg = cfg
+				order = []string{"ech", "random", "empty", "fragment", "real"}
+			}
+		}
 	}
 	if lim != nil {
 		if err := lim.Acquire(ctx); err != nil {
@@ -356,7 +515,14 @@ func VerifyTLSWithSNIEvasionCustom(ctx context.Context, lim *Limiter, ip string,
 			}
 		}
 		var res TLSResult
-		if mode == "real" {
+		if mode == "ech" {
+			onRetry := func(retry []byte) {
+				if echOpts.Update != nil {
+					echOpts.Update(realDomain, retry, 5*time.Minute)
+				}
+			}
+			res = ProbeTLSWithECH(ctx, nil, ip, port, realDomain, echCfg, onRetry, modeTimeout, rootCAs)
+		} else if mode == "real" {
 			res = VerifyTLS(ctx, nil, ip, port, realDomain, modeTimeout, rootCAs)
 		} else if mode == "fragment" {
 			res = dialTLSMode(ctx, nil, ip, port, realDomain, false, true, modeTimeout, rootCAs)
@@ -386,8 +552,8 @@ func VerifyTLSWithSNIEvasionCustom(ctx context.Context, lim *Limiter, ip string,
 		// Under "auto", if decoy SNI ("random") completed TLS cleanly without DPI reset/timeout
 		// and returned a default fallback cert, HTTP 421, or strict-SNI TLS alert, promote "fragment" (then
 		// "real") ahead of "empty" so strict-SNI edges succeed while still resisting SNI DPI.
-		if autoMode && idx == 0 && mode == "random" && isSNIRejectionError(res) && len(order) >= 3 {
-			order = []string{"random", "fragment", "real", "empty"}
+		if autoMode && mode == "random" && isSNIRejectionError(res) && idx+1 < len(order) {
+			order = append(append([]string(nil), order[:idx+1]...), "fragment", "real", "empty")
 		}
 	}
 	return last
@@ -404,19 +570,90 @@ func VerifyTLSBatchWithSNIEvasion(ctx context.Context, lim *Limiter, ip string, 
 
 // VerifyTLSBatchWithSNIEvasionCustom is like VerifyTLSBatchWithSNIEvasion with an optional custom decoy SNI.
 func VerifyTLSBatchWithSNIEvasionCustom(ctx context.Context, lim *Limiter, ip string, port int, domains []string, sniMode, customSNI string, timeout time.Duration, rootCAs *x509.CertPool) []TLSResult {
+	return VerifyTLSBatchWithSNIEvasionECH(ctx, lim, ip, port, domains, sniMode, customSNI, ECHOptions{}, timeout, rootCAs)
+}
+
+// VerifyTLSBatchWithSNIEvasionECH is like VerifyTLSBatchWithSNIEvasionCustom with native ECH
+// support for sniMode == "ech" and opportunistic ECH with clean fallback under sniMode == "auto".
+func VerifyTLSBatchWithSNIEvasionECH(ctx context.Context, lim *Limiter, ip string, port int, domains []string, sniMode, customSNI string, echOpts ECHOptions, timeout time.Duration, rootCAs *x509.CertPool) []TLSResult {
 	if len(domains) == 0 {
 		return nil
 	}
 	if len(domains) == 1 {
-		return []TLSResult{VerifyTLSWithSNIEvasionCustom(ctx, lim, ip, port, domains[0], sniMode, customSNI, timeout, rootCAs)}
+		return []TLSResult{VerifyTLSWithSNIEvasionECH(ctx, lim, ip, port, domains[0], sniMode, customSNI, echOpts, timeout, rootCAs)}
 	}
 	if timeout <= 0 {
 		timeout = 2 * time.Second
 	}
+	normMode := strings.ToLower(strings.TrimSpace(sniMode))
+	if normMode == "ech" {
+		results := make([]TLSResult, len(domains))
+		var wg sync.WaitGroup
+		for i, dom := range domains {
+			wg.Add(1)
+			go func(idx int, d string) {
+				defer wg.Done()
+				if ctx.Err() != nil {
+					results[idx] = TLSResult{Kind: TLSKindTimeout, Error: ctx.Err().Error()}
+					return
+				}
+				echCfg := lookupProbeECH(ctx, echOpts, d, min(timeout, 2*time.Second))
+				onRetry := func(retry []byte) {
+					if echOpts.Update != nil {
+						echOpts.Update(d, retry, 5*time.Minute)
+					}
+				}
+				results[idx] = ProbeTLSWithECH(ctx, lim, ip, port, d, echCfg, onRetry, timeout, rootCAs)
+			}(i, dom)
+		}
+		wg.Wait()
+		return results
+	}
+	// Under "auto", opportunistically try ECH for domains that publish an ECHConfigList; any
+	// domain whose ECH attempt fails or has no ECH config falls back cleanly to standard batch SNI.
+	var preResults []TLSResult
+	if (normMode == "" || normMode == "auto") && echOpts.Lookup != nil {
+		preResults = make([]TLSResult, len(domains))
+		var remIdxs []int
+		var remDoms []string
+		echBudget := min(timeout/2, 1200*time.Millisecond)
+		for i, dom := range domains {
+			if ctx.Err() != nil {
+				remIdxs = append(remIdxs, i)
+				remDoms = append(remDoms, dom)
+				continue
+			}
+			if echCfg := lookupProbeECH(ctx, echOpts, dom, min(echBudget/2, 600*time.Millisecond)); len(echCfg) > 0 {
+				d := dom
+				onRetry := func(retry []byte) {
+					if echOpts.Update != nil {
+						echOpts.Update(d, retry, 5*time.Minute)
+					}
+				}
+				if res := ProbeTLSWithECH(ctx, lim, ip, port, dom, echCfg, onRetry, echBudget, rootCAs); res.OK {
+					preResults[i] = res
+					continue
+				}
+			}
+			remIdxs = append(remIdxs, i)
+			remDoms = append(remDoms, dom)
+		}
+		if len(remDoms) == 0 {
+			return preResults
+		}
+		if len(remDoms) < len(domains) {
+			subRes := VerifyTLSBatchWithSNIEvasionECH(ctx, lim, ip, port, remDoms, sniMode, customSNI, ECHOptions{}, timeout, rootCAs)
+			for k, origIdx := range remIdxs {
+				if k < len(subRes) {
+					preResults[origIdx] = subRes[k]
+				}
+			}
+			return preResults
+		}
+	}
 	customSNI = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(customSNI)), ".")
 	autoMode := false
 	order := []string{"random", "empty", "fragment", "real"}
-	normMode := strings.ToLower(strings.TrimSpace(sniMode))
 	switch normMode {
 	case "empty", "none":
 		order = []string{"empty"}
@@ -1045,6 +1282,10 @@ func ClassifyTLSError(err error) TLSErrorKind {
 	if err == nil {
 		return TLSKindNone
 	}
+	var echRej *tls.ECHRejectionError
+	if errors.As(err, &echRej) {
+		return TLSKindAlert
+	}
 	var uaErr x509.UnknownAuthorityError
 	var hnErr x509.HostnameError
 	var ciErr x509.CertificateInvalidError
@@ -1121,6 +1362,24 @@ func MeasureThroughputWithSNICustom(
 	sniMode, customSNI string,
 	rootCAs *x509.CertPool,
 ) float64 {
+	return MeasureThroughputWithSNIECH(ctx, lim, ip, port, domain, probeURL, budget, maxBytes, useSNIEvasion, sniMode, customSNI, ECHOptions{}, rootCAs)
+}
+
+// MeasureThroughputWithSNIECH is like MeasureThroughputWithSNICustom with native ECH support
+// for sniMode == "ech" and opportunistic ECH fallback under sniMode == "auto".
+func MeasureThroughputWithSNIECH(
+	ctx context.Context,
+	lim *Limiter,
+	ip string,
+	port int,
+	domain, probeURL string,
+	budget time.Duration,
+	maxBytes int64,
+	useSNIEvasion bool,
+	sniMode, customSNI string,
+	echOpts ECHOptions,
+	rootCAs *x509.CertPool,
+) float64 {
 	trimmedProbeURL := strings.TrimSpace(probeURL)
 	isDefaultFavicon := trimmedProbeURL == "" || trimmedProbeURL == "https://{domain}/favicon.ico"
 	if trimmedProbeURL == "" {
@@ -1164,6 +1423,7 @@ func MeasureThroughputWithSNICustom(
 	customSNI = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(customSNI)), ".")
 	autoMode := false
 	modes := []string{"real"}
+	var echCfg []byte
 	if useSNIEvasion {
 		switch strings.ToLower(strings.TrimSpace(sniMode)) {
 		case "empty", "none":
@@ -1172,11 +1432,23 @@ func MeasureThroughputWithSNICustom(
 			modes = []string{"random"}
 		case "fragment", "passthrough":
 			modes = []string{"fragment"}
+		case "ech":
+			echCfg = lookupProbeECH(ctx, echOpts, domain, min(budget, 2*time.Second))
+			if len(echCfg) == 0 {
+				return 0
+			}
+			modes = []string{"ech"}
 		case "real":
 			modes = []string{"real"}
 		default:
 			autoMode = true
 			modes = []string{"random", "empty", "fragment", "real"}
+			if echOpts.Lookup != nil {
+				if cfg := lookupProbeECH(ctx, echOpts, domain, min(budget/3, 800*time.Millisecond)); len(cfg) > 0 {
+					echCfg = cfg
+					modes = []string{"ech", "random", "empty", "fragment", "real"}
+				}
+			}
 		}
 	}
 
@@ -1199,7 +1471,15 @@ func MeasureThroughputWithSNICustom(
 		}
 
 		var tlsCfg *tls.Config
-		if mode == "real" || mode == "fragment" {
+		if mode == "ech" {
+			tlsCfg = &tls.Config{
+				ServerName:                     domain,
+				RootCAs:                        rootCAs,
+				NextProtos:                     []string{"http/1.1"},
+				MinVersion:                     tls.VersionTLS13,
+				EncryptedClientHelloConfigList: append([]byte(nil), echCfg...),
+			}
+		} else if mode == "real" || mode == "fragment" {
 			tlsCfg = &tls.Config{
 				ServerName: domain,
 				RootCAs:    rootCAs,
@@ -1225,6 +1505,7 @@ func MeasureThroughputWithSNICustom(
 		}
 
 		fragmentHello := mode == "fragment"
+		isECHMode := mode == "ech"
 		measureURL := func(rawURL string, perReqBudget time.Duration) (bytesRead int64, elapsed float64, statusCode int, err error) {
 			reqCtx, cancel := context.WithTimeout(ctx, perReqBudget)
 			defer cancel()
@@ -1249,9 +1530,29 @@ func MeasureThroughputWithSNICustom(
 					if fragmentHello {
 						wireConn = &probeFragmentingConn{Conn: conn}
 					}
-					tlsConn := tls.Client(wireConn, tlsCfg.Clone())
+					cfgClone := tlsCfg.Clone()
+					tlsConn := tls.Client(wireConn, cfgClone)
 					if err := tlsConn.HandshakeContext(ctx); err != nil {
 						_ = conn.Close()
+						var echRej *tls.ECHRejectionError
+						if isECHMode && errors.As(err, &echRej) && len(echRej.RetryConfigList) > 0 && ctx.Err() == nil {
+							retryCfg := append([]byte(nil), echRej.RetryConfigList...)
+							if echOpts.Update != nil {
+								echOpts.Update(domain, retryCfg, 5*time.Minute)
+							}
+							retryRaw, rerr := safeDial(ctx, "tcp", pinnedAddr)
+							if rerr != nil {
+								return nil, err
+							}
+							retryTLSCfg := tlsCfg.Clone()
+							retryTLSCfg.EncryptedClientHelloConfigList = retryCfg
+							retryConn := tls.Client(retryRaw, retryTLSCfg)
+							if herr := retryConn.HandshakeContext(ctx); herr != nil {
+								_ = retryRaw.Close()
+								return nil, herr
+							}
+							return retryConn, nil
+						}
 						return nil, err
 					}
 					return tlsConn, nil

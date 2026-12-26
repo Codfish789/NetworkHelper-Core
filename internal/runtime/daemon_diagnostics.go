@@ -2,8 +2,6 @@ package runtime
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/binary"
 	"fmt"
 	"net"
 	"sort"
@@ -13,7 +11,6 @@ import (
 
 	"github.com/Codfish789/NetworkHelper-Core/internal/catalog"
 	"github.com/Codfish789/NetworkHelper-Core/internal/config"
-	"github.com/Codfish789/NetworkHelper-Core/internal/dns/wire"
 	"github.com/Codfish789/NetworkHelper-Core/internal/netguard"
 	"github.com/Codfish789/NetworkHelper-Core/internal/netprobe"
 	"github.com/Codfish789/NetworkHelper-Core/internal/redact"
@@ -65,6 +62,8 @@ func (d *Daemon) SupportBundle(ctx context.Context) map[string]any {
 	}
 
 	snap.Proxy.LastError = scrubTextSecrets(snap.Proxy.LastError)
+	snap.DNSServer.LastError = scrubTextSecrets(snap.DNSServer.LastError)
+	snap.DNSServer.SystemDNSError = scrubTextSecrets(snap.DNSServer.SystemDNSError)
 	snap.Hosts.WriteError = scrubTextSecrets(snap.Hosts.WriteError)
 	snap.CA.Error = scrubTextSecrets(snap.CA.Error)
 	snap.CA.SystemTrustDetail = scrubTextSecrets(snap.CA.SystemTrustDetail)
@@ -129,6 +128,7 @@ func (d *Daemon) SupportBundle(ctx context.Context) map[string]any {
 		"logging":           snap.Logging,
 		"hosts":             snap.Hosts,
 		"proxy":             snap.Proxy,
+		"dnsServer":         snap.DNSServer,
 		"alerts":            snap.Alerts,
 		"ca":                snap.CA,
 		"redirect":          snap.Redirect,
@@ -157,7 +157,7 @@ func (d *Daemon) RenderMetrics(ctx context.Context) string {
 	subs, _ := d.subStore.Snapshot()
 	hSt := d.hostsMgr.Inspect(cfg.Hosts)
 	pSt := d.proxySrv.Status()
-	dnsSrvSt := d.dnsSrv.Status(cfg.DNSServer)
+	dnsSrvSt := d.DNSServerStatus()
 	scSt := d.scheduler.Status()
 	ipSt := d.ipUpdater.Status()
 	cfSt := d.cfPool.Status(cfg.Probe)
@@ -247,6 +247,11 @@ func (d *Daemon) RenderMetrics(ctx context.Context) string {
 		for _, strat := range strategies {
 			fmt.Fprintf(&b, "networkhelper_proxy_sni_strategy_hits_total{strategy=%q} %d\n", escapePromLabelValue(strat), sniHits[strat])
 		}
+		fmt.Fprintf(&b, "# HELP networkhelper_proxy_sni_hits_total Total successful upstream connections per SNI strategy.\n"+
+			"# TYPE networkhelper_proxy_sni_hits_total counter\n")
+		for _, strat := range strategies {
+			fmt.Fprintf(&b, "networkhelper_proxy_sni_hits_total{strategy=%q} %d\n", escapePromLabelValue(strat), sniHits[strat])
+		}
 	}
 	fmt.Fprintf(&b,
 		"# HELP networkhelper_dns_cache_hits_total Total DNS resolver cache hits.\n"+
@@ -264,6 +269,9 @@ func (d *Daemon) RenderMetrics(ctx context.Context) string {
 			"# HELP networkhelper_localdns_https_suppressed_total Total HTTPS/SVCB QUIC upgrade records suppressed by local DNS.\n"+
 			"# TYPE networkhelper_localdns_https_suppressed_total counter\n"+
 			"networkhelper_localdns_https_suppressed_total %d\n"+
+			"# HELP networkhelper_localdns_private_forwarded_total Total private/LAN DNS queries forwarded without public-IP stripping.\n"+
+			"# TYPE networkhelper_localdns_private_forwarded_total counter\n"+
+			"networkhelper_localdns_private_forwarded_total %d\n"+
 			"# HELP networkhelper_cloudflare_pool_size Active edge pool candidate count.\n"+
 			"# TYPE networkhelper_cloudflare_pool_size gauge\n"+
 			"networkhelper_cloudflare_pool_size %d\n"+
@@ -284,6 +292,7 @@ func (d *Daemon) RenderMetrics(ctx context.Context) string {
 		dnsSrvSt.Queries,
 		dnsSrvSt.RuleHits,
 		dnsSrvSt.HTTPSSuppressed,
+		dnsSrvSt.PrivateForwarded,
 		cfSt.PoolSize,
 		scSt.RunCount,
 		ipSt.TotalAttempts,
@@ -304,30 +313,52 @@ const (
 
 var diagnoseStrategyOrder = []string{"real", "random", "empty", "fragment", "passthrough"}
 
-func (d *Daemon) checkDomainECHSupport(ctx context.Context, domain string) bool {
+func (d *Daemon) echProbeOptions() netprobe.ECHOptions {
+	if d == nil {
+		return netprobe.ECHOptions{}
+	}
+	return netprobe.ECHOptions{
+		Lookup: func(ctx context.Context, domain string) ([]byte, error) {
+			if cas := d.currentResolver(); cas != nil {
+				return cas.LookupECHConfig(ctx, domain)
+			}
+			return nil, nil
+		},
+		Update: func(domain string, retryConfigList []byte, ttl time.Duration) {
+			if cas := d.currentResolver(); cas != nil {
+				cas.UpdateECHConfig(domain, retryConfigList, ttl)
+			}
+		},
+	}
+}
+
+type domainECHLookupResult struct {
+	configList []byte
+	supported  bool
+}
+
+func (d *Daemon) lookupDomainECH(ctx context.Context, domain string) domainECHLookupResult {
 	echCtx, cancel := context.WithTimeout(ctx, diagnoseECHTimeout)
 	defer cancel()
+	if d.diagnoseECHConfigFn != nil {
+		cfg, err := d.diagnoseECHConfigFn(echCtx, domain)
+		if err == nil && len(cfg) > 0 {
+			return domainECHLookupResult{configList: cfg, supported: true}
+		}
+		return domainECHLookupResult{}
+	}
 	if d.diagnoseECHFn != nil {
-		return d.diagnoseECHFn(echCtx, domain)
+		return domainECHLookupResult{supported: d.diagnoseECHFn(echCtx, domain)}
 	}
 	cas := d.currentResolver()
 	if cas == nil {
-		return false
+		return domainECHLookupResult{}
 	}
-	var b [2]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return false
+	cfg, err := cas.LookupECHConfig(echCtx, domain)
+	if err != nil || len(cfg) == 0 {
+		return domainECHLookupResult{}
 	}
-	txID := binary.BigEndian.Uint16(b[:])
-	pkt, err := wire.BuildQuery(txID, domain, wire.TypeHTTPS)
-	if err != nil {
-		return false
-	}
-	rawResp, err := cas.ForwardRaw(echCtx, pkt)
-	if err != nil || len(rawResp) < 12 {
-		return false
-	}
-	return wire.HasHTTPSRecordECH(rawResp, txID)
+	return domainECHLookupResult{configList: cfg, supported: true}
 }
 
 // DiagnoseDomain executes a bounded (~8s max) end-to-end single-domain diagnostic:
@@ -384,15 +415,22 @@ func (d *Daemon) DiagnoseDomain(ctx context.Context, req v1.DomainDiagnoseReques
 	}
 
 	// Run best-effort DNS HTTPS(65) ECH inspection concurrently with DNS/TCP checks (1500ms budget).
-	echDone := make(chan bool, 1)
+	echDone := make(chan domainECHLookupResult, 1)
 	go func() {
-		echDone <- d.checkDomainECHSupport(diagCtx, dom)
+		echDone <- d.lookupDomainECH(diagCtx, dom)
 	}()
-	collectECH := func() {
+	var echResult domainECHLookupResult
+	echCollected := false
+	collectECH := func(wait time.Duration) {
+		if echCollected {
+			return
+		}
+		echCollected = true
 		select {
-		case ech := <-echDone:
-			report.ECHSupported = ech
-		case <-time.After(200 * time.Millisecond):
+		case res := <-echDone:
+			echResult = res
+			report.ECHSupported = res.supported
+		case <-time.After(wait):
 		case <-diagCtx.Done():
 		}
 	}
@@ -472,7 +510,7 @@ func (d *Daemon) DiagnoseDomain(ctx context.Context, req v1.DomainDiagnoseReques
 	report.ResolvedIPs = candidateIPs
 
 	if len(candidateIPs) == 0 {
-		collectECH()
+		collectECH(200 * time.Millisecond)
 		if dnsErr != nil {
 			report.Verdict = "dns_failed"
 			report.RecommendedAction = "check_network"
@@ -531,7 +569,7 @@ func (d *Daemon) DiagnoseDomain(ctx context.Context, req v1.DomainDiagnoseReques
 	}
 
 	if bestIdx < 0 {
-		collectECH()
+		collectECH(200 * time.Millisecond)
 		report.Verdict = "tcp_unreachable"
 		if isCDN {
 			report.RecommendedAction = "refresh_cdn_pool"
@@ -546,7 +584,14 @@ func (d *Daemon) DiagnoseDomain(ctx context.Context, req v1.DomainDiagnoseReques
 	report.SelectedIP = probeList[bestIdx]
 	report.TCPLatencyMs = tcpResults[bestIdx].MedianMs
 
-	// 3. Probe all 5 SNI strategies concurrently against the selected IP.
+	// Collect ECHConfigList before launching strategy probes so "ech" runs concurrently when supported.
+	collectECH(400 * time.Millisecond)
+
+	// 3. Probe SNI strategies concurrently against the selected IP (including "ech" when ECHSupported).
+	stratList := append([]string(nil), diagnoseStrategyOrder...)
+	if report.ECHSupported && (len(echResult.configList) > 0 || d.diagnoseStrategyFn != nil) {
+		stratList = append(stratList, "ech")
+	}
 	stratBudget := diagnoseStrategyTimeout
 	if dl, ok := diagCtx.Deadline(); ok {
 		if rem := time.Until(dl); rem > 0 && rem < stratBudget {
@@ -556,9 +601,9 @@ func (d *Daemon) DiagnoseDomain(ctx context.Context, req v1.DomainDiagnoseReques
 	stratCtx, stratCancel := context.WithTimeout(diagCtx, stratBudget)
 	defer stratCancel()
 
-	stratRes := make([]netprobe.TLSResult, len(diagnoseStrategyOrder))
+	stratRes := make([]netprobe.TLSResult, len(stratList))
 	var stratWG sync.WaitGroup
-	for i, strat := range diagnoseStrategyOrder {
+	for i, strat := range stratList {
 		stratWG.Add(1)
 		go func(idx int, strategy string) {
 			defer stratWG.Done()
@@ -570,19 +615,24 @@ func (d *Daemon) DiagnoseDomain(ctx context.Context, req v1.DomainDiagnoseReques
 				stratRes[idx] = d.diagnoseStrategyFn(stratCtx, report.SelectedIP, port, dom, strategy, customSNI, stratBudget)
 				return
 			}
-			stratRes[idx] = netprobe.ProbeSingleStrategy(stratCtx, lim, report.SelectedIP, port, dom, strategy, customSNI, stratBudget, d.healthTLSRootCAs)
+			onECHRetry := func(retry []byte) {
+				if cas := d.currentResolver(); cas != nil {
+					cas.UpdateECHConfig(dom, retry, 5*time.Minute)
+				}
+			}
+			stratRes[idx] = netprobe.ProbeSingleStrategyWithECH(stratCtx, lim, report.SelectedIP, port, dom, strategy, customSNI, echResult.configList, onECHRetry, stratBudget, d.healthTLSRootCAs)
 		}(i, strat)
 	}
 	stratWG.Wait()
 
-	checks := make([]v1.DomainStrategyCheck, len(diagnoseStrategyOrder))
-	okByStrat := make(map[string]bool, len(diagnoseStrategyOrder))
+	checks := make([]v1.DomainStrategyCheck, len(stratList))
+	okByStrat := make(map[string]bool, len(stratList))
 	anyHTTPErr := false
 	httpErrStatus := 0
 	okHTTPStatus := 0
 	var workingEvasions []string
 
-	for i, strat := range diagnoseStrategyOrder {
+	for i, strat := range stratList {
 		tr := stratRes[i]
 		checks[i] = v1.DomainStrategyCheck{
 			Strategy:  strat,
@@ -624,6 +674,8 @@ func (d *Daemon) DiagnoseDomain(ctx context.Context, req v1.DomainDiagnoseReques
 		report.Verdict = "sni_blocked"
 		sniGuardActive := cfg.Modes.SNIGuard || (hasRule && ruleNeedsLoopback(matchedRule, cfg))
 		switch {
+		case okByStrat["ech"]:
+			report.RecommendedAction = "use_ech"
 		case !sniGuardActive:
 			report.RecommendedAction = "enable_sni_guard"
 		case okByStrat["passthrough"]:
@@ -655,7 +707,6 @@ func (d *Daemon) DiagnoseDomain(ctx context.Context, req v1.DomainDiagnoseReques
 		report.Summary = fmt.Sprintf("TCP connected to %s (%.1fms) for %s, but all TLS/SNI strategies failed", report.SelectedIP, report.TCPLatencyMs, dom)
 	}
 
-	collectECH()
 	report.DurationMs = time.Since(start).Milliseconds()
 	return report, nil
 }

@@ -474,9 +474,25 @@ func (c *Client) DownloadCACert(ctx context.Context) ([]byte, error) {
 	return c.doRaw(ctx, http.MethodGet, "/api/v1/ca/cert", "application/x-pem-file", 1<<20)
 }
 
+func (c *Client) DownloadCABundle(ctx context.Context) ([]byte, error) {
+	return c.doRaw(ctx, http.MethodGet, "/api/v1/ca/bundle", "application/x-pem-file", 8<<20)
+}
+
 func (c *Client) CAFirefoxPolicy(ctx context.Context) (FirefoxPolicyResponse, error) {
 	var out FirefoxPolicyResponse
 	err := c.doJSON(ctx, http.MethodGet, "/api/v1/ca/firefox-policy", nil, &out)
+	return out, err
+}
+
+func (c *Client) ApplyFirefoxPolicy(ctx context.Context) (FirefoxPolicyApplyResponse, error) {
+	var out FirefoxPolicyApplyResponse
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/ca/firefox-policy/apply", map[string]any{}, &out)
+	return out, err
+}
+
+func (c *Client) RemoveFirefoxPolicy(ctx context.Context) (FirefoxPolicyApplyResponse, error) {
+	var out FirefoxPolicyApplyResponse
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/ca/firefox-policy/remove", map[string]any{}, &out)
 	return out, err
 }
 
@@ -493,6 +509,18 @@ func (c *Client) ResolveDNS(ctx context.Context, domain string, fresh bool) (DNS
 
 func (c *Client) ClearDNSCache(ctx context.Context) error {
 	return c.doJSON(ctx, http.MethodPost, "/api/v1/dns/cache/clear", map[string]any{}, nil)
+}
+
+func (c *Client) ApplySystemDNS(ctx context.Context) (SystemDNSResult, error) {
+	var out SystemDNSResult
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/dns/system/apply", map[string]any{}, &out)
+	return out, err
+}
+
+func (c *Client) RestoreSystemDNS(ctx context.Context) (SystemDNSResult, error) {
+	var out SystemDNSResult
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/dns/system/restore", map[string]any{}, &out)
+	return out, err
 }
 
 func (c *Client) CAInit(ctx context.Context) (CAStatus, error) {

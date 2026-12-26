@@ -24,7 +24,7 @@
 
 ### 解析与探测流水线
 
-1. **分级加密 DNS 级联解析**：基于纯 Go 实现的 RFC 1035 协议编解码器解析候选 A/AAAA 记录，优先走加密解析层级（RFC 8484 DoH 与 RFC 7858 DoT，支持提前退出法定人数机制），按需回退至公共 UDP DNS 及可选的系统解析器，并配合 singleflight 去重、TTL 缓存及命中率遥测。可选的本地回环 DNS 转发器（`dnsServer.listen`）支持精确与 `*.example.com` 通配符规则，并为加速域名抑制 `HTTPS`/`SVCB` QUIC 升级通告。
+1. **分级加密 DNS 级联解析**：基于纯 Go 实现的 RFC 1035 协议编解码器解析候选 A/AAAA 记录，优先走加密解析层级（RFC 8484 DoH 与 RFC 7858 DoT，支持提前退出法定人数机制），按需回退至公共 UDP DNS 及可选的系统解析器，并配合 singleflight 去重、TTL 缓存、ECH（`HTTPS` Type 65 SvcParam key 5）缓存及命中率遥测。可选的本地回环 DNS 转发器（`dnsServer.listen`）支持 RFC 7766 TCP 连接复用、精确与 `*.example.com` 通配符规则、加速域名 `HTTPS`/`SVCB` QUIC 抑制、无环路内网私有域名直通（`privateDomains`/`allowPrivateForward`），以及可选的操作系统 DNS 自动接管与崩溃回滚（`autoConfigureSystemDns`，仅限回环 53 端口，通过 `sysdns_backup.json` 持久化保护）。
 2. **多厂商与自定义 CDN 边缘 IP 池**：支持识别并扩展 8 家内置 CDN 提供商（`cloudflare`、`fastly`、`cloudfront`、`akamai`、`gcore`、`bunny`、`google-gfe`、`azure-frontdoor`）以及用户在 `probe.cdnCustomIPs`（公网 IP/CIDR）和 `probe.cdnSources`（HTTPS 订阅源）中定义的自定义 CDN 提供商 ID（`^[a-z0-9][a-z0-9-]{1,31}$`）。
 3. **多轮并发探测与单规则覆写**：并发执行 TCP 连接、可选 ICMP、TLS-SNI 证书与握手校验以及可选 HTTPS 下载吞吐量基准测试（支持每条规则最多 3 个域名的多域名回退测速）。规则支持细粒度单规则覆写（`mode`、`sniMode`、`customSni`、`preferFamily`、`tlsCheck`、`cdnProvider`、`excludeDomains` 及 `*.example.com` 通配符）。可检测本地 TUN 虚拟网卡伪造的 TCP 握手，改以真实远端 TLS 握手 RTT 排序。
 
@@ -32,10 +32,10 @@
 
 - **事务性 Hosts 管理**：使用操作系统文件锁（`flock` / `LockFileEx`）串行化更新并执行原子文件替换，写入范围严格限定在 `#networkhelper-start` 与 `#networkhelper-end` 标记之间。支持可选的双栈回环写入（`hosts.dualStackLoopback: true` 同时写入 `loopbackIP` 与 `::1`，并尽力启动 `[::1]` 代理监听）。交互式应用遵循“先预览后提交（Preview-then-Commit）”流程，同时提供不可变初始基线备份、带时间戳的历史备份以及多操作系统 DNS 缓存刷新。
 - **故障关闭本地 TLS 反向代理与正向代理**：
-  - **反向代理（`proxy.listen`、`proxy.httpListen`、`proxy.extraPorts`）**：仅监听本地回环地址（支持通过 `extraPorts` 追加最多 8 个回环 HTTPS 端口），将白名单域名通过上游 SNI 规避策略（`auto` / `real` / `random` / `empty` / `fragment` / `passthrough`）路由至目标节点，并严格按真实主机名校验上游 TLS 证书。`fragment` 对 TLS ClientHello 按 SNI 边界分片；`passthrough` 提供零 MITM 的 ClientHello 分片透传，无需安装本地 Root CA。完整透传 HTTP/2 响应 Trailer，保留 gRPC `grpc-status` / `grpc-message`。
+  - **反向代理（`proxy.listen`、`proxy.httpListen`、`proxy.extraPorts`）**：仅监听本地回环地址（支持通过 `extraPorts` 追加最多 8 个回环 HTTPS 端口），将白名单域名通过上游 SNI 规避策略（`auto` / `ech` / `real` / `random` / `empty` / `fragment` / `passthrough`）路由至目标节点，并严格按真实主机名校验上游 TLS 证书。`ech` 使用 DNS `HTTPS`(65) ECHConfigList 发起原生 TLS 1.3 加密 ClientHello（RFC 9460，支持 `RetryConfigList` 自动重试与 `auto` 回退）；`fragment` 对 TLS ClientHello 按 SNI 边界分片；`passthrough` 提供零 MITM 的 ClientHello 分片透传，无需安装本地 Root CA。完整透传 HTTP/2 响应 Trailer，保留 gRPC `grpc-status` / `grpc-message`。
   - **本地 QUIC 阻断（`proxy.blockQuic`）**：可选在 HTTPS 端口绑定回环 UDP 套接字丢弃本地 QUIC 数据包，促使浏览器快速回退至 TCP/443。
   - **本地正向代理（`proxy.forwardListen`）**：可选双协议回环监听器，自动识别 HTTP `CONNECT`/绝对 URI 请求与 SOCKS5（`CONNECT` IPv4/域名/IPv6），强制白名单与 SSRF 公网 IP 校验，复用 Core 优选上游 IP 表并对 HTTPS 端口执行零 MITM ClientHello SNI 分片。
-  - **CA 信任管理**：支持按需生成、轮换 Root CA，安装至操作系统与 Chromium NSS 信任库（Windows 非提权环境下自动回退至 `CurrentUser\Root`），并提供开箱即用的 Firefox 企业策略模板（`GET /api/v1/ca/firefox-policy`）。
+  - **CA 信任管理**：支持按需生成、轮换 Root CA，安装至操作系统与 Chromium NSS 信任库（Windows 非提权环境下自动回退至 `CurrentUser\Root`），自动维护合并系统根证书+本地 CA 的公共证书包（`GET /api/v1/ca/bundle`），并提供 Firefox 企业策略模板与一键原子写入/移除（`GET /api/v1/ca/firefox-policy`、`POST /api/v1/ca/firefox-policy/apply`、`/remove`）。
 
 ### 控制平面、诊断、遥测与自动化
 

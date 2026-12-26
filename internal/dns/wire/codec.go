@@ -325,7 +325,87 @@ func ParseResponse(pkt []byte, expectedTxID uint16) (Response, error) {
 	return resp, nil
 }
 
-const svcbParamKeyECH uint16 = 5 // RFC 9460 §14.3.2 SvcParamKey "ech"
+const (
+	svcbParamKeyECH       uint16 = 5 // RFC 9460 §14.3.2 SvcParamKey "ech"
+	maxECHConfigListBytes        = 16384
+)
+
+// ParseHTTPSRecordECH parses an RFC 1035 DNS response packet and extracts the raw RFC 9460
+// SvcParam key 5 ("ech") value bytes and record TTL from IN HTTPS (Type 65) answer RRs.
+// When multiple ServiceMode HTTPS records carry ECH configs, the lowest SvcPriority wins.
+// Returns (nil, 0, nil) if the response is valid NOERROR but contains no ECH SvcParam.
+func ParseHTTPSRecordECH(resp []byte) (echConfigList []byte, ttl uint32, err error) {
+	if len(resp) < headerLen {
+		return nil, 0, fmt.Errorf("%w: length %d < %d", ErrMalformedPacket, len(resp), headerLen)
+	}
+	flags := binary.BigEndian.Uint16(resp[2:4])
+	if flags&0x8000 == 0 {
+		return nil, 0, ErrNotResponse
+	}
+	rcode := uint8(flags & 0x000F)
+	if rcode != RCodeNoError {
+		return nil, 0, fmt.Errorf("DNS RCODE %d", rcode)
+	}
+	qdCount := int(binary.BigEndian.Uint16(resp[4:6]))
+	anCount := int(binary.BigEndian.Uint16(resp[6:8]))
+	if qdCount > maxQDCount {
+		return nil, 0, fmt.Errorf("%w: question count %d exceeds limit %d", ErrMalformedPacket, qdCount, maxQDCount)
+	}
+
+	offset := headerLen
+	for i := 0; i < qdCount; i++ {
+		next, serr := skipName(resp, offset)
+		if serr != nil {
+			return nil, 0, serr
+		}
+		if next+4 > len(resp) {
+			return nil, 0, fmt.Errorf("%w: truncated question section", ErrMalformedPacket)
+		}
+		offset = next + 4
+	}
+
+	var (
+		found    bool
+		bestPrio uint16
+		bestECH  []byte
+		bestTTL  uint32
+	)
+	for i := 0; i < anCount; i++ {
+		next, serr := skipName(resp, offset)
+		if serr != nil {
+			return nil, 0, serr
+		}
+		if next+10 > len(resp) {
+			return nil, 0, fmt.Errorf("%w: truncated answer header", ErrMalformedPacket)
+		}
+		rrType := binary.BigEndian.Uint16(resp[next : next+2])
+		rrClass := binary.BigEndian.Uint16(resp[next+2 : next+4])
+		rrTTL := binary.BigEndian.Uint32(resp[next+4 : next+8])
+		rdLen := int(binary.BigEndian.Uint16(resp[next+8 : next+10]))
+		rdataStart := next + 10
+		rdataEnd := rdataStart + rdLen
+		if rdataEnd > len(resp) {
+			return nil, 0, fmt.Errorf("%w: truncated answer rdata", ErrMalformedPacket)
+		}
+		if rrClass == ClassIN && rrType == TypeHTTPS {
+			prio, ech, perr := parseHTTPSRDataECH(resp[rdataStart:rdataEnd])
+			if perr != nil {
+				return nil, 0, perr
+			}
+			if len(ech) > 0 && (!found || prio < bestPrio) {
+				found = true
+				bestPrio = prio
+				bestECH = ech
+				bestTTL = rrTTL
+			}
+		}
+		offset = rdataEnd
+	}
+	if !found {
+		return nil, 0, nil
+	}
+	return bestECH, bestTTL, nil
+}
 
 // HasHTTPSRecordECH inspects a raw RFC 1035 DNS response packet for an IN HTTPS (Type 65)
 // answer record containing a non-empty RFC 9460 SvcParam key 5 (ech) payload.
@@ -336,90 +416,71 @@ func HasHTTPSRecordECH(pkt []byte, expectedTxID uint16) bool {
 	if binary.BigEndian.Uint16(pkt[0:2]) != expectedTxID {
 		return false
 	}
-	flags := binary.BigEndian.Uint16(pkt[2:4])
-	if flags&0x8000 == 0 || uint8(flags&0x000F) != RCodeNoError {
-		return false
-	}
-	qdCount := int(binary.BigEndian.Uint16(pkt[4:6]))
-	anCount := int(binary.BigEndian.Uint16(pkt[6:8]))
-	if qdCount > maxQDCount || anCount <= 0 {
-		return false
-	}
-
-	offset := headerLen
-	for i := 0; i < qdCount; i++ {
-		next, err := skipName(pkt, offset)
-		if err != nil || next+4 > len(pkt) {
-			return false
-		}
-		offset = next + 4
-	}
-
-	for i := 0; i < anCount; i++ {
-		next, err := skipName(pkt, offset)
-		if err != nil || next+10 > len(pkt) {
-			return false
-		}
-		rrType := binary.BigEndian.Uint16(pkt[next : next+2])
-		rrClass := binary.BigEndian.Uint16(pkt[next+2 : next+4])
-		rdLen := int(binary.BigEndian.Uint16(pkt[next+8 : next+10]))
-		rdataStart := next + 10
-		rdataEnd := rdataStart + rdLen
-		if rdataEnd > len(pkt) {
-			return false
-		}
-		if rrClass == ClassIN && rrType == TypeHTTPS && httpsRDataHasECH(pkt[rdataStart:rdataEnd]) {
-			return true
-		}
-		offset = rdataEnd
-	}
-	return false
+	ech, _, err := ParseHTTPSRecordECH(pkt)
+	return err == nil && len(ech) > 0
 }
 
-func httpsRDataHasECH(rdata []byte) bool {
+func parseHTTPSRDataECH(rdata []byte) (uint16, []byte, error) {
 	// RFC 9460 §2.2: SvcPriority (2 bytes) + TargetName (uncompressed DNS name) + SvcParams.
 	if len(rdata) < 3 {
-		return false
+		return 0, nil, fmt.Errorf("%w: HTTPS rdata too short (%d bytes)", ErrMalformedPacket, len(rdata))
 	}
 	prio := binary.BigEndian.Uint16(rdata[0:2])
-	if prio == 0 {
-		// AliasMode carries no SvcParams.
-		return false
-	}
 	pos := 2
-	// Skip uncompressed TargetName wire labels.
+	totalWireBytes := 0
+	labelCount := 0
+	// Parse uncompressed TargetName wire labels (RFC 9460 §2.2 forbids compression pointers).
 	for {
 		if pos >= len(rdata) {
-			return false
+			return 0, nil, fmt.Errorf("%w: truncated HTTPS TargetName", ErrMalformedPacket)
 		}
 		lblLen := int(rdata[pos])
 		if lblLen == 0 {
+			totalWireBytes++
+			if totalWireBytes > maxDecodedNameLen {
+				return 0, nil, fmt.Errorf("%w: HTTPS TargetName exceeds %d octets", ErrMalformedPacket, maxDecodedNameLen)
+			}
 			pos++
 			break
 		}
 		if lblLen&0xC0 != 0 {
-			// RFC 9460 forbids compression pointers in SVCB/HTTPS TargetName.
-			return false
+			return 0, nil, fmt.Errorf("%w: compression pointer forbidden in HTTPS TargetName", ErrMalformedPacket)
+		}
+		totalWireBytes += 1 + lblLen
+		labelCount++
+		if totalWireBytes > maxDecodedNameLen || labelCount > maxNameLabels {
+			return 0, nil, fmt.Errorf("%w: HTTPS TargetName exceeds RFC 1035 limits", ErrMalformedPacket)
 		}
 		pos += 1 + lblLen
 		if pos > len(rdata) {
-			return false
+			return 0, nil, fmt.Errorf("%w: truncated HTTPS TargetName label", ErrMalformedPacket)
 		}
 	}
+	if prio == 0 {
+		// AliasMode carries no SvcParams.
+		return 0, nil, nil
+	}
 	// Parse SvcParams sequence: uint16 key + uint16 valLen + val[valLen].
-	for pos+4 <= len(rdata) {
+	var echOut []byte
+	for pos < len(rdata) {
+		if pos+4 > len(rdata) {
+			return 0, nil, fmt.Errorf("%w: truncated HTTPS SvcParam header", ErrMalformedPacket)
+		}
 		key := binary.BigEndian.Uint16(rdata[pos : pos+2])
 		valLen := int(binary.BigEndian.Uint16(rdata[pos+2 : pos+4]))
 		pos += 4
 		if pos+valLen > len(rdata) {
-			return false
+			return 0, nil, fmt.Errorf("%w: HTTPS SvcParam key %d length %d exceeds rdata bounds", ErrMalformedPacket, key, valLen)
 		}
-		if key == svcbParamKeyECH && valLen > 0 {
-			return true
+		if key == svcbParamKeyECH {
+			if valLen == 0 || valLen > maxECHConfigListBytes {
+				return 0, nil, fmt.Errorf("%w: invalid ECH SvcParam length %d", ErrMalformedPacket, valLen)
+			}
+			echOut = append([]byte(nil), rdata[pos:pos+valLen]...)
 		}
 		pos += valLen
 	}
-	return false
+	return prio, echOut, nil
 }
 
 func decodeName(pkt []byte, offset int) (string, int, error) {

@@ -38,6 +38,21 @@ func MigrateConfig(raw []byte, cfg *v1.Config) (bool, int, error) {
 	if fromVer > CurrentSchemaVersion {
 		return false, fromVer, fmt.Errorf("%w: file=%d supported=%d", ErrNewerSchemaVersion, fromVer, CurrentSchemaVersion)
 	}
+	var dnsProbe struct {
+		DNSServer struct {
+			AllowPrivateForward *bool `yaml:"allowPrivateForward"`
+		} `yaml:"dnsServer"`
+	}
+	if len(raw) > 0 {
+		_ = yaml.Unmarshal(raw, &dnsProbe)
+	}
+	if dnsProbe.DNSServer.AllowPrivateForward == nil {
+		cfg.DNSServer.AllowPrivateForward = true
+	}
+	if cfg.DNSServer.PrivateDomains == nil {
+		cfg.DNSServer.PrivateDomains = DefaultPrivateDomains()
+	}
+
 	if fromVer == CurrentSchemaVersion {
 		cfg.SchemaVersion = CurrentSchemaVersion
 		return false, fromVer, nil

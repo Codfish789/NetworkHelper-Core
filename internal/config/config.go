@@ -43,8 +43,24 @@ const (
 	DefaultAlertCooldownSec = 1800
 	MinAlertCooldownSec     = 60
 	MaxAlertCooldownSec     = 86400
+	MaxPrivateDomains       = 64
 	maxScoreWeight          = 1000.0
 )
+
+// DefaultPrivateDomains returns the default LAN/private DNS suffixes forwarded via OS resolvers.
+func DefaultPrivateDomains() []string {
+	return []string{"local", "lan", "internal", "home.arpa", "localdomain", "corp", "intranet"}
+}
+
+// ValidSNIMode reports whether mode is a supported upstream SNI strategy.
+func ValidSNIMode(mode string) bool {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "auto", "real", "random", "empty", "fragment", "passthrough", "ech":
+		return true
+	default:
+		return false
+	}
+}
 
 // ValidateSchedulerConfig validates scheduler interval bounds and ensures at least one interval
 // is non-zero whenever automatic startup is enabled or an active start is requested.
@@ -65,9 +81,27 @@ func ValidateSchedulerConfig(s v1.SchedulerConfig, requireActive bool) error {
 }
 
 var (
-	validTagRe     = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
-	validNSSUserRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+	validTagRe           = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+	validNSSUserRe       = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+	validPrivateSuffixRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$`)
 )
+
+// ValidatePrivateDomainSuffix verifies a single private/LAN DNS suffix entry.
+func ValidatePrivateDomainSuffix(raw string) (string, error) {
+	s := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(raw)), ".")
+	if s == "" || len(s) > 253 {
+		return "", fmt.Errorf("invalid dnsServer.privateDomains entry %q: empty or exceeds 253 characters", raw)
+	}
+	if !validPrivateSuffixRe.MatchString(s) {
+		return "", fmt.Errorf("invalid dnsServer.privateDomains entry %q: must be a lowercase DNS label/suffix", raw)
+	}
+	for _, lbl := range strings.Split(s, ".") {
+		if len(lbl) == 0 || len(lbl) > 63 {
+			return "", fmt.Errorf("invalid dnsServer.privateDomains entry %q: DNS label length out of bounds", raw)
+		}
+	}
+	return s, nil
+}
 
 // ValidateSecretStrength verifies that a configured non-empty control secret meets minimum length
 // requirements (>= 16 bytes for loopback/IPC only, >= 32 bytes when external access is enabled).
@@ -225,8 +259,11 @@ func Default() v1.Config {
 			ResponseHeaderTimeoutSec: 120,
 		},
 		DNSServer: v1.DNSServerConfig{
-			Enabled: false,
-			Listen:  DefaultDNSServerListen,
+			Enabled:                false,
+			Listen:                 DefaultDNSServerListen,
+			AutoConfigureSystemDNS: false,
+			AllowPrivateForward:    true,
+			PrivateDomains:         DefaultPrivateDomains(),
 		},
 		Alerts: v1.AlertsConfig{
 			Enabled:     false,
@@ -282,6 +319,9 @@ func Clone(c v1.Config) v1.Config {
 	}
 	c.Proxy.AllowedDomains = append([]string(nil), c.Proxy.AllowedDomains...)
 	c.Proxy.ExtraPorts = append([]int(nil), c.Proxy.ExtraPorts...)
+	if c.DNSServer.PrivateDomains != nil {
+		c.DNSServer.PrivateDomains = append([]string(nil), c.DNSServer.PrivateDomains...)
+	}
 	c.Alerts.Events = append([]string(nil), c.Alerts.Events...)
 	c.IPAutoUpdate.CustomFeedURLs = append([]string(nil), c.IPAutoUpdate.CustomFeedURLs...)
 	c.Resolvers = append([]v1.ResolverConfig(nil), c.Resolvers...)
@@ -415,6 +455,17 @@ func validateRaw(c v1.Config) error {
 					return fmt.Errorf("invalid probe.cdnSources[%q] URL %q: %w", rawProvider, u, err)
 				}
 			}
+		}
+	}
+	if sm := strings.TrimSpace(c.Proxy.SNIMode); sm != "" && !ValidSNIMode(sm) {
+		return fmt.Errorf("invalid proxy.sniMode %q: use auto, real, random, empty, fragment, passthrough, or ech", c.Proxy.SNIMode)
+	}
+	if len(c.DNSServer.PrivateDomains) > MaxPrivateDomains {
+		return fmt.Errorf("dnsServer.privateDomains count %d exceeds maximum of %d", len(c.DNSServer.PrivateDomains), MaxPrivateDomains)
+	}
+	for _, rawDom := range c.DNSServer.PrivateDomains {
+		if _, err := ValidatePrivateDomainSuffix(rawDom); err != nil {
+			return err
 		}
 	}
 	if len(c.Proxy.ExtraPorts) > MaxProxyExtraPorts {
@@ -606,9 +657,7 @@ func normalize(c *v1.Config) {
 		c.Proxy.ExtraPorts = nil
 	}
 	c.Proxy.SNIMode = strings.ToLower(strings.TrimSpace(c.Proxy.SNIMode))
-	switch c.Proxy.SNIMode {
-	case "auto", "real", "random", "empty", "fragment", "passthrough":
-	default:
+	if !ValidSNIMode(c.Proxy.SNIMode) {
 		c.Proxy.SNIMode = "auto"
 	}
 	if c.Modes.SNIGuard && c.Proxy.SNIMode == "real" {
@@ -632,6 +681,19 @@ func normalize(c *v1.Config) {
 	c.DNSServer.Listen = strings.TrimSpace(c.DNSServer.Listen)
 	if c.DNSServer.Listen == "" {
 		c.DNSServer.Listen = d.DNSServer.Listen
+	}
+	if c.DNSServer.PrivateDomains == nil {
+		c.DNSServer.PrivateDomains = DefaultPrivateDomains()
+	} else {
+		seenPriv := make(map[string]bool, len(c.DNSServer.PrivateDomains))
+		cleanPriv := make([]string, 0, len(c.DNSServer.PrivateDomains))
+		for _, rawDom := range c.DNSServer.PrivateDomains {
+			if norm, err := ValidatePrivateDomainSuffix(rawDom); err == nil && !seenPriv[norm] {
+				seenPriv[norm] = true
+				cleanPriv = append(cleanPriv, norm)
+			}
+		}
+		c.DNSServer.PrivateDomains = cleanPriv
 	}
 	c.Alerts.Provider = strings.ToLower(strings.TrimSpace(c.Alerts.Provider))
 	if c.Alerts.Provider == "" {
@@ -1142,6 +1204,17 @@ func validateNormalized(c v1.Config) error {
 	}
 
 	if len(c.Proxy.ExtraPorts) > 0 {
+		if sm := strings.TrimSpace(c.Proxy.SNIMode); sm != "" && !ValidSNIMode(sm) {
+			return fmt.Errorf("invalid proxy.sniMode %q: use auto, real, random, empty, fragment, passthrough, or ech", c.Proxy.SNIMode)
+		}
+		if len(c.DNSServer.PrivateDomains) > MaxPrivateDomains {
+			return fmt.Errorf("dnsServer.privateDomains count %d exceeds maximum of %d", len(c.DNSServer.PrivateDomains), MaxPrivateDomains)
+		}
+		for _, rawDom := range c.DNSServer.PrivateDomains {
+			if _, err := ValidatePrivateDomainSuffix(rawDom); err != nil {
+				return err
+			}
+		}
 		if len(c.Proxy.ExtraPorts) > MaxProxyExtraPorts {
 			return fmt.Errorf("proxy.extraPorts count %d exceeds maximum of %d", len(c.Proxy.ExtraPorts), MaxProxyExtraPorts)
 		}

@@ -91,7 +91,7 @@ All `4xx` / `5xx` responses return:
 | `POST` | `/api/v1/rules/import` | Auto-detect and import CloudPack YAML/JSON, Clash/Mihomo (`payload:`, `DOMAIN,`, `DOMAIN-SUFFIX,`, `+.domain`), Hosts files, Geosite lists (`domain:`, `full:`), or plain domain lists (raw payload or URL; strict node & 8 MiB expanded-scalar DoS budgets, optional `expectedSha256`/`ed25519PublicKey`/`signature`, merges optional `cloudflareCustomIPs`/`cdnCustomIPs`/`ipFeeds`, strips forged `subscriptionId`, protects built-ins unless `allowOverwrite=true`) |
 | `GET` | `/api/v1/rules/export` | Export active effective rules as YAML |
 | `GET` | `/api/v1/config` | Get effective config and current `configVersion` |
-| `PATCH` | `/api/v1/config` | Transactional config update with optimistic `expectedVersion`, including `hostsOptimize`/`sniGuard` mode toggles, `resolvers`/`fallbackToSystem`, `probe`/`speed`/`score`/`hosts` (including `dualStackLoopback`) patches, `preferFamily` (`dual`/`ipv4`/`ipv6`/`ipv4_only`/`ipv6_only`), `proxySniMode` (`auto`/`real`/`random`/`empty`/`fragment`/`passthrough`), `proxyForwardListen` (loopback-only HTTP CONNECT + SOCKS5), `proxyExtraPorts` (up to 8 extra loopback HTTPS ports), `proxyBlockQuic`, `proxyIdleTimeoutSec`/`proxyMaxConnections`/`proxyResponseHeaderTimeoutSec`, `dnsServer`, `cdnCustomIPs`/`cloudflareCustomIPs` (8 built-in + custom provider slugs), `cdnSources`, `speedTestSchedule`, `alerts` (`webhook`/`telegram`/`gotify`/`bark`), `logging`, and live `control.allowedOrigins` enforcement |
+| `PATCH` | `/api/v1/config` | Transactional config update with optimistic `expectedVersion`, including `hostsOptimize`/`sniGuard` mode toggles, `resolvers`/`fallbackToSystem`, `probe`/`speed`/`score`/`hosts` (including `dualStackLoopback`) patches, `preferFamily` (`dual`/`ipv4`/`ipv6`/`ipv4_only`/`ipv6_only`), `proxySniMode` (`auto`/`ech`/`real`/`random`/`empty`/`fragment`/`passthrough`), `proxyForwardListen` (loopback-only HTTP CONNECT + SOCKS5), `proxyExtraPorts` (up to 8 extra loopback HTTPS ports), `proxyBlockQuic`, `proxyIdleTimeoutSec`/`proxyMaxConnections`/`proxyResponseHeaderTimeoutSec`, `dnsServer` (including `autoConfigureSystemDns`, `allowPrivateForward`, `privateDomains`), `cdnCustomIPs`/`cloudflareCustomIPs` (8 built-in + custom provider slugs), `cdnSources`, `speedTestSchedule`, `alerts` (`webhook`/`telegram`/`gotify`/`bark`), `logging`, and live `control.allowedOrigins` enforcement |
 | `GET` | `/api/v1/proxy/status` | Proxy runtime status, forward proxy & QUIC-drop counters, aggregate `bytesIn`/`bytesOut`, `httpListenError`, `forwardListenError`, and `restartRequired` flag |
 | `GET` | `/api/v1/proxy/stats` | Query bounded per-domain live proxy traffic telemetry (`?limit=`, requests, errors, `caTrustErrors`, bytes, avg latency, SNI hits, last seen) plus proxy totals |
 | `DELETE` | `/api/v1/proxy/stats` | Reset in-memory per-domain proxy traffic stats (`{"cleared": true}`, audited) |
@@ -102,13 +102,18 @@ All `4xx` / `5xx` responses return:
 | `POST` | `/api/v1/proxy/restart` | Stop and restart proxy applying staged config |
 | `GET` | `/api/v1/ca/status` | Read-only CA certificate & trust store inspection (short TTL cached, never creates files) |
 | `GET` | `/api/v1/ca/cert` | Download the local Root CA public certificate in PEM format (`application/x-pem-file`) |
+| `GET` | `/api/v1/ca/bundle` | Download the combined public OS root + local Root CA bundle PEM (`application/x-pem-file`) |
 | `GET` | `/api/v1/ca/firefox-policy` | Return a ready-to-use Firefox Enterprise `policies.json` snippet (`ImportEnterpriseRoots: true` + local CA certificate path) and OS installation path |
+| `POST` | `/api/v1/ca/firefox-policy/apply` | Atomically merge and install the local Root CA into Firefox Enterprise `policies.json` (preserving unrelated policies, rejecting symlinks, emitting `ca.updated`) |
+| `POST` | `/api/v1/ca/firefox-policy/remove` | Safely remove NetworkHelper's entry from Firefox Enterprise `policies.json` (preserving unrelated policies, emitting `ca.updated`) |
 | `POST` | `/api/v1/ca/init` | Explicitly generate local root CA keypair if absent |
 | `POST` | `/api/v1/ca/install` | Initialize (if absent) and install CA into OS + Chromium NSS trust stores |
 | `POST` | `/api/v1/ca/remove` | Remove CA from OS + Chromium NSS trust stores |
 | `POST` | `/api/v1/ca/rotate` | Generate a fresh Root CA keypair, hot-reload into the running proxy (or set `restartRequired` on fallback), and optionally reinstall OS + NSS trust (`{"reinstallTrust": true}`) |
 | `GET` | `/api/v1/dns/resolve` | Resolve a single domain through Core's DNS cascade (`?domain=<host>&fresh=true`) |
 | `POST` | `/api/v1/dns/cache/clear` | Purge cached positive and negative DNS entries |
+| `POST` | `/api/v1/dns/system/apply` | Apply OS system DNS to the loopback local DNS forwarder (requires `localdns` on loopback port `53`; saves atomic `sysdns_backup.json` first and emits `dns.updated`) |
+| `POST` | `/api/v1/dns/system/restore` | Restore original OS system DNS from `sysdns_backup.json` (emitting `dns.updated`) |
 | `GET` | `/api/v1/redirect/status` | Inspect loopback 443 redirection state |
 | `POST` | `/api/v1/redirect/install` | Install idempotent loopback redirection (Linux `iptables` / `ip6tables` / `nftables`) and emit `redirect.updated` SSE event |
 | `POST` | `/api/v1/redirect/remove` | Remove loopback redirection (`iptables` / `ip6tables` / `nftables`) and emit `redirect.updated` SSE event |
@@ -134,7 +139,7 @@ All `4xx` / `5xx` responses return:
 | `POST` | `/api/v1/speed-test/run` | Start an immediate async speed-test job (`202 JobSnapshot`, `409 JOB_BUSY` if another job is active) |
 | `GET` | `/api/v1/locales` | Return configured/active BCP-47 locale and supported locales (`en-US`, `zh-CN`, `zh-TW`, `ja-JP`) |
 | `GET` | `/api/v1/doctor` | Execute read-only system diagnostics including VPN/TUN/Clash conflict detection (`vpn-conflict`; honors `?lang=` and `Accept-Language`) |
-| `POST` | `/api/v1/diagnostics/domain` | Run end-to-end single-domain diagnostics (5s DNS cascade with cached-upstream fallback, DNS `HTTPS`(65) ECH inspection `echSupported`, TCP check, and 5-strategy SNI probe) |
+| `POST` | `/api/v1/diagnostics/domain` | Run end-to-end single-domain diagnostics (5s DNS cascade with cached-upstream fallback, DNS `HTTPS`(65) ECH inspection `echSupported`, TCP check, and 6-strategy SNI probe including native TLS 1.3 `ech`) |
 | `GET` | `/api/v1/diagnostics/history` | Query persisted 200-point probe/apply/speedtest/health history ring (`?limit=`) |
 | `POST` | `/api/v1/alerts/test` | Send a live SSRF-guarded test notification to the configured headless alert provider (`webhook`, `telegram`, `gotify`, `bark`) |
 | `GET` | `/api/v1/logs` | Query structured log ring buffer (`?level=&minLevel=&component=&q=&limit=&sinceSeq=`, limit up to 2000) |

@@ -43,14 +43,20 @@ func stripContextValues(ctx context.Context) context.Context {
 }
 
 const (
-	minCacheTTL     = 30 * time.Second
-	maxCacheTTL     = 5 * time.Minute
-	negCacheTTL     = 30 * time.Second
-	maxDNSBodySize  = 64 * 1024
-	maxCacheEntries = 2048
-	maxDoTIdleConns = 4
-	dotIdleTTL      = 30 * time.Second
-	familyGraceWait = 250 * time.Millisecond
+	minCacheTTL        = 30 * time.Second
+	maxCacheTTL        = 5 * time.Minute
+	negCacheTTL        = 30 * time.Second
+	echMinCacheTTL     = 30 * time.Second
+	echMaxCacheTTL     = 10 * time.Minute
+	echNegCacheTTL     = 30 * time.Second
+	echDefaultRetryTTL = 5 * time.Minute
+	maxECHCacheEntries = 512
+	maxECHConfigBytes  = 16384
+	maxDNSBodySize     = 64 * 1024
+	maxCacheEntries    = 2048
+	maxDoTIdleConns    = 4
+	dotIdleTTL         = 30 * time.Second
+	familyGraceWait    = 250 * time.Millisecond
 )
 
 var (
@@ -86,6 +92,17 @@ type inflightCall struct {
 	err  error
 }
 
+type echCacheEntry struct {
+	configList []byte
+	expiresAt  time.Time
+}
+
+type echInflightCall struct {
+	done       chan struct{}
+	configList []byte
+	err        error
+}
+
 // Cascade executes tiered concurrent DNS queries (DoH+DoT -> UDP -> System)
 // with early-exit quorum, singleflight deduplication, and TTL-aware caching.
 type Cascade struct {
@@ -108,6 +125,8 @@ type Cascade struct {
 	closed      bool
 	cache       map[string]cacheEntry
 	inflight    map[string]*inflightCall
+	echCache    map[string]echCacheEntry
+	echInflight map[string]*echInflightCall
 	dotPool     map[string][]pooledDoTConn
 	cacheHits   atomic.Int64
 	cacheMisses atomic.Int64
@@ -167,6 +186,8 @@ func NewCascade(opts Options) *Cascade {
 		closeCancel:      closeCancel,
 		cache:            make(map[string]cacheEntry),
 		inflight:         make(map[string]*inflightCall),
+		echCache:         make(map[string]echCacheEntry),
+		echInflight:      make(map[string]*echInflightCall),
 		dotPool:          make(map[string][]pooledDoTConn),
 	}
 }
@@ -210,14 +231,187 @@ func (c *Cascade) CloseIdle() {
 	}
 }
 
-// ClearCache purges all cached DNS answers.
+// ClearCache purges all cached DNS answers and ECH configurations.
 func (c *Cascade) ClearCache() {
 	if c == nil {
 		return
 	}
 	c.mu.Lock()
 	clear(c.cache)
+	clear(c.echCache)
 	c.mu.Unlock()
+}
+
+func clampECHTTL(d time.Duration, zeroDefault time.Duration) time.Duration {
+	if d <= 0 {
+		d = zeroDefault
+	}
+	if d < echMinCacheTTL {
+		return echMinCacheTTL
+	}
+	if d > echMaxCacheTTL {
+		return echMaxCacheTTL
+	}
+	return d
+}
+
+func (c *Cascade) putECHCacheLocked(domain string, configList []byte, ttl time.Duration) {
+	now := time.Now()
+	if len(c.echCache) >= maxECHCacheEntries {
+		for k, v := range c.echCache {
+			if !now.Before(v.expiresAt) {
+				delete(c.echCache, k)
+			}
+		}
+		if len(c.echCache) >= maxECHCacheEntries {
+			var oldestKey string
+			var oldestExp time.Time
+			for k, v := range c.echCache {
+				if oldestKey == "" || v.expiresAt.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = v.expiresAt
+				}
+			}
+			if oldestKey != "" {
+				delete(c.echCache, oldestKey)
+			}
+		}
+	}
+	var cp []byte
+	if len(configList) > 0 {
+		cp = append([]byte(nil), configList...)
+	}
+	c.echCache[domain] = echCacheEntry{
+		configList: cp,
+		expiresAt:  now.Add(ttl),
+	}
+}
+
+// UpdateECHConfig stores or refreshes an ECHConfigList for domain (for example, from a TLS
+// ECHRejectionError.RetryConfigList) inside the bounded ECH cache with TTL clamped to [30s, 10m].
+func (c *Cascade) UpdateECHConfig(domain string, retryConfigList []byte, ttl time.Duration) {
+	if c == nil {
+		return
+	}
+	domain = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
+	if domain == "" || len(retryConfigList) == 0 || len(retryConfigList) > maxECHConfigBytes {
+		return
+	}
+	c.mu.Lock()
+	if !c.closed {
+		c.putECHCacheLocked(domain, retryConfigList, clampECHTTL(ttl, echDefaultRetryTTL))
+	}
+	c.mu.Unlock()
+}
+
+// LookupECHConfig queries DNS Type 65 (HTTPS) via encrypted DoH/DoT primary upstreams (falling
+// back to UDP if needed) with singleflight deduplication and a bounded 512-entry TTL cache
+// (clamped to 30s..10m). Returns (nil, nil) when DNS succeeds with no ECH SvcParam published.
+func (c *Cascade) LookupECHConfig(ctx context.Context, domain string) ([]byte, error) {
+	if c == nil {
+		return nil, errResolverClosed
+	}
+	domain = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
+	if domain == "" {
+		return nil, fmt.Errorf("empty domain")
+	}
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, errResolverClosed
+	}
+	if ent, ok := c.echCache[domain]; ok && time.Now().Before(ent.expiresAt) {
+		var out []byte
+		if len(ent.configList) > 0 {
+			out = append([]byte(nil), ent.configList...)
+		}
+		c.mu.Unlock()
+		return out, nil
+	}
+	if call, ok := c.echInflight[domain]; ok {
+		c.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-call.done:
+			if len(call.configList) > 0 {
+				return append([]byte(nil), call.configList...), call.err
+			}
+			return nil, call.err
+		}
+	}
+	call := &echInflightCall{done: make(chan struct{})}
+	c.echInflight[domain] = call
+	c.mu.Unlock()
+
+	go func() {
+		sfTimeout := c.nodeTimeout * 2
+		if sfTimeout < 3*time.Second {
+			sfTimeout = 3 * time.Second
+		}
+		if sfTimeout > 10*time.Second {
+			sfTimeout = 10 * time.Second
+		}
+		sfCtx, cancel := context.WithTimeout(c.closeCtx, sfTimeout)
+		defer cancel()
+
+		echCfg, ttl, cacheNeg, err := c.lookupECHUncached(sfCtx, domain)
+
+		c.mu.Lock()
+		delete(c.echInflight, domain)
+		if !c.closed {
+			if err == nil && len(echCfg) > 0 {
+				c.putECHCacheLocked(domain, echCfg, clampECHTTL(ttl, echMinCacheTTL))
+			} else if cacheNeg && sfCtx.Err() == nil {
+				c.putECHCacheLocked(domain, nil, echNegCacheTTL)
+			}
+		}
+		call.configList = echCfg
+		call.err = err
+		close(call.done)
+		c.mu.Unlock()
+	}()
+
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-call.done:
+		if len(call.configList) > 0 {
+			return append([]byte(nil), call.configList...), call.err
+		}
+		return nil, call.err
+	}
+}
+
+func (c *Cascade) lookupECHUncached(ctx context.Context, domain string) ([]byte, time.Duration, bool, error) {
+	txID, err := randomTxID()
+	if err != nil {
+		return nil, 0, false, err
+	}
+	pkt, err := wire.BuildQuery(txID, domain, wire.TypeHTTPS)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	rawResp, err := c.ForwardRaw(ctx, pkt)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	if len(rawResp) < 12 || binary.BigEndian.Uint16(rawResp[0:2]) != txID {
+		return nil, 0, false, wire.ErrTxIDMismatch
+	}
+	rcode := rawResp[3] & 0x0F
+	if rcode == wire.RCodeNXDomain {
+		return nil, 0, true, nil
+	}
+	echCfg, ttlSec, err := wire.ParseHTTPSRecordECH(rawResp)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	if len(echCfg) == 0 {
+		return nil, 0, true, nil
+	}
+	return echCfg, time.Duration(ttlSec) * time.Second, false, nil
 }
 
 // CacheStats returns cumulative DNS cache hit and miss counts for this Cascade instance.
