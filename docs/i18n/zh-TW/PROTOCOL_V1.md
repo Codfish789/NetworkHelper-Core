@@ -83,11 +83,13 @@ Content-Type：`application/json; charset=utf-8`（事件串流：`text/event-st
 | `POST` | `/api/v1/hosts/restore/{backupId}` | 依 ID 還原指定的帶時間戳記 hosts 備份 |
 | `GET` | `/api/v1/rules` | 列出合併後的生效規則與群組 |
 | `POST` | `/api/v1/rules` | 新增或更新完整的自訂／覆寫規則 |
-| `PATCH` | `/api/v1/rules/{id}` | 部分修補單條規則（支援明確 null／空值） |
+| `PATCH` | `/api/v1/rules/{id}` | 傳入 `expectedVersion` 可拒絕過期編輯。省略 `tlsCheck` 會保留原值，傳送 `tlsCheck: null` 或 `clearTlsCheck: true` 恢復繼承。 |
 | `DELETE` | `/api/v1/rules/{id}` | 移除自訂規則或為內建規則寫入墓碑標記 |
 | `POST` | `/api/v1/rules/{id}/reset` | 清除單條內建規則的稀疏覆寫或墓碑，還原其預設定義 |
 | `POST` | `/api/v1/rules/reset-builtins` | 清除所有內建規則的覆寫層與墓碑（保留使用者自訂與訂閱規則） |
 | `POST` | `/api/v1/rules/group-toggle` | 批次啟用／停用指定群組內所有規則（傳入 `group="*"` 可原子切換所有規則；針對未修改的內建規則僅寫入稀疏 `{id, enabled}` 覆寫層，無變更時直接短路回傳） |
+| `POST` | `/api/v1/rules/selection` | 使用 `expectedVersion` 一次儲存非空的 `enabledRuleIds`。不接受未知 ID，群組名稱區分大小寫。 |
+| `POST` | `/api/v1/rules/restore` | 使用 `expectedVersion` 整批還原本機自訂 `rules`，禁止覆寫內建或訂閱規則，不接受重複 ID 和空批次。版本過期回傳 `409 VERSION_CONFLICT`。整批計一次寫入，每個請求上限 5 MiB，單條 512 KiB，覆寫層共 16,384 條。 |
 | `POST` | `/api/v1/rules/import` | 匯入 YAML/JSON 規則包（支援原始負載或 URL；嚴格實施節點數與 8 MiB 展開純量 DoS 預算、選用 `expectedSha256`/`ed25519PublicKey`/`signature` 驗證、剝除偽造的 `subscriptionId`，除非 `allowOverwrite=true` 否則保護內建規則） |
 | `GET` | `/api/v1/rules/export` | 將目前生效規則匯出為 YAML |
 | `GET` | `/api/v1/config` | 取得生效設定與目前 `configVersion` |
@@ -128,7 +130,7 @@ Content-Type：`application/json; charset=utf-8`（事件串流：`text/event-st
 | `GET` | `/api/v1/speed-test/status` | 檢視排程測速狀態、週期、`applyOnSuccess`、`lastAvgKBps`/`lastMaxKBps` 與近期事件 |
 | `POST` | `/api/v1/speed-test/start` | 啟動週期性排程測速背景迴圈 |
 | `POST` | `/api/v1/speed-test/stop` | 停止週期性排程測速背景迴圈 |
-| `POST` | `/api/v1/speed-test/run` | 立即啟動非同步測速作業（回傳 `202 JobSnapshot`，若有其他作業進行中則回傳 `409 JOB_BUSY`） |
+| `POST` | `/api/v1/speed-test/run` | 啟動測速並回傳 `202`。`ruleIds` 限制 `applyOnSuccess` 的寫回範圍。以相同參數重試仍有記錄的 `requestId` 會回傳原工作，參數變更回傳 `409 PLAN_CONFLICT`，忙碌時可能回傳 `409 JOB_BUSY`。 |
 | `GET` | `/api/v1/locales` | 回傳已設定／目前生效的 BCP-47 語系與支援語系列表（`en-US`、`zh-CN`、`zh-TW`、`ja-JP`） |
 | `GET` | `/api/v1/doctor` | 執行唯讀系統診斷（遵循 `?lang=` 與 `Accept-Language`） |
 | `GET` | `/api/v1/logs` | 查詢結構化日誌環形緩衝區（`?level=&minLevel=&component=&q=&limit=&sinceSeq=`，`limit` 上限為 2000） |

@@ -366,7 +366,7 @@ func parseLineImportItems(lines []string, forcedHint string) (CloudPack, []strin
 		}
 	}
 	addGeneralDomain := func(d string) {
-		norm := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(d)), ".")
+		norm := netguard.NormalizeRuleDomainPattern(d)
 		if norm == "" || seenGeneral[norm] {
 			return
 		}
@@ -398,8 +398,8 @@ func parseLineImportItems(lines []string, forcedHint string) (CloudPack, []strin
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "//") {
 			continue
 		}
-		// Strip trailing inline '#' comment.
-		if idx := strings.IndexByte(line, '#'); idx >= 0 {
+		// Patterns are opaque. In a regular expression '#' can be literal.
+		if idx := strings.IndexByte(line, '#'); idx >= 0 && (!strings.HasPrefix(strings.ToLower(line), "re:") || idx > 0 && (line[idx-1] == ' ' || line[idx-1] == '\t')) {
 			line = strings.TrimSpace(line[:idx])
 			if line == "" {
 				continue

@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -253,8 +254,9 @@ func (s *SpeedTestScheduler) runLoop(ctx context.Context, interval time.Duration
 }
 
 func (s *SpeedTestScheduler) runCycle(ctx context.Context, reason string, ruleIDs []string, applyOnSuccess bool, rep JobReporter) (any, error) {
-	preCfg, _ := s.daemon.cfgStore.Snapshot()
-	_, _, preRulesVer := s.daemon.ruleStore.Snapshot()
+	opts := applyOptions{manualHostsVersion: s.daemon.manualHostsVersion.Load()}
+	preCfg, preCfgVer := s.daemon.cfgStore.Snapshot()
+	preRulesVer := s.daemon.ruleStore.Version()
 	preMode := config.EffectiveMode(preCfg.Modes)
 	preLoopbackIP := preCfg.Hosts.LoopbackIP
 	if applyOnSuccess && preMode == "disabled" {
@@ -291,7 +293,8 @@ func (s *SpeedTestScheduler) runCycle(ctx context.Context, reason string, ruleID
 		return nil, skipErr
 	}
 
-	out, aerr := s.daemon.commitEvaluatedResults(ctx, results, "speed-scheduler", preMode, preRulesVer, preLoopbackIP)
+	out, aerr := s.daemon.commitSelection(ctx, v1.ProbeJobRequest{Source: "speed-scheduler", RuleIDs: ruleIDs},
+		opts, results, preMode, preRulesVer, preLoopbackIP, preCfgVer)
 	s.recordOutcome(reason, results, out.EntryCount, aerr == nil && out.HostsCommitted, aerr)
 	return out, aerr
 }
@@ -323,12 +326,6 @@ func (s *SpeedTestScheduler) RunNowWithRequest(ctx context.Context, req v1.Speed
 	if req.ApplyOnSuccess != nil {
 		applyOnSuccess = *req.ApplyOnSuccess
 	}
-	if applyOnSuccess && config.EffectiveMode(cfg.Modes) == "disabled" {
-		return v1.JobSnapshot{}, v1.NewAPIError(v1.ErrCodeValidationFailed, "enable at least one mode: Hosts Optimize or SNI Guard", false, nil)
-	}
-	if !s.runActive.CompareAndSwap(false, true) {
-		return v1.JobSnapshot{}, v1.NewAPIError(v1.ErrCodeJobBusy, "speed test run already in progress", true, nil)
-	}
 	kind := "probe"
 	if applyOnSuccess {
 		kind = "apply"
@@ -338,14 +335,23 @@ func (s *SpeedTestScheduler) RunNowWithRequest(ctx context.Context, req v1.Speed
 		src = "speed-scheduler"
 	}
 	ruleIDs := append([]string(nil), req.RuleIDs...)
-	fp := fmt.Sprintf("speed-scheduler|apply=%v|rules=%v|%d", applyOnSuccess, ruleIDs, time.Now().UnixNano())
-	snap, err := s.daemon.jobs.Start(kind, src, req.RequestID, fp, func(jobCtx context.Context, rep JobReporter) (any, error) {
+	// Fingerprint the request itself. A changed default must not invalidate a retry
+	// that originally omitted applyOnSuccess.
+	requestID := req.RequestID
+	req.RequestID = ""
+	req.Source = src
+	payload, _ := json.Marshal(req)
+	admit := func() error {
+		if applyOnSuccess && config.EffectiveMode(cfg.Modes) == "disabled" {
+			return v1.NewAPIError(v1.ErrCodeValidationFailed, "enable at least one mode: Hosts Optimize or SNI Guard", false, nil)
+		}
+		if !s.runActive.CompareAndSwap(false, true) {
+			return v1.NewAPIError(v1.ErrCodeJobBusy, "speed test run already in progress", true, nil)
+		}
+		return nil
+	}
+	return s.daemon.jobs.startWithAdmission(kind, src, requestID, "speed-scheduler|"+string(payload), admit, func(jobCtx context.Context, rep JobReporter) (any, error) {
 		defer s.runActive.Store(false)
 		return s.runCycle(jobCtx, "manual", ruleIDs, applyOnSuccess, rep)
 	})
-	if err != nil {
-		s.runActive.Store(false)
-		return v1.JobSnapshot{}, err
-	}
-	return snap, nil
 }

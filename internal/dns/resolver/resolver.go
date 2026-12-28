@@ -489,6 +489,35 @@ func (c *Cascade) putDoTConn(key string, conn *tls.Conn) {
 	c.mu.Unlock()
 }
 
+type queryFamilyKey struct{}
+
+// WithPreferFamily selects the address family for this resolution only. Cascades
+// are shared between rules and must never be mutated to service an override.
+func WithPreferFamily(ctx context.Context, family string) context.Context {
+	switch family {
+	case "ipv4_only", "ipv6_only", "ipv4", "ipv6", "dual":
+		return context.WithValue(ctx, queryFamilyKey{}, family)
+	default:
+		return ctx
+	}
+}
+
+func (c *Cascade) family(ctx context.Context) string {
+	if f, _ := ctx.Value(queryFamilyKey{}).(string); f != "" {
+		return f
+	}
+	return c.preferFamily
+}
+
+// Preserve the ordinary cache key for the configured family. An override must
+// not join a different family's in-flight lookup or negative cache entry.
+func (c *Cascade) cacheKey(ctx context.Context, domain string) string {
+	if f := c.family(ctx); f != c.preferFamily {
+		return f + "\x00" + domain
+	}
+	return domain
+}
+
 // ResolveFresh bypasses and removes any cached positive/negative entry for domain and executes
 // a fresh uncached lookup, updating the cache when an authoritative answer is obtained.
 func (c *Cascade) ResolveFresh(ctx context.Context, domain string) (Result, error) {
@@ -499,12 +528,13 @@ func (c *Cascade) ResolveFresh(ctx context.Context, domain string) (Result, erro
 	if domain == "" {
 		return Result{}, fmt.Errorf("empty domain")
 	}
+	key := c.cacheKey(ctx, domain)
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
 		return Result{}, errResolverClosed
 	}
-	delete(c.cache, domain)
+	delete(c.cache, key)
 	c.mu.Unlock()
 	c.cacheMisses.Add(1)
 
@@ -517,9 +547,9 @@ func (c *Cascade) ResolveFresh(ctx context.Context, domain string) (Result, erro
 	c.mu.Lock()
 	if !c.closed {
 		if err == nil && len(res.IPs) > 0 {
-			c.putCacheLocked(domain, res, ttl, false)
+			c.putCacheLocked(key, res, ttl, false)
 		} else if nxdomain && len(res.IPs) == 0 && ctx.Err() == nil {
-			c.putCacheLocked(domain, res, negCacheTTL, true)
+			c.putCacheLocked(key, res, negCacheTTL, true)
 		}
 	}
 	c.mu.Unlock()
@@ -536,12 +566,13 @@ func (c *Cascade) Resolve(ctx context.Context, domain string) (Result, error) {
 		return Result{}, fmt.Errorf("empty domain")
 	}
 
+	key := c.cacheKey(ctx, domain)
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
 		return Result{}, errResolverClosed
 	}
-	if ent, ok := c.cache[domain]; ok && time.Now().Before(ent.expiresAt) {
+	if ent, ok := c.cache[key]; ok && time.Now().Before(ent.expiresAt) {
 		c.cacheHits.Add(1)
 		res := cloneResult(ent.result)
 		res.FromCache = true
@@ -560,7 +591,7 @@ func (c *Cascade) Resolve(ctx context.Context, domain string) (Result, error) {
 		return res, nil
 	}
 	c.cacheMisses.Add(1)
-	if call, ok := c.inflight[domain]; ok {
+	if call, ok := c.inflight[key]; ok {
 		c.mu.Unlock()
 		select {
 		case <-ctx.Done():
@@ -570,7 +601,7 @@ func (c *Cascade) Resolve(ctx context.Context, domain string) (Result, error) {
 		}
 	}
 	call := &inflightCall{done: make(chan struct{})}
-	c.inflight[domain] = call
+	c.inflight[key] = call
 	c.mu.Unlock()
 
 	// Decouple singleflight execution from the initiating caller's cancellation so other
@@ -584,18 +615,18 @@ func (c *Cascade) Resolve(ctx context.Context, domain string) (Result, error) {
 		if sfTimeout > 15*time.Second {
 			sfTimeout = 15 * time.Second
 		}
-		sfCtx, cancel := context.WithTimeout(c.closeCtx, sfTimeout)
+		sfCtx, cancel := context.WithTimeout(WithPreferFamily(c.closeCtx, c.family(ctx)), sfTimeout)
 		defer cancel()
 
 		res, ttl, nxdomain, err := c.resolveUncached(sfCtx, domain)
 
 		c.mu.Lock()
-		delete(c.inflight, domain)
+		delete(c.inflight, key)
 		if !c.closed {
 			if err == nil && len(res.IPs) > 0 {
-				c.putCacheLocked(domain, res, ttl, false)
+				c.putCacheLocked(key, res, ttl, false)
 			} else if nxdomain && len(res.IPs) == 0 && sfCtx.Err() == nil {
-				c.putCacheLocked(domain, res, negCacheTTL, true)
+				c.putCacheLocked(key, res, negCacheTTL, true)
 			}
 		}
 		call.res = res
@@ -1206,7 +1237,7 @@ func rcodeError(rcode uint8) error {
 
 func (c *Cascade) querySystem(ctx context.Context, domain string) ([]string, time.Duration, error) {
 	network := "ip"
-	switch c.preferFamily {
+	switch c.family(ctx) {
 	case "ipv4_only":
 		network = "ip4"
 	case "ipv6_only":
@@ -1235,7 +1266,7 @@ func (c *Cascade) querySystem(ctx context.Context, domain string) ([]string, tim
 
 func (c *Cascade) queryBothFamilies(ctx context.Context, _ string, queryFn func(context.Context, uint16) ([]wire.Answer, error)) ([]string, time.Duration, error) {
 	var qtypes []uint16
-	switch c.preferFamily {
+	switch c.family(ctx) {
 	case "ipv4_only":
 		qtypes = []uint16{wire.TypeA}
 	case "ipv6_only":
@@ -1270,7 +1301,7 @@ func (c *Cascade) queryBothFamilies(ctx context.Context, _ string, queryFn func(
 		}
 	}()
 	primaryType := wire.TypeA
-	if c.preferFamily == "ipv6" {
+	if c.family(ctx) == "ipv6" {
 		primaryType = wire.TypeAAAA
 	}
 	for i := 0; i < len(qtypes); i++ {

@@ -83,11 +83,13 @@ All `4xx` / `5xx` responses return:
 | `POST` | `/api/v1/hosts/restore/{backupId}` | Restore a specific retained timestamped hosts backup by ID |
 | `GET` | `/api/v1/rules` | List merged effective rules & groups |
 | `POST` | `/api/v1/rules` | Upsert full custom/override rule |
-| `PATCH` | `/api/v1/rules/{id}` | Partially patch a rule (explicit nulls/empties supported) |
+| `PATCH` | `/api/v1/rules/{id}` | Pass `expectedVersion` to reject stale edits. Omitting `tlsCheck` keeps its current value. Send `tlsCheck: null` or `clearTlsCheck: true` to inherit. |
 | `DELETE` | `/api/v1/rules/{id}` | Remove custom rule or tombstone built-in rule |
 | `POST` | `/api/v1/rules/{id}/reset` | Remove sparse overlay/tombstone for a single built-in rule and restore its default definition |
 | `POST` | `/api/v1/rules/reset-builtins` | Remove all built-in rule overlays and tombstones (preserving user-created and subscription rules) |
 | `POST` | `/api/v1/rules/group-toggle` | Batch enable/disable all rules in a group (pass `group="*"` to toggle all rules atomically; writes sparse `{id, enabled}` overlays for unmodified built-ins and short-circuits on zero changes) |
+| `POST` | `/api/v1/rules/selection` | Save the nonempty `enabledRuleIds` selection in one transaction with `expectedVersion`. Unknown IDs are rejected. Group names are case sensitive. |
+| `POST` | `/api/v1/rules/restore` | Restore local custom `rules` in one transaction with `expectedVersion`. Protected IDs, duplicate IDs and empty batches are rejected. A stale version returns `409 VERSION_CONFLICT`. One write per batch, up to 5 MiB per request, 512 KiB per rule and 16,384 rules in the overlay. |
 | `POST` | `/api/v1/rules/import` | Auto-detect and import CloudPack YAML/JSON, Clash/Mihomo (`payload:`, `DOMAIN,`, `DOMAIN-SUFFIX,`, `+.domain`), Hosts files, Geosite lists (`domain:`, `full:`), or plain domain lists (raw payload or URL; strict node & 8 MiB expanded-scalar DoS budgets, optional `expectedSha256`/`ed25519PublicKey`/`signature`, merges optional `cloudflareCustomIPs`/`cdnCustomIPs`/`ipFeeds`, strips forged `subscriptionId`, protects built-ins unless `allowOverwrite=true`) |
 | `GET` | `/api/v1/rules/export` | Export active effective rules as YAML |
 | `GET` | `/api/v1/config` | Get effective config and current `configVersion` |
@@ -136,7 +138,7 @@ All `4xx` / `5xx` responses return:
 | `GET` | `/api/v1/speed-test/status` | Inspect scheduled speed test status, interval, `applyOnSuccess`, `lastAvgKBps`/`lastMaxKBps`, and recent events |
 | `POST` | `/api/v1/speed-test/start` | Start periodic scheduled speed test background loop |
 | `POST` | `/api/v1/speed-test/stop` | Stop periodic scheduled speed test background loop |
-| `POST` | `/api/v1/speed-test/run` | Start an immediate async speed-test job (`202 JobSnapshot`, `409 JOB_BUSY` if another job is active) |
+| `POST` | `/api/v1/speed-test/run` | Start a speed test (`202`). Optional `ruleIds` restrict the scope of `applyOnSuccess`. Retrying a remembered `requestId` with the same parameters returns the original job. Changes yield `409 PLAN_CONFLICT`. A busy worker can return `409 JOB_BUSY`. |
 | `GET` | `/api/v1/locales` | Return configured/active BCP-47 locale and supported locales (`en-US`, `zh-CN`, `zh-TW`, `ja-JP`) |
 | `GET` | `/api/v1/network/interfaces` | Enumerate non-loopback host network interfaces (`name`, `index`, `ipv4`, `ipv6`, `up`, `virtual`) and active `outboundInterface` binding |
 | `GET` | `/api/v1/doctor` | Execute read-only system diagnostics including VPN/TUN/Clash conflict detection (`vpn-conflict`; honors `?lang=` and `Accept-Language`) |

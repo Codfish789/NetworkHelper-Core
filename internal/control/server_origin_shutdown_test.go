@@ -4,8 +4,11 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -90,5 +93,31 @@ func TestGracefulShutdownWithActiveSSEStreamIsFast(t *testing.T) {
 	elapsed := time.Since(start)
 	if elapsed > 2*time.Second {
 		t.Fatalf("expected fast graceful shutdown with open SSE stream, took %v", elapsed)
+	}
+}
+
+func TestShutdownConsumesRequestAndFlushesAcknowledgement(t *testing.T) {
+	const secret = "shutdown-fixture"
+	srv := NewServer(Options{Daemon: newControlTestDaemon(t), Secret: secret})
+	for _, input := range []string{"", "{}", "{}\n", strings.Repeat(" ", 9000) + "{}"} {
+		body := strings.NewReader(input)
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/shutdown", body)
+		req.Header.Set("Authorization", "Bearer "+secret)
+		out := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(out, req)
+		if out.Code != http.StatusAccepted || body.Len() != 0 || !out.Flushed ||
+			out.Header().Get("Content-Length") != strconv.Itoa(out.Body.Len()) ||
+			out.Body.String() != `{"status":"shutting_down"}`+"\n" {
+			t.Fatalf("invalid shutdown acknowledgement: %d, unread=%d, flushed=%t, body=%q", out.Code, body.Len(), out.Flushed, out.Body.String())
+		}
+	}
+	for _, body := range []string{"{", strings.Repeat(" ", 64<<10) + "{}"} {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/shutdown", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+secret)
+		out := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(out, req)
+		if out.Code != http.StatusBadRequest {
+			t.Fatalf("incomplete or oversized shutdown body accepted: status=%d", out.Code)
+		}
 	}
 }

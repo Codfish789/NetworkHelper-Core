@@ -11,6 +11,7 @@ import (
 
 	"github.com/Codfish789/NetworkHelper-Core/internal/catalog"
 	"github.com/Codfish789/NetworkHelper-Core/internal/config"
+	"github.com/Codfish789/NetworkHelper-Core/internal/dns/resolver"
 	"github.com/Codfish789/NetworkHelper-Core/internal/netguard"
 	"github.com/Codfish789/NetworkHelper-Core/internal/netprobe"
 	"github.com/Codfish789/NetworkHelper-Core/internal/redact"
@@ -379,7 +380,7 @@ func (d *Daemon) DiagnoseDomain(ctx context.Context, req v1.DomainDiagnoseReques
 
 	cfg, _ := d.cfgStore.Snapshot()
 	diagCtx = netguard.WithOutboundInterface(diagCtx, cfg.OutboundInterface)
-	rules, _, _ := d.ruleStore.Snapshot()
+	idx := d.currentRuleIndex()
 	hStatus := d.hostsMgr.Inspect(cfg.Hosts)
 
 	report := v1.DomainDiagnoseReport{
@@ -395,8 +396,11 @@ func (d *Daemon) DiagnoseDomain(ctx context.Context, req v1.DomainDiagnoseReques
 
 	port := 443
 	customSNI := ""
-	matchedRule, matchedPat, hasRule := findMatchingRule(rules, dom)
+	matchedRule, matchedPat, hasRule := idx.match(dom)
+	family := effectiveRulePreferFamily(matchedRule, cfg)
+	diagCtx = resolver.WithPreferFamily(diagCtx, family)
 	if hasRule {
+		_, report.AppliedIPs = d.routeFor(idx, matchedRule, matchedPat, cfg)
 		report.MatchedRuleID = matchedRule.ID
 		report.MatchedRuleName = matchedRule.Name
 		report.EffectiveMode = effectiveRuleMode(matchedRule, cfg)
@@ -452,7 +456,7 @@ func (d *Daemon) DiagnoseDomain(ctx context.Context, req v1.DomainDiagnoseReques
 				norm = parsed.String()
 			}
 		}
-		if norm == "" || seenIP[norm] {
+		if norm == "" || seenIP[norm] || !familyAllows(family, norm) {
 			return
 		}
 		seenIP[norm] = true
@@ -491,13 +495,7 @@ func (d *Daemon) DiagnoseDomain(ctx context.Context, req v1.DomainDiagnoseReques
 	// Fallback to cached optimized upstreams for this domain (or matching wildcard pattern)
 	// before reporting dns_failed (mitigates transient DNS failures right after daemon startup).
 	if len(candidateIPs) == 0 {
-		d.snapMu.RLock()
-		cachedIPs := append([]string(nil), d.optimizedUpstreams[dom]...)
-		if len(cachedIPs) == 0 && matchedPat != "" && matchedPat != dom {
-			cachedIPs = append([]string(nil), d.optimizedUpstreams[matchedPat]...)
-		}
-		d.snapMu.RUnlock()
-		for _, cip := range cachedIPs {
+		for _, cip := range report.AppliedIPs {
 			addIP(cip)
 		}
 	}

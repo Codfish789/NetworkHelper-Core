@@ -84,6 +84,14 @@ networkhelper-core version
   - `core-endpoint.json`：`serve` 実行中に書き込まれ、正常終了時に削除される一時的な接続ディスカバリ記述子。
   - `logs/core.log`：サイズローテーション対応の構造化デーモンログファイル。
 
+### ルールの更新、マッピング、再試行
+
+- `GET /api/v1/snapshot` の `rulesVersion` を編集時の `expectedVersion` に指定します。省略した項目は変わりません。`clearTlsCheck: true` または `tlsCheck: null` で TLS の全体設定を継承します。競合時は HTTP 409 が返ります。
+- プリセットを適用するには `POST /api/v1/rules/selection` に `expectedVersion` と空でない `enabledRuleIds` を渡します。Core はすべての ID を検証してから一括保存します。グループ名は大文字と小文字を区別します。`*` は全選択用の予約名です。
+- カスタムルールを復元するには `POST /api/v1/rules/restore` に `expectedVersion` と空でない `rules` の配列を渡します。一括処理は書き込み 1 回分で、失敗してもルールは変更されません。組み込みルールと購読ルールは上書きできません。
+- `hosts.entryCount` は静的エントリ数、`hosts.dynamicEntryCount` は適用中の動的パターン数です。マッピングを解除してもリスナーとスケジュールは動作を続けます。速度テストの再試行には同じ `requestId` とパラメーターを使います。ルールを指定するとその範囲だけが更新されます。
+- `outboundInterface` は UTF-8 で最大 64 バイトです。バインド時に ICMP は採点しません。システムリゾルバーとプライベート DNS 転送には OS の経路を使います。`re:` に続く RE2 式は最大 128 バイトで、テキストでは 1 行に 1 件ずつ指定します。
+
 ## ソースからのビルド
 
 ### 前提条件

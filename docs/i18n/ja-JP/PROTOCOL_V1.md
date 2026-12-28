@@ -83,11 +83,13 @@ Content-Type：`application/json; charset=utf-8`（イベントストリーム�
 | `POST` | `/api/v1/hosts/restore/{backupId}` | 指定 ID の保持中タイムスタンプ付き hosts バックアップを復元 |
 | `GET` | `/api/v1/rules` | マージ済みの有効ルールとグループを一覧表示 |
 | `POST` | `/api/v1/rules` | 完全なカスタム／上書きルールを作成または更新（Upsert） |
-| `PATCH` | `/api/v1/rules/{id}` | ルールを部分更新（明示的な null／空値に対応） |
+| `PATCH` | `/api/v1/rules/{id}` | `expectedVersion` で古い編集を拒否します。`tlsCheck` の省略時は現在値を保持し、`tlsCheck: null` または `clearTlsCheck: true` で継承に戻します。 |
 | `DELETE` | `/api/v1/rules/{id}` | カスタムルールを削除、または組み込みルールをトゥームストーン化 |
 | `POST` | `/api/v1/rules/{id}/reset` | 単一の組み込みルールのスパースオーバーレイ／トゥームストーンを削除して既定定義へ復元 |
 | `POST` | `/api/v1/rules/reset-builtins` | すべての組み込みルールのオーバーレイとトゥームストーンを削除（カスタム／サブスクリプションルールは保持） |
 | `POST` | `/api/v1/rules/group-toggle` | グループ内全ルールを一括有効化／無効化（`group="*"` で全ルールをアトミックに切替。未変更の組み込みルールにはスパースな `{id, enabled}` オーバーレイのみを書き込み、変更ゼロ時はショートサーキット） |
+| `POST` | `/api/v1/rules/selection` | `expectedVersion` を指定し、空でない `enabledRuleIds` を一括保存します。不明な ID は拒否されます。グループ名の大文字と小文字は区別されます。 |
+| `POST` | `/api/v1/rules/restore` | `expectedVersion` を指定してローカルのカスタム `rules` を一括復元します。組み込みと購読ルールの上書き、重複 ID、空の配列は拒否され、古いバージョンには `409 VERSION_CONFLICT` が返ります。一括処理は書き込み 1 回分で、上限は要求ごとに 5 MiB、ルールごとに 512 KiB、オーバーレイ全体で 16,384 件です。 |
 | `POST` | `/api/v1/rules/import` | YAML/JSON ルールパックをインポート（生ペイロードまたは URL。厳格なノード数および 8 MiB 展開スカラー DoS 予算、オプションの `expectedSha256`/`ed25519PublicKey`/`signature` 検証、偽装 `subscriptionId` の除去、`allowOverwrite=true` 指定時以外の組み込みルール保護を実施） |
 | `GET` | `/api/v1/rules/export` | 有効なルールを YAML としてエクスポート |
 | `GET` | `/api/v1/config` | 有効な設定と現在の `configVersion` を取得 |
@@ -128,7 +130,7 @@ Content-Type：`application/json; charset=utf-8`（イベントストリーム�
 | `GET` | `/api/v1/speed-test/status` | スケジュール速度テストの状態、間隔、`applyOnSuccess`、`lastAvgKBps`/`lastMaxKBps`、直近イベントを確認 |
 | `POST` | `/api/v1/speed-test/start` | 定期スケジュール速度テストのバックグラウンドループを開始 |
 | `POST` | `/api/v1/speed-test/stop` | 定期スケジュール速度テストのバックグラウンドループを停止 |
-| `POST` | `/api/v1/speed-test/run` | 非同期速度テストジョブを即時開始（`202 JobSnapshot`、他ジョブ実行中は `409 JOB_BUSY`） |
+| `POST` | `/api/v1/speed-test/run` | 速度テストを開始して `202` を返します。`ruleIds` は `applyOnSuccess` の書き込み対象を制限します。記録中の `requestId` と同じ引数で再試行すると元のジョブを返します。引数の変更は `409 PLAN_CONFLICT`、処理中は `409 JOB_BUSY` になることがあります。 |
 | `GET` | `/api/v1/locales` | 設定済み／有効な BCP-47 ロケールおよびサポート対象ロケール（`en-US`、`zh-CN`、`zh-TW`、`ja-JP`）を返却 |
 | `GET` | `/api/v1/doctor` | 読み取り専用システム診断を実行（`?lang=` と `Accept-Language` を尊重） |
 | `GET` | `/api/v1/logs` | 構造化ログリングバッファをクエリ（`?level=&minLevel=&component=&q=&limit=&sinceSeq=`、`limit` 上限 2000） |

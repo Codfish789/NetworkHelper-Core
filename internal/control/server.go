@@ -219,11 +219,41 @@ func writeRateLimited(w http.ResponseWriter, msg string, retryAfterSec int) {
 	writeAPIError(w, v1.NewAPIError(v1.ErrCodeRateLimited, msg, true, map[string]any{"retryAfterSec": retryAfterSec}))
 }
 
+// A client sending Connection: close may still be writing its POST body when
+// we reject it. Closing with unread data can replace the 429 with a TCP reset.
+// Drain only admitted callers, never an authentication failure. Bound both
+// the time and the number of bytes by the largest supported mutation.
+func drainRejectedMutation(w http.ResponseWriter, r *http.Request) {
+	if r.ProtoMajor != 1 || r.Body == nil || r.Body == http.NoBody || r.ContentLength == 0 {
+		return
+	}
+	rc := http.NewResponseController(w)
+	if r.Header.Get("Expect") != "" || r.ContentLength > maxRuleImportBytes {
+		// Do not trigger 100 Continue or invite an oversized upload.
+		w.Header().Set("Connection", "close")
+		_ = rc.SetReadDeadline(time.Now())
+		return
+	}
+	if err := rc.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		w.Header().Set("Connection", "close")
+		return
+	}
+	n, err := io.Copy(io.Discard, io.LimitReader(r.Body, maxRuleImportBytes+1))
+	if err != nil || n > maxRuleImportBytes {
+		w.Header().Set("Connection", "close")
+		return
+	}
+	_ = rc.SetReadDeadline(time.Time{})
+}
+
 func (s *Server) checkMutationRate(w http.ResponseWriter, r *http.Request) bool {
 	if s.rateDisabled {
 		return true
 	}
 	if ok, retry := s.mutLimiter.allow(clientRateKey(r)); !ok {
+		if s.secret != "" || requestTransport(r) == "ipc" || isLoopbackOrIPCRemote(r.RemoteAddr) {
+			drainRejectedMutation(w, r)
+		}
 		writeRateLimited(w, "too many control-plane mutation requests; retry later", retry)
 		return false
 	}

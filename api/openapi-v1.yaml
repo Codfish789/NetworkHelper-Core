@@ -1,9 +1,11 @@
 openapi: 3.1.0
 info:
   title: NetworkHelper-Core Control API
-  version: "1.7.0"
+  version: "1.9.0"
+  x-protocol-version: "1.0"
   description: >
-    Canonical machine-readable Control API v1 contract for NetworkHelper-Core.
+    The document version follows the Core release. The wire protocol version
+    is recorded separately as x-protocol-version and negotiated using Core info.
     All clients (NetworkHelper-Desktop, NetworkHelper-TUI, and CLI/automation tooling)
     communicate strictly through this versioned HTTP/SSE/IPC contract.
 servers:
@@ -80,11 +82,11 @@ components:
           maxLength: 64
           pattern: "^[A-Za-z0-9._-]{1,64}$"
         name: { type: string }
-        group: { type: string }
+        group: { type: string, description: "Case-sensitive membership. The name * is reserved for bulk actions." }
         enabled: { type: boolean }
         domains:
           type: array
-          description: Exact hostnames, prefix wildcards (*.example.com), mid-wildcard globs (cdn-*.example.com), or linear-time RE2 regex patterns (re:<expr>, max 128 chars).
+          description: Exact hostnames, prefix wildcards (*.example.com), mid-wildcard globs (cdn-*.example.com), or linear-time RE2 regex patterns (re:<expr>, max 128 UTF-8 bytes).
           items: { type: string }
         resolveDomains:
           type: array
@@ -256,7 +258,7 @@ components:
         outboundInterface:
           type: string
           maxLength: 64
-          description: Optional physical network interface name for outbound dials (empty string clears and uses OS default routing).
+          description: Optional outbound interface name, at most 64 UTF-8 bytes after trimming. Empty selects OS default routing. OS resolvers and private DNS forwarding retain their platform routing. ICMP scoring is skipped for bound probes.
         hostsOptimize: { type: boolean }
         sniGuard: { type: boolean }
         hostsMode: { type: string, enum: [ip, direct, loopback] }
@@ -574,6 +576,34 @@ components:
         ed25519PublicKey: { type: string }
         signature: { type: string }
         allowOverwrite: { type: boolean }
+    RuleRestoreRequest:
+      type: object
+      additionalProperties: false
+      required: [expectedVersion, rules]
+      properties:
+        expectedVersion: { type: integer, format: int64, minimum: 1 }
+        rules:
+          type: array
+          minItems: 1
+          maxItems: 16384
+          description: Local custom rules with distinct IDs. Built-in and subscription-owned IDs are protected. Each rule is limited to 512 KiB.
+          items:
+            allOf:
+              - { $ref: "#/components/schemas/Rule" }
+              - type: object
+                properties:
+                  builtin: { type: boolean, enum: [false] }
+                  subscriptionId: { type: string, maxLength: 0 }
+    RuleImportResponse:
+      type: object
+      required: [version, imported, total]
+      properties:
+        version: { type: integer, format: int64 }
+        imported: { type: integer }
+        total: { type: integer }
+        customIpsImported: { type: integer }
+        ipFeedsImported: { type: integer }
+        warnings: { type: array, items: { type: string } }
     NetworkInterfaceInfo:
       type: object
       required: [name, index, up, virtual]
@@ -622,6 +652,10 @@ components:
         effectiveMode: { type: string }
         effectiveSniMode: { type: string }
         hostsMappedIp: { type: string }
+        appliedIps:
+          type: array
+          description: Currently applied addresses for this domain, distinct from a new diagnostic probe.
+          items: { type: string }
         resolvedIps:
           type: array
           items: { type: string }
@@ -640,6 +674,95 @@ components:
           enum: [none, enable_sni_guard, use_ech, use_passthrough, use_fragment, refresh_cdn_pool, check_network]
         summary: { type: string }
         durationMs: { type: integer, format: int64 }
+    RulePatch:
+      type: object
+      additionalProperties: false
+      description: >
+        Only supplied fields change. Omit tlsCheck to preserve the current
+        override. To inherit the global setting send clearTlsCheck=true or
+        tlsCheck=null. A boolean value and clearTlsCheck=true conflict.
+      properties:
+        expectedVersion: { type: integer, format: int64, minimum: 1 }
+        clearTlsCheck: { type: boolean }
+        tlsCheck: { type: [boolean, "null"] }
+        name: { type: string }
+        group: { $ref: "#/components/schemas/Rule/properties/group" }
+        enabled: { type: boolean }
+        domains: { $ref: "#/components/schemas/Rule/properties/domains" }
+        resolveDomains: { $ref: "#/components/schemas/Rule/properties/resolveDomains" }
+        staticIPs: { $ref: "#/components/schemas/Rule/properties/staticIPs" }
+        port: { type: integer, minimum: 0, maximum: 65535 }
+        probeUrl: { type: string }
+        forceCloudflare: { type: boolean }
+        sniMode: { type: string }
+        mode: { type: string }
+        preferFamily: { type: string }
+        cdnProvider: { type: string }
+        customSni: { type: string }
+        excludeDomains: { $ref: "#/components/schemas/Rule/properties/excludeDomains" }
+        note: { type: string }
+    RuleSelectionRequest:
+      type: object
+      additionalProperties: false
+      required: [expectedVersion, enabledRuleIds]
+      properties:
+        expectedVersion: { type: integer, format: int64, minimum: 1 }
+        enabledRuleIds:
+          type: array
+          description: Exact nonempty set of enabled rules. Every ID must exist. Other rules are disabled in the same transaction.
+          minItems: 1
+          uniqueItems: true
+          items: { type: string, minLength: 1 }
+    SpeedTestRunRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        requestId:
+          type: string
+          description: Reuse with the same ordered ruleIds, source and applyOnSuccess to retrieve the same retained job. Different parameters conflict.
+        ruleIds:
+          type: array
+          items: { type: string }
+          description: Restrict testing and any write-back to these rules. Omit or pass an empty list for the enabled catalog.
+        applyOnSuccess:
+          type: boolean
+          description: Omit to use the current schedule policy. A retry keeps the first job even if the default has changed.
+        source: { type: string, default: speed-scheduler }
+    HostsStatus:
+      type: object
+      required: [entryCount, dynamicEntryCount]
+      properties:
+        path: { type: string }
+        tag: { type: string }
+        mode: { type: string }
+        loopbackIP: { type: string }
+        writable: { type: boolean }
+        writeError: { type: string }
+        hasBackup: { type: boolean }
+        digest: { type: string }
+        entryCount: { type: integer, minimum: 0, description: Managed static hosts entries }
+        dynamicEntryCount: { type: integer, minimum: 0, description: Applied domain patterns handled dynamically by local DNS }
+        entries: { type: array, items: { type: object } }
+        lockHolder: { type: string }
+    ApplyOutcome:
+      type: object
+      required: [action, success, hostsCommitted, entryCount, dynamicEntryCount]
+      properties:
+        action: { type: string }
+        success: { type: boolean }
+        partialSuccess: { type: boolean }
+        hostsCommitted: { type: boolean }
+        entryCount: { type: integer, minimum: 0 }
+        dynamicEntryCount: { type: integer, minimum: 0 }
+        skippedNoCandidate: { type: integer, minimum: 0 }
+        skippedRules: { type: array, items: { type: string } }
+        flush: { type: object }
+        stateUpdated: { type: boolean }
+        stateError: { type: string }
+        planId: { type: string }
+        results: { type: array, items: { type: object } }
+        warnings: { type: array, items: { type: string } }
+        appliedAt: { type: string, format: date-time }
     RulesResponse:
       type: object
       required: [version, rules, groups]
@@ -673,7 +796,16 @@ paths:
     get:
       summary: Complete atomic state projection (secrets redacted)
       responses:
-        "200": { description: Full operational snapshot }
+        "200":
+          description: Full operational snapshot
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  rulesVersion: { type: integer, format: int64 }
+                  configVersion: { type: integer, format: int64 }
+                  hosts: { $ref: "#/components/schemas/HostsStatus" }
   /api/v1/events/ticket:
     post:
       summary: Mint a single-use short-lived SSE stream ticket (30s TTL)
@@ -754,8 +886,15 @@ paths:
           in: path
           required: true
           schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RulePatch" }
       responses:
         "200": { description: RulesResponse }
+        "400": { description: Invalid patch }
+        "409": { description: Rules version changed (VERSION_CONFLICT) }
         "429": { description: Rate limited }
     delete:
       summary: Delete or tombstone a rule by ID
@@ -785,11 +924,46 @@ paths:
         "200": { description: RulesResponse }
         "404": { description: Rule not found }
         "429": { description: Rate limited }
+  /api/v1/rules/selection:
+    post:
+      summary: Replace the enabled rule selection atomically
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RuleSelectionRequest" }
+      responses:
+        "200":
+          description: Updated catalog
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RulesResponse" }
+        "400": { description: Invalid or empty selection }
+        "409": { description: Rules version changed (VERSION_CONFLICT) }
+        "429": { description: Rate limited }
   /api/v1/rules/group-toggle:
     post:
-      summary: Toggle all rules belonging to a group (or pass group="*" to toggle all rules atomically)
+      summary: Toggle all rules belonging to a case-sensitive group (or pass group="*" to toggle all rules atomically)
       responses:
         "200": { description: GroupToggleResponse }
+        "429": { description: Rate limited }
+  /api/v1/rules/restore:
+    post:
+      summary: Restore custom rules in one version-checked transaction
+      description: Upsert every rule or reject the whole batch. Other rules are preserved. No remote fetches or IP pool changes. The JSON body is limited to 5 MiB and uses one normal mutation quota unit.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RuleRestoreRequest" }
+      responses:
+        "200":
+          description: Committed rule count and catalog version
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RuleImportResponse" }
+        "400": { description: "Invalid batch, protected owner or size limit exceeded" }
+        "409": { description: Rules version changed (VERSION_CONFLICT) }
         "429": { description: Rate limited }
   /api/v1/rules/import:
     post:
@@ -800,7 +974,11 @@ paths:
           application/json:
             schema: { $ref: "#/components/schemas/RuleImportRequest" }
       responses:
-        "200": { description: RuleImportResponse }
+        "200":
+          description: Imported rules and optional pool changes
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RuleImportResponse" }
         "429": { description: Rate limited }
   /api/v1/rules/export:
     get:
@@ -959,7 +1137,11 @@ paths:
           required: true
           schema: { type: string }
       responses:
-        "200": { description: ApplyOutcome }
+        "200":
+          description: ApplyOutcome
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApplyOutcome" }
         "409": { description: Plan conflict (including already consumed), version drift, or proxy not ready }
         "410": { description: Preview plan expired }
         "429": { description: Rate limited }
@@ -1019,7 +1201,11 @@ paths:
     post:
       summary: Remove managed block or restore latest hosts backup
       responses:
-        "200": { description: ApplyOutcome }
+        "200":
+          description: ApplyOutcome
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApplyOutcome" }
         "429": { description: Rate limited }
   /api/v1/hosts/restore/{backupId}:
     post:
@@ -1030,7 +1216,11 @@ paths:
           required: true
           schema: { type: string }
       responses:
-        "200": { description: ApplyOutcome }
+        "200":
+          description: ApplyOutcome
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApplyOutcome" }
         "429": { description: Rate limited }
   /api/v1/proxy/status:
     get:
@@ -1303,9 +1493,14 @@ paths:
   /api/v1/speed-test/run:
     post:
       summary: Start an immediate async speed-test job (emits speedtest.event on completion)
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SpeedTestRunRequest" }
       responses:
         "202": { description: JobSnapshot }
-        "409": { description: Another control-plane job is already running (JOB_BUSY) }
+        "409": { description: A job is running (JOB_BUSY) or the requestId was reused with different parameters (PLAN_CONFLICT) }
         "429": { description: Rate limited }
   /api/v1/locales:
     get:
@@ -1490,6 +1685,13 @@ paths:
   /api/v1/shutdown:
     post:
       summary: Trigger graceful Core daemon shutdown
+      requestBody:
+        required: false
+        description: Optional empty JSON object. The request is read before the acknowledgement is flushed.
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false }
       responses:
         "202": { description: Shutdown accepted }
+        "400": { description: Invalid or oversized shutdown body }
         "429": { description: Rate limited }

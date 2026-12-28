@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -62,6 +63,7 @@ func (p *PlanRegistry) Store(plan v1.ApplyPlan) v1.ApplyPlan {
 		delete(p.plans, oldestID)
 	}
 	cp := plan
+	cp.SelectedRuleIDs = slices.Clone(plan.SelectedRuleIDs)
 	p.plans[plan.PlanID] = &cp
 	p.mu.Unlock()
 	return plan
@@ -79,7 +81,9 @@ func (p *PlanRegistry) Get(planID string) (v1.ApplyPlan, bool) {
 		delete(p.plans, planID)
 		return v1.ApplyPlan{}, false
 	}
-	return *pl, true
+	cp := *pl
+	cp.SelectedRuleIDs = slices.Clone(pl.SelectedRuleIDs)
+	return cp, true
 }
 
 // ValidateForCommit validates TTL, single-use status, and config/rules version match without marking consumed.
@@ -129,7 +133,9 @@ func (p *PlanRegistry) validateLocked(planID string, curConfigVer, curRulesVer i
 	if markConsumed {
 		pl.Consumed = true
 	}
-	return *pl, nil
+	cp := *pl
+	cp.SelectedRuleIDs = slices.Clone(pl.SelectedRuleIDs)
+	return cp, nil
 }
 
 // InvalidateAll clears all unconsumed plans when config, rules, or hosts change,
@@ -141,6 +147,7 @@ func (p *PlanRegistry) InvalidateAll() {
 	for id, pl := range p.plans {
 		if pl.Consumed && !now.After(pl.ExpiresAt) {
 			pl.Entries = nil
+			pl.SelectedRuleIDs = nil
 			pl.Changes = nil
 			pl.Results = nil
 			pl.SkippedRules = nil

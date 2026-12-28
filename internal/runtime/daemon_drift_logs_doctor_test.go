@@ -13,6 +13,13 @@ import (
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
 )
 
+// Tests supplying synthetic, pre-evaluated results use the same commit path as
+// real speed tests, without building a second probe fixture.
+func (d *Daemon) commitEvaluatedResults(ctx context.Context, results []v1.RuleProbeResult, actor, mode string, rulesVer int64, loopback string) (v1.ApplyOutcome, error) {
+	_, cfgVer := d.cfgStore.Snapshot()
+	return d.commitSelection(ctx, v1.ProbeJobRequest{Source: actor}, applyOptions{}, results, mode, rulesVer, loopback, cfgVer)
+}
+
 func TestCommitEvaluatedResultsDriftValidation(t *testing.T) {
 	d, hostsFile := newRuntimeTestDaemon(t)
 	ctx := context.Background()

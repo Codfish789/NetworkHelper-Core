@@ -235,7 +235,7 @@ func (d *Daemon) RunHealthCheck(ctx context.Context, rep JobReporter) (v1.Health
 		if r, ok := ruleByID[ent.RuleID]; ok {
 			return r
 		}
-		if r, _, ok := findMatchingRule(rules, ent.Domain); ok {
+		if r, _, ok := d.currentRuleIndex().match(ent.Domain); ok {
 			return r
 		}
 		return v1.Rule{}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/netip"
 	"net/url"
@@ -15,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Codfish789/NetworkHelper-Core/internal/audit"
@@ -85,6 +87,9 @@ type Daemon struct {
 	alerts      *AlertManager
 
 	configPatchMu                sync.Mutex
+	manualHostsVersion           atomic.Uint64
+	matchMu                      sync.Mutex
+	matchIndex                   atomic.Pointer[ruleIndex]
 	proxyOpMu                    sync.Mutex
 	stateSaveMu                  sync.Mutex
 	startupMu                    sync.Mutex
@@ -112,6 +117,10 @@ type Daemon struct {
 	lastResults                  []v1.RuleProbeResult
 	activeEntries                []v1.HostsEntry
 	optimizedUpstreams           map[string][]string
+	optimizedInterface           string
+	optimizedRuleSignatures      map[string]string
+	activeDynamicDomains         map[string]string
+	activeStaticDomains          map[string]string
 	lastAppliedAt                time.Time
 	restoreOnStartup             bool
 
@@ -201,33 +210,38 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 	}
 
 	d := &Daemon{
-		dataDir:            opts.DataDir,
-		ipcAddr:            opts.IPCAddress,
-		mode:               opts.Mode,
-		startedAt:          time.Now().UTC(),
-		onShutdown:         opts.OnShutdown,
-		cfgStore:           cfgStore,
-		ruleStore:          ruleStore,
-		subStore:           subStore,
-		stateStore:         stateStore,
-		hostsMgr:           hosts.NewManager(opts.HostsPath, opts.DataDir),
-		cfPool:             cfPool,
-		bus:                bus,
-		logs:               logs,
-		auditLog:           audit.NewLogger(filepath.Join(opts.DataDir, "audit.jsonl")),
-		coordinator:        NewMutationCoordinator(),
-		fullProbeSem:       make(chan struct{}, 1),
-		icmpSem:            make(chan struct{}, maxConcurrentICMPProbes),
-		jobs:               NewJobManager(bus),
-		planner:            NewPlanRegistry(DefaultPlanTTL),
-		history:            NewHistoryRing(maxProbeHistoryPoints),
-		lastResults:        stateDoc.LastResults,
-		activeEntries:      append([]v1.HostsEntry(nil), stateDoc.ActiveEntries...),
-		optimizedUpstreams: cloneUpstreamsMap(stateDoc.OptimizedUpstreams),
-		lastAppliedAt:      stateDoc.LastAppliedAt,
-		restoreOnStartup:   stateDoc.RestoreOnStartup,
-		firefoxPolicyPath:  strings.TrimSpace(opts.FirefoxPolicyPath),
+		dataDir:                 opts.DataDir,
+		ipcAddr:                 opts.IPCAddress,
+		mode:                    opts.Mode,
+		startedAt:               time.Now().UTC(),
+		onShutdown:              opts.OnShutdown,
+		cfgStore:                cfgStore,
+		ruleStore:               ruleStore,
+		subStore:                subStore,
+		stateStore:              stateStore,
+		hostsMgr:                hosts.NewManager(opts.HostsPath, opts.DataDir),
+		cfPool:                  cfPool,
+		bus:                     bus,
+		logs:                    logs,
+		auditLog:                audit.NewLogger(filepath.Join(opts.DataDir, "audit.jsonl")),
+		coordinator:             NewMutationCoordinator(),
+		fullProbeSem:            make(chan struct{}, 1),
+		icmpSem:                 make(chan struct{}, maxConcurrentICMPProbes),
+		jobs:                    NewJobManager(bus),
+		planner:                 NewPlanRegistry(DefaultPlanTTL),
+		history:                 NewHistoryRing(maxProbeHistoryPoints),
+		lastResults:             stateDoc.LastResults,
+		activeEntries:           append([]v1.HostsEntry(nil), stateDoc.ActiveEntries...),
+		optimizedUpstreams:      cloneUpstreamsMap(stateDoc.OptimizedUpstreams),
+		optimizedInterface:      stateDoc.OptimizedInterface,
+		optimizedRuleSignatures: maps.Clone(stateDoc.OptimizedRuleSignatures),
+		activeDynamicDomains:    maps.Clone(stateDoc.ActiveDynamicDomains),
+		activeStaticDomains:     entryOwners(stateDoc.ActiveEntries),
+		lastAppliedAt:           stateDoc.LastAppliedAt,
+		restoreOnStartup:        stateDoc.RestoreOnStartup,
+		firefoxPolicyPath:       strings.TrimSpace(opts.FirefoxPolicyPath),
 	}
+	d.loadRoutingState(initCfg)
 	if opts.SysDNSBackend != nil {
 		d.sysdnsMgr = sysdns.NewManagerWithBackend(opts.DataDir, opts.SysDNSBackend)
 	} else {
@@ -342,8 +356,15 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 			d.auditLog.Record("dns.system_recover", "startup", "ok", res.Message, nil)
 		}
 	}
-	if cfg.Proxy.Enabled || cfg.Modes.SNIGuard {
-		if perr := d.StartProxy(); perr != nil {
+	rulesSnap, _, _ := ruleStore.Snapshot()
+	restoreLoopback := anyRulesNeedLoopback(rulesSnap, cfg) && config.EffectiveMode(cfg.Modes) != "disabled"
+	if cfg.Proxy.Enabled || cfg.Modes.SNIGuard || (stateDoc.RestoreOnStartup && restoreLoopback) {
+		// Defer restoration until startup has assigned responsibility to the
+		// scheduler or the retry loop. A later manual proxy start may retry.
+		d.proxyOpMu.Lock()
+		perr := d.startProxyLocked()
+		d.proxyOpMu.Unlock()
+		if perr != nil {
 			logs.Warn("proxy", fmt.Sprintf("Auto-start local proxy failed: %v", perr), map[string]any{"error": perr.Error()})
 		}
 	}
@@ -386,16 +407,19 @@ func NewDaemon(opts DaemonOptions) (*Daemon, error) {
 		d.checkCAExpiryAlert(context.Background())
 	}
 	schedulerWillRefresh := cfg.Scheduler.AutoStart && cfg.Scheduler.RefreshOnStartup
-	if stateDoc.RestoreOnStartup && cfg.Modes.SNIGuard && d.proxySrv.Status().Running && !schedulerWillRefresh {
+	if stateDoc.RestoreOnStartup && restoreLoopback && d.proxySrv.Status().Running && !schedulerWillRefresh {
 		d.startStartupRestore()
-	} else if stateDoc.RestoreOnStartup && (!cfg.Modes.SNIGuard || config.EffectiveMode(cfg.Modes) == "disabled") {
+	} else if stateDoc.RestoreOnStartup && !restoreLoopback {
 		d.setRestoreOnStartup(false)
 		if perr := d.persistState(context.Background(), false, false, nil); perr != nil {
 			logs.Warn("state", fmt.Sprintf("Failed to clear stale restoreOnStartup flag: %v", perr), map[string]any{"error": perr.Error()})
 		}
 	}
 
-	rulesSnap, _, _ := ruleStore.Snapshot()
+	if !schedulerWillRefresh && !stateDoc.RestoreOnStartup && (d.hasDynamicRoutes() || len(stateDoc.ActiveEntries) > 0) &&
+		(stateDoc.OptimizedInterface != cfg.OutboundInterface || d.routingNeedsRefresh(cfg)) {
+		d.netWatch.scheduleReprobe("outbound_interface")
+	}
 	logs.Info("daemon", fmt.Sprintf("NetworkHelper-Core %s initialized", buildinfo.Version), map[string]any{
 		"version":     buildinfo.Version,
 		"instanceId":  bus.InstanceID(),
@@ -688,29 +712,24 @@ func (d *Daemon) isRestoreOnStartup() bool {
 	return d.restoreOnStartup
 }
 
-func (d *Daemon) hasOptimizedUpstreams() bool {
-	d.snapMu.RLock()
-	defer d.snapMu.RUnlock()
-	return len(d.optimizedUpstreams) > 0
-}
-
-func (d *Daemon) optimizedUpstreamsCount() int {
-	d.snapMu.RLock()
-	defer d.snapMu.RUnlock()
-	return len(d.optimizedUpstreams)
-}
-
 // OptimizedUpstreams returns a cloned copy of the active domain -> upstream IP map.
 func (d *Daemon) OptimizedUpstreams() map[string][]string {
 	d.snapMu.RLock()
 	defer d.snapMu.RUnlock()
-	return cloneUpstreamsMap(d.optimizedUpstreams)
+	// The v1 endpoint is keyed by domain. Fallbacks depend on the concrete
+	// host and remain available via the per-host diagnostic report.
+	out := make(map[string][]string, len(d.optimizedUpstreams))
+	for key, ips := range d.optimizedUpstreams {
+		if !strings.ContainsRune(key, '\x00') {
+			out[key] = append([]string(nil), ips...)
+		}
+	}
+	return out
 }
 
 // UpstreamPortForDomain implements proxy.UpstreamPortResolver using enabled rules' configured ports.
 func (d *Daemon) UpstreamPortForDomain(domain string) int {
-	rules, _, _ := d.ruleStore.Snapshot()
-	if r, _, ok := findMatchingRule(rules, domain); ok {
+	if r, _, ok := d.currentRuleIndex().match(domain); ok {
 		return catalog.EffectivePort(r)
 	}
 	return 443
@@ -719,8 +738,7 @@ func (d *Daemon) UpstreamPortForDomain(domain string) int {
 // DomainPolicyForDomain implements proxy.DomainPolicyResolver supplying per-rule SNI mode
 // and optional decoy customSNI overrides (honoring wildcard patterns and excludeDomains).
 func (d *Daemon) DomainPolicyForDomain(domain string) proxy.DomainPolicy {
-	rules, _, _ := d.ruleStore.Snapshot()
-	if r, _, ok := findMatchingRule(rules, domain); ok {
+	if r, _, ok := d.currentRuleIndex().match(domain); ok {
 		return proxy.DomainPolicy{
 			SNIMode:   strings.ToLower(strings.TrimSpace(r.SNIMode)),
 			CustomSNI: effectiveRuleCustomSNI(r),
@@ -736,17 +754,24 @@ func (d *Daemon) LookupLocalDNS(domain string) ([]netip.Addr, bool) {
 	if dom == "" {
 		return nil, false
 	}
-	cfg, _ := d.cfgStore.Snapshot()
-	rules, _, _ := d.ruleStore.Snapshot()
-	matchedRule, matchedPat, ok := findMatchingRule(rules, dom)
+	idx := d.currentRuleIndex()
+	matchedRule, matchedPat, ok := idx.match(dom)
 	if !ok {
+		return nil, false
+	}
+	cfg, _ := d.cfgStore.Snapshot()
+	active, ips := d.routeFor(idx, matchedRule, matchedPat, cfg)
+	if !active {
 		return nil, false
 	}
 	effMode := effectiveRuleMode(matchedRule, cfg)
 	if effMode == "disabled" {
 		return nil, false
 	}
-	if (effMode == "sni_guard" || effMode == "combined") && d.proxySrv.Status().Running {
+	if effMode == "sni_guard" || effMode == "combined" {
+		if !d.proxySrv.Status().Running {
+			return nil, false
+		}
 		lb := strings.TrimSpace(cfg.Hosts.LoopbackIP)
 		if lb == "" {
 			lb = "127.0.0.1"
@@ -759,12 +784,6 @@ func (d *Daemon) LookupLocalDNS(domain string) ([]netip.Addr, bool) {
 			return addrs, true
 		}
 	}
-	d.snapMu.RLock()
-	ips := append([]string(nil), d.optimizedUpstreams[dom]...)
-	if len(ips) == 0 && matchedPat != "" && matchedPat != dom {
-		ips = append([]string(nil), d.optimizedUpstreams[matchedPat]...)
-	}
-	d.snapMu.RUnlock()
 	if len(ips) == 0 {
 		return nil, false
 	}
@@ -978,6 +997,9 @@ func (d *Daemon) ResetState(ctx context.Context) (v1.StateResetResponse, error) 
 	d.lastResults = nil
 	d.activeEntries = nil
 	d.optimizedUpstreams = make(map[string][]string)
+	d.optimizedRuleSignatures = nil
+	d.activeDynamicDomains = nil
+	d.activeStaticDomains = nil
 	d.lastAppliedAt = time.Time{}
 	d.restoreOnStartup = false
 	d.snapMu.Unlock()
@@ -1023,7 +1045,8 @@ func (d *Daemon) KickStartupRestore() {
 		return
 	}
 	cfg, _ := d.cfgStore.Snapshot()
-	if !cfg.Modes.SNIGuard || !d.proxySrv.Status().Running {
+	rules, _, _ := d.ruleStore.Snapshot()
+	if config.EffectiveMode(cfg.Modes) == "disabled" || !anyRulesNeedLoopback(rules, cfg) || !d.proxySrv.Status().Running {
 		return
 	}
 	d.startupMu.Lock()
@@ -1193,11 +1216,15 @@ func (d *Daemon) FreshCandidatesForDomain(ctx context.Context, domain string) ([
 func (d *Daemon) collectCandidatesForDomain(ctx context.Context, domain string, forceDNS bool) ([]string, error) {
 	domain = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
 	cfg, _ := d.cfgStore.Snapshot()
+	idx := d.currentRuleIndex()
+	matchedRule, matchedPat, hasMatchedRule := idx.match(domain)
+	family := effectiveRulePreferFamily(matchedRule, cfg)
+	ctx = resolver.WithPreferFamily(ctx, family)
 	seen := map[string]bool{}
 	var ips []string
 	add := func(ip string) {
 		norm, ok := netguard.ParseRoutablePublicIP(ip)
-		if !ok {
+		if !ok || !familyAllows(family, norm) {
 			return
 		}
 		if !seen[norm] {
@@ -1206,20 +1233,8 @@ func (d *Daemon) collectCandidatesForDomain(ctx context.Context, domain string, 
 		}
 	}
 
-	rules, _, _ := d.ruleStore.Snapshot()
-	matchedRule, matchedPat, hasMatchedRule := findMatchingRule(rules, domain)
-	useOptimized := cfg.Modes.HostsOptimize && cfg.Modes.SNIGuard
-	if hasMatchedRule {
-		useOptimized = effectiveRuleMode(matchedRule, cfg) == "combined"
-	}
-
-	if !forceDNS && useOptimized {
-		d.snapMu.RLock()
-		optIPs := append([]string(nil), d.optimizedUpstreams[domain]...)
-		if len(optIPs) == 0 && matchedPat != "" && matchedPat != domain {
-			optIPs = append([]string(nil), d.optimizedUpstreams[matchedPat]...)
-		}
-		d.snapMu.RUnlock()
+	if !forceDNS && hasMatchedRule && effectiveRuleMode(matchedRule, cfg) == "combined" {
+		_, optIPs := d.routeFor(idx, matchedRule, matchedPat, cfg)
 		for _, ip := range optIPs {
 			add(ip)
 		}
@@ -1235,16 +1250,14 @@ func (d *Daemon) collectCandidatesForDomain(ctx context.Context, domain string, 
 		seenResolve[rd] = true
 		resolveDoms = append(resolveDoms, rd)
 	}
-	for _, r := range rules {
-		if !r.Enabled || !catalog.RuleMatchesDomain(r, domain) {
-			continue
-		}
+	// Port, per-domain SNI policy and candidates must come from the same rule.
+	if hasMatchedRule {
 		if !forceDNS {
-			for _, sip := range r.StaticIPs {
+			for _, sip := range matchedRule.StaticIPs {
 				add(sip)
 			}
 		}
-		for _, rd := range r.ResolveDomains {
+		for _, rd := range matchedRule.ResolveDomains {
 			addResolveDom(rd)
 		}
 	}
@@ -1300,13 +1313,8 @@ func (d *Daemon) collectCandidatesForDomain(ctx context.Context, domain string, 
 				seenProv[pid] = true
 			}
 		}
-		for _, r := range rules {
-			if !r.Enabled || !catalog.RuleMatchesDomain(r, domain) {
-				continue
-			}
-			if pid := effectiveRuleCDNProvider(r); pid != "" {
-				seenProv[pid] = true
-			}
+		if pid := effectiveRuleCDNProvider(matchedRule); pid != "" {
+			seenProv[pid] = true
 		}
 		for _, pid := range netprobe.CDNProviderOrder() {
 			if !seenProv[pid] {
@@ -1333,6 +1341,11 @@ func (d *Daemon) setOptimizedUpstreams(m map[string][]string) {
 	d.snapMu.Lock()
 	changed := !upstreamsMapsEqual(d.optimizedUpstreams, next)
 	d.optimizedUpstreams = next
+	d.optimizedRuleSignatures = nil
+	if m == nil {
+		d.activeDynamicDomains = nil
+		d.activeStaticDomains = nil
+	}
 	d.snapMu.Unlock()
 	if changed && d.proxySrv != nil {
 		d.proxySrv.CloseIdleUpstreams()
@@ -1656,6 +1669,8 @@ func (d *Daemon) Snapshot(ctx context.Context) v1.Snapshot {
 	d.snapMu.RUnlock()
 
 	hostsStatus := d.hostsMgr.Inspect(cfg.Hosts)
+	proxyStatus := d.proxySrv.Status()
+	hostsStatus.DynamicEntryCount = d.dynamicEntryCount(cfg, proxyStatus.Running)
 	return v1.Snapshot{
 		Info:              d.infoWithHostsWritable(cfg, hostsStatus.Writable),
 		ActiveLocale:      string(i18n.Resolve(cfg.Language, "", "")),
@@ -1667,7 +1682,7 @@ func (d *Daemon) Snapshot(ctx context.Context) v1.Snapshot {
 		Rules:             rules,
 		Groups:            groups,
 		Hosts:             hostsStatus,
-		Proxy:             d.proxySrv.Status(),
+		Proxy:             proxyStatus,
 		DNSServer:         d.DNSServerStatus(),
 		Alerts:            d.alerts.Status(),
 		CA:                d.CAStatus(ctx),
@@ -2209,13 +2224,19 @@ func (d *Daemon) UpdateConfig(ctx context.Context, req v1.ConfigPatchRequest) (v
 			}
 		}
 	} else if before.Modes.SNIGuard && !updated.Modes.SNIGuard && !d.proxySrv.Status().Running && d.hasLoopbackHostsEntries(updated) {
-		if _, rerr := d.RestoreHosts(ctx, false); rerr != nil {
+		if rerr := d.coordinator.Do(ctx, "proxy:cleanup", func() error {
+			_, err := d.restoreHostsLocked(ctx, false, "", "proxy", false)
+			return err
+		}); rerr != nil {
 			d.logs.Warn("proxy", fmt.Sprintf("Failed to restore leftover loopback hosts after disabling SNI Guard: %v", rerr), map[string]any{
 				"error": rerr.Error(),
 			})
 		}
 	} else if proxyCfgMutated || before.Modes.SNIGuard != updated.Modes.SNIGuard {
 		d.proxySrv.MarkRestartRequired()
+	}
+	if before.OutboundInterface != updated.OutboundInterface {
+		d.invalidateInterfaceRoutes(ctx, updated.OutboundInterface)
 	}
 	if len(changedCDNProviders) > 0 {
 		d.cfPool.InvalidateProviders(changedCDNProviders...)
@@ -2315,7 +2336,7 @@ func (d *Daemon) mergeLastResults(fresh []v1.RuleProbeResult, withSpeed, backgro
 			continue
 		}
 		prev, exists := byID[r.RuleID]
-		prevHealthy := exists && (prev.Status == "ok" || prev.Status == "reused")
+		prevHealthy := exists && prev.Signature == r.Signature && (prev.Status == "ok" || prev.Status == "reused")
 		if background && prevHealthy && (r.Status == "no_candidate" || r.Status == "failed") {
 			// Preserve previously verified healthy probe results during transient background outages.
 			continue
@@ -2370,6 +2391,7 @@ func (d *Daemon) persistState(ctx context.Context, updateApplied bool, updateAct
 	}
 	if updateActiveEntries {
 		d.activeEntries = append([]v1.HostsEntry(nil), activeEntries...)
+		d.activeStaticDomains = entryOwners(activeEntries)
 	}
 	var resultsCopy []v1.RuleProbeResult
 	if len(d.lastResults) > 0 {
@@ -2385,12 +2407,15 @@ func (d *Daemon) persistState(ctx context.Context, updateApplied bool, updateAct
 		}
 	}
 	doc := state.Document{
-		LastAppliedAt:      d.lastAppliedAt,
-		RestoreOnStartup:   d.restoreOnStartup,
-		ActiveEntries:      append([]v1.HostsEntry(nil), d.activeEntries...),
-		OptimizedUpstreams: cloneUpstreamsMap(d.optimizedUpstreams),
-		LastResults:        resultsCopy,
-		ProbeHistory:       d.history.Snapshot(),
+		LastAppliedAt:           d.lastAppliedAt,
+		RestoreOnStartup:        d.restoreOnStartup,
+		ActiveEntries:           append([]v1.HostsEntry(nil), d.activeEntries...),
+		OptimizedUpstreams:      cloneUpstreamsMap(d.optimizedUpstreams),
+		OptimizedInterface:      d.optimizedInterface,
+		OptimizedRuleSignatures: maps.Clone(d.optimizedRuleSignatures),
+		ActiveDynamicDomains:    maps.Clone(d.activeDynamicDomains),
+		LastResults:             resultsCopy,
+		ProbeHistory:            d.history.Snapshot(),
 	}
 	d.snapMu.Unlock()
 	return d.stateStore.Save(ctx, doc)

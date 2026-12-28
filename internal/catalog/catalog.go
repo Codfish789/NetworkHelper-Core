@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"reflect"
 	"regexp"
 	"sort"
 	"strconv"
@@ -48,6 +49,9 @@ var maxOverlayFileBytes int64 = 16 << 20
 
 // ErrRuleNotFound indicates the target rule ID does not exist.
 var ErrRuleNotFound = errors.New("rule not found")
+
+// ErrRulesVersionConflict means the editor's snapshot is no longer current.
+var ErrRulesVersionConflict = errors.New("rules changed since the snapshot; reload and retry")
 
 var errNoOpTransaction = errors.New("no-op rule overlay transaction")
 
@@ -127,10 +131,13 @@ func cloneRule(r v1.Rule) v1.Rule {
 func Signature(r v1.Rule) string {
 	h := sha256.New()
 	writeSlice := func(tag string, xs []string) {
-		cp := append([]string(nil), xs...)
-		sort.Strings(cp)
+		// Probe and TLS target selection use the first applicable domain.
+		if tag == "s:" || tag == "ex:" {
+			xs = append([]string(nil), xs...)
+			sort.Strings(xs)
+		}
 		_, _ = h.Write([]byte(tag))
-		for _, x := range cp {
+		for _, x := range xs {
 			_, _ = h.Write([]byte(x))
 			_, _ = h.Write([]byte{0})
 		}
@@ -285,6 +292,9 @@ func ValidateRule(r v1.Rule) error {
 	}
 	if len(r.Name) > MaxRuleNameLen {
 		return fmt.Errorf("rule %q name exceeds maximum length of %d bytes", id, MaxRuleNameLen)
+	}
+	if strings.TrimSpace(r.Group) == "*" {
+		return fmt.Errorf("rule %q group '*' is reserved for toggle-all", id)
 	}
 	if len(r.Group) > MaxRuleGroupLen {
 		return fmt.Errorf("rule %q group exceeds maximum length of %d bytes", id, MaxRuleGroupLen)
@@ -520,6 +530,13 @@ func (s *Store) Path() string {
 	return s.path
 }
 
+// Version is a cheap generation check for immutable runtime matchers.
+func (s *Store) Version() int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.version
+}
+
 // Snapshot returns a deep copy of effective merged rules, group summaries, and current version.
 func (s *Store) Snapshot() ([]v1.Rule, []v1.RuleGroup, int64) {
 	s.mu.RLock()
@@ -553,12 +570,15 @@ func (s *Store) Upsert(ctx context.Context, r v1.Rule) ([]v1.Rule, []v1.RuleGrou
 // Built-in rules receive a sparse OverlayRecord containing only overridden fields so future
 // built-in catalog updates to untouched fields (e.g. domains) continue to flow through.
 func (s *Store) Patch(ctx context.Context, id string, p v1.RulePatch) ([]v1.Rule, []v1.RuleGroup, int64, error) {
+	if p.ClearTLSCheck && p.TLSCheck != nil {
+		return nil, nil, 0, errors.New("tlsCheck and clearTlsCheck cannot both be set")
+	}
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return nil, nil, 0, fmt.Errorf("empty rule id")
 	}
 	builtinIDs := builtinIDMap()
-	return s.transact(ctx, func(ov []OverlayRecord) ([]OverlayRecord, error) {
+	return s.transactVersion(ctx, p.ExpectedVersion, func(ov []OverlayRecord) ([]OverlayRecord, error) {
 		curMerged, err := mergeBuiltinsAndOverlay(Builtins(), ov)
 		if err != nil {
 			return nil, err
@@ -699,8 +719,46 @@ func (s *Store) ToggleGroup(ctx context.Context, group string, enabled bool) (ch
 	if group == "" {
 		return 0, 0, 0, fmt.Errorf("group name is required")
 	}
-	toggleAll := group == "*"
-	_, _, ver, err := s.transact(ctx, func(ov []OverlayRecord) ([]OverlayRecord, error) {
+	_, _, ver, err := s.updateEnabled(ctx, nil, func(r v1.Rule) (bool, bool) {
+		if group != "*" && r.Group != group {
+			return false, false
+		}
+		total++
+		if r.Enabled != enabled {
+			changed++
+		}
+		return enabled, true
+	}, nil)
+	return changed, total, ver, err
+}
+
+// ApplySelection deliberately rejects empty and partly stale presets. Disabling
+// the entire catalog requires the explicit toggle-all operation.
+func (s *Store) ApplySelection(ctx context.Context, req v1.RuleSelectionRequest) ([]v1.Rule, []v1.RuleGroup, int64, error) {
+	if req.ExpectedVersion <= 0 || len(req.EnabledRuleIDs) == 0 || len(req.EnabledRuleIDs) > MaxTotalOverlayRules+len(Builtins()) {
+		return nil, nil, 0, errors.New("expectedVersion and a non-empty enabledRuleIds list are required")
+	}
+	wanted := make(map[string]bool, len(req.EnabledRuleIDs))
+	for _, id := range req.EnabledRuleIDs {
+		if !SafeIdentifierRe.MatchString(id) || wanted[id] {
+			return nil, nil, 0, errors.New("enabledRuleIds must contain distinct valid rule IDs")
+		}
+		wanted[id] = true
+	}
+	return s.updateEnabled(ctx, &req.ExpectedVersion, func(r v1.Rule) (bool, bool) {
+		on := wanted[r.ID]
+		delete(wanted, r.ID)
+		return on, true
+	}, func() error {
+		if len(wanted) != 0 {
+			return errors.New("enabledRuleIds contains unknown rules")
+		}
+		return nil
+	})
+}
+
+func (s *Store) updateEnabled(ctx context.Context, expected *int64, desired func(v1.Rule) (enabled, included bool), validate func() error) ([]v1.Rule, []v1.RuleGroup, int64, error) {
+	return s.transactVersion(ctx, expected, func(ov []OverlayRecord) ([]OverlayRecord, error) {
 		curMerged, merr := mergeBuiltinsAndOverlay(Builtins(), ov)
 		if merr != nil {
 			return nil, merr
@@ -709,34 +767,68 @@ func (s *Store) ToggleGroup(ctx context.Context, group string, enabled bool) (ch
 		for i := range ov {
 			idx[ov[i].ID] = i
 		}
+		changed := false
 		for _, r := range curMerged {
-			if !toggleAll && !strings.EqualFold(r.Group, group) {
+			en, include := desired(r)
+			if !include || r.Enabled == en {
 				continue
 			}
-			total++
-			if r.Enabled == enabled {
-				continue
-			}
-			changed++
-			en := enabled
+			changed = true
 			if pos, ok := idx[r.ID]; ok {
 				ov[pos].Enabled = &en
 			} else {
+				if len(ov) >= MaxTotalOverlayRules {
+					return nil, fmt.Errorf("rules overlay count exceeds maximum of %d", MaxTotalOverlayRules)
+				}
 				idx[r.ID] = len(ov)
 				ov = append(ov, OverlayRecord{ID: r.ID, Enabled: &en})
 			}
 		}
-		if changed == 0 {
+		if validate != nil {
+			if err := validate(); err != nil {
+				return nil, err
+			}
+		}
+		if !changed {
 			return nil, errNoOpTransaction
 		}
 		return ov, nil
 	})
-	return changed, total, ver, err
 }
 
 // ImportOptions controls collision handling when importing external or inline rule packs.
 type ImportOptions struct {
 	AllowOverwrite bool
+	restoreVersion *int64
+}
+
+// RestoreRules upserts a local backup without granting pack overwrite rights.
+// The same transaction checks the version and protects every existing owner.
+func (s *Store) RestoreRules(ctx context.Context, req v1.RuleRestoreRequest) (int, int, int64, error) {
+	if req.ExpectedVersion <= 0 {
+		return 0, 0, 0, errors.New("expectedVersion must be a positive integer")
+	}
+	if len(req.Rules) == 0 || len(req.Rules) > MaxTotalOverlayRules {
+		return 0, 0, 0, fmt.Errorf("restore requires between 1 and %d custom rules", MaxTotalOverlayRules)
+	}
+	seen := make(map[string]bool, len(req.Rules))
+	for i, r := range req.Rules {
+		if !SafeIdentifierRe.MatchString(r.ID) || seen[r.ID] {
+			return 0, 0, 0, fmt.Errorf("rules[%d] must have a distinct valid rule ID", i)
+		}
+		if r.Builtin || r.SubscriptionID != "" {
+			return 0, 0, 0, fmt.Errorf("rules[%d] must be a local custom rule", i)
+		}
+		if strings.TrimSpace(r.Note) == TombstoneMarker {
+			return 0, 0, 0, fmt.Errorf("rules[%d] contains a reserved deletion marker", i)
+		}
+		if len(r.Domains) > MaxDomainsPerRule || len(r.ExcludeDomains) > MaxDomainsPerRule ||
+			len(r.ResolveDomains) > MaxResolveDomainsPerRule || len(r.StaticIPs) > MaxStaticIPsPerRule {
+			return 0, 0, 0, fmt.Errorf("rules[%d] exceeds per-rule list limits", i)
+		}
+		seen[r.ID] = true
+	}
+	return s.ImportRulesWithOptions(ctx, req.Rules, ImportOptions{restoreVersion: &req.ExpectedVersion})
 }
 
 // ImportRules merges validated imported rules into the overlay transactionally using safe defaults
@@ -764,13 +856,24 @@ func (s *Store) ImportRulesWithOptions(ctx context.Context, imported []v1.Rule, 
 		prepared[i] = r
 	}
 	builtinIDs := builtinIDMap()
-	merged, _, ver, err := s.transact(ctx, func(ov []OverlayRecord) ([]OverlayRecord, error) {
+	merged, _, ver, err := s.transactVersion(ctx, opts.restoreVersion, func(ov []OverlayRecord) ([]OverlayRecord, error) {
 		idx := make(map[string]int, len(ov))
 		for i := range ov {
-			idx[ov[i].ID] = i
+			id := ov[i].ID
+			if opts.restoreVersion != nil {
+				// The merge step also trims IDs in hand-edited overlays.
+				id = strings.TrimSpace(id)
+				if _, duplicate := idx[id]; duplicate {
+					return nil, fmt.Errorf("ambiguous existing overlay rule ID %q", id)
+				}
+			}
+			idx[id] = i
 		}
 		for _, r := range prepared {
 			if !opts.AllowOverwrite && builtinIDs[r.ID] {
+				if opts.restoreVersion != nil {
+					return nil, fmt.Errorf("cannot restore a custom rule over built-in rule %q", r.ID)
+				}
 				return nil, fmt.Errorf("imported rule %q collides with built-in rule ID (pass allowOverwrite=true to override)", r.ID)
 			}
 			if pos, ok := idx[r.ID]; ok {
@@ -873,6 +976,12 @@ func (s *Store) ExportYAML() ([]byte, error) {
 }
 
 func (s *Store) transact(ctx context.Context, fn func([]OverlayRecord) ([]OverlayRecord, error)) ([]v1.Rule, []v1.RuleGroup, int64, error) {
+	return s.transactVersion(ctx, nil, fn)
+}
+
+// Check the version under the same locks used for the write. A second process
+// can change rules.yaml without incrementing this daemon's generation.
+func (s *Store) transactVersion(ctx context.Context, expected *int64, fn func([]OverlayRecord) ([]OverlayRecord, error)) ([]v1.Rule, []v1.RuleGroup, int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -885,6 +994,22 @@ func (s *Store) transact(ctx context.Context, fn func([]OverlayRecord) ([]Overla
 	diskOverlay, err := loadOverlay(s.path)
 	if err != nil {
 		return nil, nil, s.version, err
+	}
+	if expected != nil {
+		if !reflect.DeepEqual(s.overlay, diskOverlay) {
+			current, err := mergeBuiltinsAndOverlay(Builtins(), diskOverlay)
+			if err != nil {
+				return nil, nil, s.version, err
+			}
+			if !reflect.DeepEqual(s.merged, current) {
+				s.merged, s.overlay = current, diskOverlay
+				s.version++
+				return nil, nil, s.version, ErrRulesVersionConflict
+			}
+		}
+		if *expected != s.version {
+			return nil, nil, s.version, ErrRulesVersionConflict
+		}
 	}
 	nextOverlay, err := fn(diskOverlay)
 	if err != nil {
@@ -922,6 +1047,31 @@ func loadOverlay(path string) ([]OverlayRecord, error) {
 	var records []OverlayRecord
 	if err := yaml.Unmarshal(raw, &records); err != nil {
 		return nil, fmt.Errorf("parse rules file %s: %w", path, err)
+	}
+	// Older catalogs accepted the all-groups selector as a literal name.
+	// Disambiguate existing data without overwriting a real group or writing on read.
+	legacy := false
+	names := make(map[string]bool)
+	for _, rec := range records {
+		if rec.Group != nil {
+			name := strings.TrimSpace(*rec.Group)
+			names[name] = true
+			legacy = legacy || name == "*"
+		}
+	}
+	if legacy {
+		for _, r := range Builtins() {
+			names[r.Group] = true
+		}
+		name := "Legacy (*)"
+		for n := 2; names[name]; n++ {
+			name = fmt.Sprintf("Legacy (*) %d", n)
+		}
+		for i, rec := range records {
+			if rec.Group != nil && strings.TrimSpace(*rec.Group) == "*" {
+				records[i].Group = &name
+			}
+		}
 	}
 	return records, nil
 }
@@ -1082,7 +1232,9 @@ func applyRulePatch(r *v1.Rule, p v1.RulePatch) {
 	if p.PreferFamily != nil {
 		r.PreferFamily = *p.PreferFamily
 	}
-	if p.TLSCheck != nil {
+	if p.ClearTLSCheck {
+		r.TLSCheck = nil
+	} else if p.TLSCheck != nil {
 		v := *p.TLSCheck
 		r.TLSCheck = &v
 	}
@@ -1149,7 +1301,9 @@ func applyRulePatchToOverlay(ov *OverlayRecord, normalized v1.Rule, p v1.RulePat
 		v := normalized.PreferFamily
 		ov.PreferFamily = &v
 	}
-	if p.TLSCheck != nil && normalized.TLSCheck != nil {
+	if p.ClearTLSCheck {
+		ov.TLSCheck = nil
+	} else if p.TLSCheck != nil && normalized.TLSCheck != nil {
 		v := *normalized.TLSCheck
 		ov.TLSCheck = &v
 	}

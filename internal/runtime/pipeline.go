@@ -15,6 +15,7 @@ import (
 
 	"github.com/Codfish789/NetworkHelper-Core/internal/catalog"
 	"github.com/Codfish789/NetworkHelper-Core/internal/config"
+	"github.com/Codfish789/NetworkHelper-Core/internal/dns/resolver"
 	"github.com/Codfish789/NetworkHelper-Core/internal/netguard"
 	"github.com/Codfish789/NetworkHelper-Core/internal/netprobe"
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
@@ -81,9 +82,9 @@ func (d *Daemon) evaluateRulesInternal(
 		defer func() { <-d.fullProbeSem }()
 	}
 
-	cfg, _ := d.cfgStore.Snapshot()
+	cfg, cfgVer := d.cfgStore.Snapshot()
 	ctx = netguard.WithOutboundInterface(ctx, cfg.OutboundInterface)
-	allRules, _, _ := d.ruleStore.Snapshot()
+	allRules, _, rulesVer := d.ruleStore.Snapshot()
 	selected := filterRules(allRules, ruleIDs)
 	if len(selected) == 0 {
 		return nil, v1.NewAPIError(v1.ErrCodeValidationFailed, "no enabled rules matched selection", false, nil)
@@ -188,6 +189,12 @@ ruleLoop:
 	})
 
 	// Update in-memory last results, probe history ring, and persist to state.json (best-effort), preserving ActiveEntries.
+	// Reject an older network generation before publishing even a preview or probe-only job.
+	d.configPatchMu.Lock()
+	defer d.configPatchMu.Unlock()
+	if _, current := d.cfgStore.Snapshot(); current != cfgVer || d.ruleStore.Version() != rulesVer {
+		return nil, v1.NewAPIError(v1.ErrCodePlanConflict, "configuration or rules changed during probe; retry", true, nil)
+	}
 	d.mergeLastResults(results, speedEnabled, background)
 	if d.history != nil {
 		histKind := "probe"
@@ -340,11 +347,12 @@ func (d *Daemon) evaluateSingleRule(
 	}
 
 	// 1. Gather candidate IPs: staticIPs + DNS resolveDomains + optional Cloudflare anycast pool.
+	effFamily := effectiveRulePreferFamily(rule, cfg)
 	seedIdx := map[string]int{}
 	var seeds []candSeed
 	addSeed := func(ip, src, resolvedDomain string) {
 		norm, ok := netguard.ParseRoutablePublicIP(ip)
-		if !ok {
+		if !ok || !familyAllows(effFamily, norm) {
 			return
 		}
 		dom := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(resolvedDomain)), ".")
@@ -371,7 +379,7 @@ func (d *Daemon) evaluateSingleRule(
 	lim := d.currentLimiter()
 	effMode := effectiveRuleMode(rule, cfg)
 	effSNIMode := effectiveRuleSNIMode(rule, cfg)
-	effFamily := effectiveRulePreferFamily(rule, cfg)
+	ctx = resolver.WithPreferFamily(ctx, effFamily)
 	effTLSCheck := effectiveRuleTLSCheck(rule, cfg)
 	effCDN := effectiveRuleCDNProvider(rule)
 	effCustomSNI := effectiveRuleCustomSNI(rule)
@@ -896,7 +904,9 @@ func (d *Daemon) measureSeedBatch(
 			}
 			// Run optional ICMP only for TCP-reachable candidates under the daemon-wide ICMP cap,
 			// preventing dead IPs across many rules from spawning OS ping storms.
-			if pCfg.ICMP && m.TCPReachable && ctx.Err() == nil {
+			// The OS echo APIs do not honor our socket binding. Never mix
+			// default-route ICMP timing into scores for a pinned interface.
+			if pCfg.ICMP && m.TCPReachable && ctx.Err() == nil && netguard.EffectiveOutboundInterface(ctx, "") == "" {
 				select {
 				case icmpSem <- struct{}{}:
 					if ms, ok := netprobe.MeasureICMP(ctx, ip, icmpTimeout); ok {
@@ -1086,6 +1096,19 @@ type domainAffinity struct {
 	domainCDNs        map[string]map[string]bool
 }
 
+func matchesResolvedDomain(resolved []string, pattern string) bool {
+	if netguard.IsStaticExactDomain(pattern) {
+		return slices.Contains(resolved, pattern)
+	}
+	suffix := netguard.GlobConcreteSuffix(pattern)
+	for _, rd := range resolved {
+		if (suffix != "" && rd == suffix) || catalog.MatchDomainPattern(rd, pattern) {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *domainAffinity) eligible(m v1.CandidateMetric, dom string) bool {
 	if a == nil || !a.restrictByDomain {
 		return true
@@ -1099,16 +1122,7 @@ func (a *domainAffinity) eligible(m v1.CandidateMetric, dom string) bool {
 		// in a multi-domain rule, even if the target domain had a transient DNS timeout
 		// (e.g., codeload.github.com or github.com VIP serving *.github.com returns
 		// HTTP 400 Bad Request for Host: api.github.com).
-		if !netguard.IsStaticExactDomain(normDom) {
-			suffix := netguard.GlobConcreteSuffix(normDom)
-			for _, rd := range a.ipDomains[m.IP] {
-				if (suffix != "" && rd == suffix) || catalog.MatchDomainPattern(rd, normDom) {
-					return true
-				}
-			}
-			return false
-		}
-		return slices.Contains(a.ipDomains[m.IP], normDom)
+		return matchesResolvedDomain(a.ipDomains[m.IP], normDom)
 	}
 	if a.forcedCDNProvider != "" && m.Source == a.forcedCDNProvider {
 		return true

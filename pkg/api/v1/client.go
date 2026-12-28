@@ -368,6 +368,13 @@ func (c *Client) PatchRule(ctx context.Context, id string, patch RulePatch) (Rul
 	return out, err
 }
 
+// ApplyRuleSelection replaces the enabled set in one version-checked transaction.
+func (c *Client) ApplyRuleSelection(ctx context.Context, req RuleSelectionRequest) (RulesResponse, error) {
+	var out RulesResponse
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/rules/selection", req, &out)
+	return out, err
+}
+
 func (c *Client) DeleteRule(ctx context.Context, id string) (RulesResponse, error) {
 	var out RulesResponse
 	err := c.doJSON(ctx, http.MethodDelete, "/api/v1/rules/"+url.PathEscape(id), nil, &out)
@@ -395,6 +402,13 @@ func (c *Client) ToggleGroup(ctx context.Context, group string, enabled bool) (G
 func (c *Client) ImportRules(ctx context.Context, req RuleImportRequest) (RuleImportResponse, error) {
 	var out RuleImportResponse
 	err := c.doJSON(ctx, http.MethodPost, "/api/v1/rules/import", req, &out)
+	return out, err
+}
+
+// RestoreRules commits a custom-rule backup in one version-checked write.
+func (c *Client) RestoreRules(ctx context.Context, req RuleRestoreRequest) (RuleImportResponse, error) {
+	var out RuleImportResponse
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/rules/restore", req, &out)
 	return out, err
 }
 

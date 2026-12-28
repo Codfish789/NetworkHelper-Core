@@ -94,6 +94,14 @@ networkhelper-core version
   - `core-endpoint.json`：`serve` 运行期间写入的临时连接发现描述文件，优雅退出时自动移除。
   - `logs/core.log`：按大小轮转的结构化守护进程日志文件。
 
+### 规则更新、映射和重试
+
+- 从 `GET /api/v1/snapshot` 读取 `rulesVersion`，编辑规则时通过 `expectedVersion` 提交。省略字段保持原值，`clearTlsCheck: true` 或 `tlsCheck: null` 恢复全局 TLS 设置。版本冲突返回 HTTP 409。
+- 应用预设时向 `POST /api/v1/rules/selection` 提交 `expectedVersion` 和非空 `enabledRuleIds` 列表。Core 先验证全部 ID，再一次性保存。分组名区分大小写，`*` 保留给显式全选操作。
+- 恢复自定义规则时向 `POST /api/v1/rules/restore` 提交 `expectedVersion` 和非空 `rules` 数组。整批只计一次写入，全部成功或保持原状，不能覆盖内置或订阅规则。
+- `hosts.entryCount` 统计静态条目，`hosts.dynamicEntryCount` 统计已生效的动态模式。还原映射会清除两者，监听器和调度任务继续运行。测速重试时复用同一 `requestId` 和参数，指定规则时仅写回所选范围。
+- `outboundInterface` 最长 64 个 UTF-8 字节。绑定网卡的探测跳过 ICMP 评分，系统解析器和私域 DNS 转发继续使用平台路由。`re:` 后的 RE2 表达式最长 128 个 UTF-8 字节，纯文本导入时每条正则独占一行。
+
 ## 从源码构建
 
 ### 环境要求

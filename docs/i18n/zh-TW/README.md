@@ -84,6 +84,14 @@ networkhelper-core version
   - `core-endpoint.json`：`serve` 執行期間寫入的暫時性連線探索描述檔，於優雅結束時自動移除。
   - `logs/core.log`：依大小輪替的結構化常駐服務日誌檔。
 
+### 規則更新、對應與重試
+
+- 從 `GET /api/v1/snapshot` 讀取 `rulesVersion`，編輯規則時以 `expectedVersion` 送出。省略的欄位維持原值，`clearTlsCheck: true` 或 `tlsCheck: null` 會恢復全域 TLS 設定。版本衝突回傳 HTTP 409。
+- 套用預設時向 `POST /api/v1/rules/selection` 送出 `expectedVersion` 與非空的 `enabledRuleIds` 清單。Core 先驗證所有 ID，再一次儲存。群組名稱區分大小寫，`*` 保留給明確的全選操作。
+- 還原自訂規則時，向 `POST /api/v1/rules/restore` 傳送 `expectedVersion` 和非空的 `rules` 陣列。整批只計一次寫入，全部成功或維持原狀，無法覆寫內建或訂閱規則。
+- `hosts.entryCount` 統計靜態項目，`hosts.dynamicEntryCount` 統計已生效的動態模式。還原對應會清除兩者，監聽器與排程繼續執行。測速重試時沿用同一 `requestId` 與參數，指定規則時只寫回選取範圍。
+- `outboundInterface` 最長 64 個 UTF-8 位元組。繫結網卡的探測會略過 ICMP 評分，系統解析器與私網 DNS 轉送繼續使用平台路由。`re:` 後的 RE2 表示式最長 128 個 UTF-8 位元組，文字匯入時每行只放一條。
+
 ## 從原始碼編譯
 
 ### 環境需求

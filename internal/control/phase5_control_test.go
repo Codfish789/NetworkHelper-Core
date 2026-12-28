@@ -216,7 +216,9 @@ func TestPhase5ControlInterfacesOutboundConfigAndFlexibleDomainRules(t *testing.
 	listenZero := "127.0.0.1:0"
 	httpOff := "off"
 	passthrough := "passthrough"
+	off := false
 	if _, err := cli.PatchConfig(ctx, v1.ConfigPatchRequest{
+		Hosts:           &v1.HostsPatch{FlushDNS: &off, Backup: &off},
 		ProxyListen:     &listenZero,
 		ProxyHTTPListen: &httpOff,
 		ProxySNIMode:    &passthrough,
@@ -227,6 +229,14 @@ func TestPhase5ControlInterfacesOutboundConfigAndFlexibleDomainRules(t *testing.
 		t.Fatalf("ProxyStart: %v", err)
 	}
 
+	// Starting a listener must not activate DNS routing by itself.
+	if ips, ok := d.LookupLocalDNS("shared.phase5.example.test"); ok {
+		t.Fatalf("unexpected DNS mapping before apply: %v", ips)
+	}
+	applied, err := d.DirectApply(ctx, v1.ProbeJobRequest{RuleIDs: []string{globRegexRule.ID}}, nil)
+	if err != nil || applied.EntryCount != 0 || applied.DynamicEntryCount != len(patchedDoms) {
+		t.Fatalf("apply dynamic rules: %+v, %v", applied, err)
+	}
 	// LookupLocalDNS should match glob & regex domains and reject excluded domains.
 	for _, yes := range []string{"shared.phase5.example.test", "cdn-42.phase5.example.test", "edge-7.phase5.example.test"} {
 		addrs, matched := d.LookupLocalDNS(yes)
@@ -288,6 +298,13 @@ func TestPhase5ControlInterfacesOutboundConfigAndFlexibleDomainRules(t *testing.
 		t.Fatalf("expected SERVFAIL (not local hit) for excluded host, got rcode=%d", rcode)
 	}
 
+	restored, err := d.RestoreHosts(ctx, false)
+	if err != nil || restored.DynamicEntryCount != 0 {
+		t.Fatalf("restore dynamic rules: %+v, %v", restored, err)
+	}
+	if ips, ok := d.LookupLocalDNS("shared.phase5.example.test"); ok {
+		t.Fatalf("stale DNS mapping after restore: %v", ips)
+	}
 	// Hosts writer must skip globs & regexes cleanly while keeping exact domains.
 	hostsOut, err := hosts.ReplaceManagedBlock([]byte("127.0.0.1 localhost\n"), "networkhelper", []v1.HostsEntry{
 		{Domain: "exact.phase5.example.test", IP: "127.0.0.1", RuleID: "ok"},

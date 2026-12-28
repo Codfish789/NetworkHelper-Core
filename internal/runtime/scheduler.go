@@ -420,7 +420,7 @@ func (s *Scheduler) domainRuleMap() map[string]string {
 				continue
 			}
 			for _, dom := range r.Domains {
-				if norm := strings.ToLower(strings.TrimSpace(dom)); norm != "" {
+				if norm := writableDomain(r, dom); norm != "" {
 					if _, exists := m[norm]; !exists {
 						m[norm] = r.ID
 					}
@@ -459,8 +459,10 @@ func (s *Scheduler) executeRefreshWithOptions(ctx context.Context, reason string
 		outcome, err = s.refreshFn(ctx, reason)
 	} else {
 		fresh := true
+		source := "scheduler"
 		if reason == "startup refresh" && s.daemon.isRestoreOnStartup() {
 			fresh = false
+			source = "startup-restore"
 		}
 		opts := applyOptions{
 			background:       true,
@@ -473,8 +475,11 @@ func (s *Scheduler) executeRefreshWithOptions(ctx context.Context, reason string
 		outcome, err = s.daemon.directApplyWithOptions(ctx, v1.ProbeJobRequest{
 			RuleIDs: append([]string(nil), ruleIDs...),
 			Fresh:   fresh,
-			Source:  "scheduler",
+			Source:  source,
 		}, opts, nil)
+		if err != nil && source == "startup-restore" && ctx.Err() == nil {
+			s.daemon.KickStartupRestore()
+		}
 	}
 	if err != nil && errors.Is(err, context.Canceled) && ctx.Err() != nil {
 		return
@@ -843,7 +848,7 @@ func (s *Scheduler) maybeBackfillMissingRules(ctx context.Context, healthCount i
 		activeCnt := 0
 		hasMissing := false
 		for _, dom := range r.Domains {
-			norm := strings.ToLower(strings.TrimSpace(dom))
+			norm := writableDomain(r, dom)
 			if norm == "" {
 				continue
 			}
@@ -894,7 +899,7 @@ func (s *Scheduler) maybeBackfillMissingRules(ctx context.Context, healthCount i
 		}
 		afterCnt := 0
 		for _, dom := range r.Domains {
-			if norm := strings.ToLower(strings.TrimSpace(dom)); norm != "" && activeAfterDomains[norm] {
+			if norm := writableDomain(r, dom); norm != "" && activeAfterDomains[norm] {
 				afterCnt++
 			}
 		}

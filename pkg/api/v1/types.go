@@ -600,6 +600,8 @@ type Rule struct {
 
 // RulePatch allows explicit partial updates including clearing optional fields.
 type RulePatch struct {
+	ExpectedVersion *int64    `json:"expectedVersion,omitempty"`
+	ClearTLSCheck   bool      `json:"clearTlsCheck,omitempty"`
 	Name            *string   `json:"name,omitempty"`
 	Group           *string   `json:"group,omitempty"`
 	Enabled         *bool     `json:"enabled,omitempty"`
@@ -617,6 +619,12 @@ type RulePatch struct {
 	CustomSNI       *string   `json:"customSni,omitempty"`
 	ExcludeDomains  *[]string `json:"excludeDomains,omitempty"`
 	Note            *string   `json:"note,omitempty"`
+}
+
+// RuleSelectionRequest replaces the enabled set atomically against the observed catalog.
+type RuleSelectionRequest struct {
+	ExpectedVersion int64    `json:"expectedVersion"`
+	EnabledRuleIDs  []string `json:"enabledRuleIds"`
 }
 
 // RuleGroup summarizes a logical group of rules.
@@ -656,6 +664,13 @@ type RuleImportRequest struct {
 	AllowOverwrite   bool   `json:"allowOverwrite,omitempty"`
 }
 
+// RuleRestoreRequest upserts only local custom rules against an observed
+// catalog version. It cannot change ownership, fetch URLs or import IP pools.
+type RuleRestoreRequest struct {
+	ExpectedVersion int64  `json:"expectedVersion"`
+	Rules           []Rule `json:"rules"`
+}
+
 // RuleImportResponse summarizes imported rules.
 type RuleImportResponse struct {
 	Version           int64    `json:"version"`
@@ -675,17 +690,18 @@ type HostsEntry struct {
 
 // HostsStatus summarizes current managed hosts state.
 type HostsStatus struct {
-	Path       string       `json:"path"`
-	Tag        string       `json:"tag"`
-	Mode       string       `json:"mode"`
-	LoopbackIP string       `json:"loopbackIP"`
-	Writable   bool         `json:"writable"`
-	WriteError string       `json:"writeError,omitempty"`
-	HasBackup  bool         `json:"hasBackup"`
-	Digest     string       `json:"digest"`
-	EntryCount int          `json:"entryCount"`
-	Entries    []HostsEntry `json:"entries"`
-	LockHolder string       `json:"lockHolder,omitempty"`
+	DynamicEntryCount int          `json:"dynamicEntryCount"`
+	Path              string       `json:"path"`
+	Tag               string       `json:"tag"`
+	Mode              string       `json:"mode"`
+	LoopbackIP        string       `json:"loopbackIP"`
+	Writable          bool         `json:"writable"`
+	WriteError        string       `json:"writeError,omitempty"`
+	HasBackup         bool         `json:"hasBackup"`
+	Digest            string       `json:"digest"`
+	EntryCount        int          `json:"entryCount"`
+	Entries           []HostsEntry `json:"entries"`
+	LockHolder        string       `json:"lockHolder,omitempty"`
 }
 
 // HostsRawDocument represents the raw system hosts file content and metadata for manual editing.
@@ -790,6 +806,8 @@ type HostsDiffEntry struct {
 
 // ApplyPlan represents a single-use, time-bounded preview ready for commit.
 type ApplyPlan struct {
+	Force              bool              `json:"-"`
+	SelectedRuleIDs    []string          `json:"-"`
 	PlanID             string            `json:"planId"`
 	CreatedAt          time.Time         `json:"createdAt"`
 	ExpiresAt          time.Time         `json:"expiresAt"`
@@ -827,6 +845,7 @@ type FlushResult struct {
 
 // ApplyOutcome captures full/partial completion semantics for hosts mutations.
 type ApplyOutcome struct {
+	DynamicEntryCount  int               `json:"dynamicEntryCount"`
 	Action             string            `json:"action"` // apply | restore | manual
 	Success            bool              `json:"success"`
 	PartialSuccess     bool              `json:"partialSuccess"`
@@ -1249,6 +1268,7 @@ type DomainStrategyCheck struct {
 
 // DomainDiagnoseReport summarizes DNS, TCP, multi-strategy TLS/SNI, and HTTP reachability for one domain.
 type DomainDiagnoseReport struct {
+	AppliedIPs        []string              `json:"appliedIps,omitempty"`
 	Domain            string                `json:"domain"`
 	MatchedRuleID     string                `json:"matchedRuleId,omitempty"`
 	MatchedRuleName   string                `json:"matchedRuleName,omitempty"`

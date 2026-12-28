@@ -42,8 +42,12 @@ func (d *Daemon) SyncProxyAllowlist() {
 // StartProxy launches the local reverse proxy with the effective domain allowlist.
 func (d *Daemon) StartProxy() error {
 	d.proxyOpMu.Lock()
-	defer d.proxyOpMu.Unlock()
-	return d.startProxyLocked()
+	err := d.startProxyLocked()
+	d.proxyOpMu.Unlock()
+	if err == nil {
+		d.KickStartupRestore()
+	}
+	return err
 }
 
 func (d *Daemon) startProxyLocked() error {
@@ -103,6 +107,14 @@ func (d *Daemon) StopProxy(ctx context.Context) error {
 					"error": rerr.Error(),
 				})
 			}
+		} else if d.hasDynamicRoutes() {
+			// Dynamic-only proxy routes have no hosts block to remove.
+			d.manualHostsVersion.Add(1)
+			d.planner.InvalidateAll()
+			d.keepAppliedRoutes(d.hostsMgr.Inspect(cfg.Hosts).Entries, cfg, true)
+			if err := d.persistState(ctx, false, false, nil); err != nil {
+				d.logs.Warn("state", "Could not save dynamic proxy shutdown", map[string]any{"error": err.Error()})
+			}
 		}
 		d.logs.Info("proxy", "Local proxy stopped", map[string]any{
 			"listen":         st.Listen,
@@ -151,6 +163,7 @@ func (d *Daemon) RestartProxy() error {
 		}
 		return err
 	}
+	d.KickStartupRestore()
 	return nil
 }
 

@@ -101,10 +101,13 @@ func TestPhase5DynamicOnlyRuleProbingApplyLocalDNSAndProxyUpstreams(t *testing.T
 	flushOff := false
 	backupOff := false
 	if _, err := d.UpdateConfig(ctx, v1.ConfigPatchRequest{
-		Hosts: &v1.HostsPatch{FlushDNS: &flushOff, Backup: &backupOff},
+		Hosts:        &v1.HostsPatch{FlushDNS: &flushOff, Backup: &backupOff},
+		Probe:        &v1.ProbePatch{CloudflareOptimize: &flushOff},
+		IPAutoUpdate: &v1.IPAutoUpdatePatch{Enabled: &flushOff},
 	}); err != nil {
 		t.Fatalf("UpdateConfig: %v", err)
 	}
+	routingTestDNS(t, d, nil)
 
 	out, err := d.DirectApply(ctx, v1.ProbeJobRequest{Fresh: true, Source: "phase5-test"}, nil)
 	if err != nil {

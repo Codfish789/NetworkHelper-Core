@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	randv2 "math/rand/v2"
 	"net"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -137,6 +139,39 @@ func (s *Server) ApplyConfig(cfg v1.DNSServerConfig) {
 	s.mu.Unlock()
 }
 
+// A port assigned by the OS for TCP may be occupied or reserved for UDP,
+// and vice versa. Bind both before returning and never move a fixed listener.
+func listenDNSPair(listen string, dynamic bool, bindUDP func(string, string) (net.PacketConn, error)) (net.Listener, net.PacketConn, error) {
+	bind := func(addr string) (net.Listener, net.PacketConn, error) {
+		tcp, err := net.Listen("tcp", addr)
+		if err != nil {
+			return nil, nil, fmt.Errorf("listen local DNS TCP %s: %w", addr, err)
+		}
+		actual := tcp.Addr().String()
+		udp, err := bindUDP("udp", actual)
+		if err != nil {
+			_ = tcp.Close()
+			return nil, nil, fmt.Errorf("listen local DNS UDP %s: %w", actual, err)
+		}
+		return tcp, udp, nil
+	}
+	tcp, udp, err := bind(listen)
+	if err == nil || !dynamic {
+		return tcp, udp, err
+	}
+
+	// Windows may hand out consecutive TCP ports throughout an entire UDP
+	// exclusion range. Spread retries across the IANA dynamic port range.
+	host, _, _ := net.SplitHostPort(listen)
+	for range 16 {
+		port := 49152 + randv2.IntN(16384)
+		if tcp, udp, retryErr := bind(net.JoinHostPort(host, strconv.Itoa(port))); retryErr == nil {
+			return tcp, udp, nil
+		}
+	}
+	return nil, nil, err
+}
+
 // Start binds UDP and TCP listeners on a loopback-only address and starts serving DNS queries.
 func (s *Server) Start(listen string) error {
 	listen = strings.TrimSpace(listen)
@@ -147,7 +182,8 @@ func (s *Server) Start(listen string) error {
 	if err != nil || !netguard.IsLoopbackHost(host) {
 		return s.failStart(fmt.Errorf("refusing to bind dnsServer.listen %q: must be loopback", listen))
 	}
-	if _, perr := netguard.ParseValidPort(portStr, true); perr != nil {
+	port, perr := netguard.ParseValidPort(portStr, true)
+	if perr != nil {
 		return s.failStart(fmt.Errorf("refusing to bind dnsServer.listen %q: %w", listen, perr))
 	}
 
@@ -157,18 +193,12 @@ func (s *Server) Start(listen string) error {
 		return nil
 	}
 
-	udpConn, err := net.ListenPacket("udp", listen)
+	tcpLn, udpConn, err := listenDNSPair(listen, port == 0, net.ListenPacket)
 	if err != nil {
-		s.lastError = fmt.Sprintf("listen local DNS UDP %s: %v", listen, err)
+		s.lastError = err.Error()
 		return err
 	}
 	boundAddr := udpConn.LocalAddr().String()
-	tcpLn, err := net.Listen("tcp", boundAddr)
-	if err != nil {
-		_ = udpConn.Close()
-		s.lastError = fmt.Sprintf("listen local DNS TCP %s: %v", boundAddr, err)
-		return err
-	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	s.running = true

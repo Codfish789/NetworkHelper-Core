@@ -94,6 +94,14 @@ Key flags:
   - `core-endpoint.json`: Ephemeral connection discovery descriptor written while `serve` is running and removed on graceful exit.
   - `logs/core.log`: Size-rotated structured daemon log file.
 
+### Rules, routing, and retries
+
+- Read `rulesVersion` from `GET /api/v1/snapshot`. Include it as `expectedVersion` when patching a rule. Omitted fields stay unchanged. Use `clearTlsCheck: true` or `tlsCheck: null` to inherit the global TLS setting. A stale version returns HTTP 409.
+- Apply a preset with `POST /api/v1/rules/selection`. Send `expectedVersion` and a nonempty `enabledRuleIds` array. The entire selection is validated before one atomic save. Group names are case-sensitive. The `*` selector is reserved for an explicit all-groups action.
+- Restore custom rules with `POST /api/v1/rules/restore`. Send `expectedVersion` and a nonempty `rules` array. The batch consumes one write and either succeeds in full or leaves the rules unchanged. Protected rules cannot be overwritten.
+- `hosts.entryCount` counts static hosts entries. `hosts.dynamicEntryCount` counts active dynamic patterns. Restoring mappings clears both and leaves listeners and schedules running. For a speed-test retry, keep the same `requestId` and parameters. An explicit subset limits write-back to those rules.
+- `outboundInterface` accepts up to 64 UTF-8 bytes. Bound probes skip ICMP scoring. The system resolver and private DNS forwarding keep their platform routes. RE2 expressions accept up to 128 UTF-8 bytes after `re:`. Put each expression on its own line in text imports.
+
 ## Building from Source
 
 ### Prerequisites

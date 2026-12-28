@@ -65,6 +65,16 @@ func (m *JobManager) Start(
 	kind, source, requestID, fingerprint string,
 	worker func(ctx context.Context, rep JobReporter) (any, error),
 ) (v1.JobSnapshot, error) {
+	return m.startWithAdmission(kind, source, requestID, fingerprint, nil, worker)
+}
+
+// admit runs under m.mu only for a new job. It must not block or call back into m.
+// In particular a requestId replay never acquires the scheduled-task guard.
+func (m *JobManager) startWithAdmission(
+	kind, source, requestID, fingerprint string,
+	admit func() error,
+	worker func(ctx context.Context, rep JobReporter) (any, error),
+) (v1.JobSnapshot, error) {
 	m.mu.Lock()
 	if len(requestID) > maxRequestIDLen {
 		requestID = requestID[:maxRequestIDLen]
@@ -89,6 +99,12 @@ func (m *JobManager) Start(
 		return v1.JobSnapshot{}, v1.NewAPIError(v1.ErrCodeJobBusy, "another job is already running", true, map[string]any{"activeJobId": activeID})
 	}
 
+	if admit != nil {
+		if err := admit(); err != nil {
+			m.mu.Unlock()
+			return v1.JobSnapshot{}, err
+		}
+	}
 	m.counter++
 	jobID := fmt.Sprintf("job-%04d", m.counter)
 	if source == "" {

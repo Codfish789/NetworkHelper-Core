@@ -42,14 +42,17 @@ var ErrCorruptState = errors.New("existing state file is corrupt")
 
 // Document is the versioned persisted operational state of NetworkHelper-Core.
 type Document struct {
-	SchemaVersion      int                    `json:"schemaVersion"`
-	UpdatedAt          time.Time              `json:"updatedAt"`
-	LastAppliedAt      time.Time              `json:"lastAppliedAt,omitzero"`
-	RestoreOnStartup   bool                   `json:"restoreOnStartup,omitempty"`
-	ActiveEntries      []v1.HostsEntry        `json:"activeEntries,omitempty"`
-	OptimizedUpstreams map[string][]string    `json:"optimizedUpstreams,omitempty"`
-	LastResults        []v1.RuleProbeResult   `json:"lastResults,omitempty"`
-	ProbeHistory       []v1.ProbeHistoryPoint `json:"probeHistory,omitempty"`
+	SchemaVersion           int                    `json:"schemaVersion"`
+	UpdatedAt               time.Time              `json:"updatedAt"`
+	LastAppliedAt           time.Time              `json:"lastAppliedAt,omitzero"`
+	RestoreOnStartup        bool                   `json:"restoreOnStartup,omitempty"`
+	ActiveEntries           []v1.HostsEntry        `json:"activeEntries,omitempty"`
+	OptimizedUpstreams      map[string][]string    `json:"optimizedUpstreams,omitempty"`
+	OptimizedRuleSignatures map[string]string      `json:"optimizedRuleSignatures,omitempty"`
+	ActiveDynamicDomains    map[string]string      `json:"activeDynamicDomains,omitempty"`
+	OptimizedInterface      string                 `json:"optimizedInterface,omitempty"`
+	LastResults             []v1.RuleProbeResult   `json:"lastResults,omitempty"`
+	ProbeHistory            []v1.ProbeHistoryPoint `json:"probeHistory,omitempty"`
 }
 
 // Store manages transactional persistence of state.json.

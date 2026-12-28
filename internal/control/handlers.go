@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"sort"
@@ -18,6 +19,8 @@ import (
 	"github.com/Codfish789/NetworkHelper-Core/internal/runtime"
 	v1 "github.com/Codfish789/NetworkHelper-Core/pkg/api/v1"
 )
+
+const maxRuleImportBytes = 2*catalog.MaxPackBytes + 64*1024
 
 func (s *Server) registerRoutes() {
 	m := s.mux
@@ -176,7 +179,7 @@ func (s *Server) registerRoutes() {
 			return
 		}
 		var rule v1.Rule
-		if err := decodeJSON(w, r, &rule, 512*1024); err != nil {
+		if err := decodeJSON(w, r, &rule, maxRuleJSONBytes); err != nil {
 			writeAPIError(w, err)
 			return
 		}
@@ -199,13 +202,17 @@ func (s *Server) registerRoutes() {
 			return
 		}
 		var patch v1.RulePatch
-		if err := decodeJSON(w, r, &patch, 512*1024); err != nil {
+		if err := decodeJSON(w, r, &patch, maxRuleJSONBytes); err != nil {
 			writeAPIError(w, err)
 			return
 		}
 		ruleID := r.PathValue("id")
 		rules, groups, ver, err := s.daemon.RuleStore().Patch(r.Context(), ruleID, patch)
 		if err != nil {
+			if errors.Is(err, catalog.ErrRulesVersionConflict) {
+				writeAPIError(w, v1.NewAPIError(v1.ErrCodeVersionConflict, err.Error(), false, map[string]any{"currentVersion": ver}))
+				return
+			}
 			code := v1.ErrCodeValidationFailed
 			if errors.Is(err, catalog.ErrRuleNotFound) {
 				code = v1.ErrCodeNotFound
@@ -280,6 +287,33 @@ func (s *Server) registerRoutes() {
 		s.daemon.Bus().Publish("rules.updated", "", resp)
 		writeJSON(w, http.StatusOK, resp)
 	})
+	m.HandleFunc("POST /api/v1/rules/selection", func(w http.ResponseWriter, r *http.Request) {
+		if !s.checkMutationRate(w, r) {
+			return
+		}
+		var req v1.RuleSelectionRequest
+		if err := decodeJSON(w, r, &req, 2<<20); err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		rules, groups, ver, err := s.daemon.RuleStore().ApplySelection(r.Context(), req)
+		if err != nil {
+			if errors.Is(err, catalog.ErrRulesVersionConflict) {
+				writeAPIError(w, v1.NewAPIError(v1.ErrCodeVersionConflict, err.Error(), false, map[string]any{"currentVersion": ver}))
+			} else {
+				writeAPIError(w, v1.NewAPIError(v1.ErrCodeValidationFailed, err.Error(), false, nil))
+			}
+			return
+		}
+		resp := v1.RulesResponse{Version: ver, Rules: rules, Groups: groups}
+		if ver != req.ExpectedVersion {
+			s.daemon.Planner().InvalidateAll()
+			s.daemon.SyncProxyAllowlist()
+			s.daemon.RecordAudit("rules.selection", "api", "ok", fmt.Sprintf("enabled=%d version=%d", len(req.EnabledRuleIDs), ver), nil)
+			s.daemon.Bus().Publish("rules.updated", "", resp)
+		}
+		writeJSON(w, http.StatusOK, resp)
+	})
 	m.HandleFunc("POST /api/v1/rules/group-toggle", func(w http.ResponseWriter, r *http.Request) {
 		if !s.checkMutationRate(w, r) {
 			return
@@ -303,12 +337,13 @@ func (s *Server) registerRoutes() {
 		}
 		writeJSON(w, http.StatusOK, v1.GroupToggleResponse{Version: ver, Changed: changed, Total: total})
 	})
+	m.HandleFunc("POST /api/v1/rules/restore", s.handleRuleRestore)
 	m.HandleFunc("POST /api/v1/rules/import", func(w http.ResponseWriter, r *http.Request) {
 		if !s.checkMutationRate(w, r) {
 			return
 		}
 		var req v1.RuleImportRequest
-		if err := decodeJSON(w, r, &req, 2*catalog.MaxPackBytes+64*1024); err != nil {
+		if err := decodeJSON(w, r, &req, maxRuleImportBytes); err != nil {
 			writeAPIError(w, err)
 			return
 		}
@@ -1068,8 +1103,22 @@ func (s *Server) registerRoutes() {
 		if !s.checkMutationRate(w, r) {
 			return
 		}
+		// The CLI and native clients send {}. An unread request body can
+		// reset a closing TCP connection before the client receives the 202.
+		if err := decodeJSON(w, r, &struct{}{}, 64<<10); err != nil {
+			writeAPIError(w, err)
+			return
+		}
 		s.daemon.RecordAudit("daemon.shutdown", "api", "ok", "graceful shutdown requested", nil)
-		writeJSON(w, http.StatusAccepted, map[string]string{"status": "shutting_down"})
+		// Frame the complete acknowledgement and flush before closing either
+		// listener. Shutdown still proceeds if the caller has disconnected.
+		const ack = `{"status":"shutting_down"}` + "\n"
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Length", strconv.Itoa(len(ack)))
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = io.WriteString(w, ack)
+		_ = http.NewResponseController(w).Flush()
 		s.daemon.TriggerShutdown()
 	})
 }

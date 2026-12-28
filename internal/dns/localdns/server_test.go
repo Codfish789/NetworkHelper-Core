@@ -3,6 +3,7 @@ package localdns
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -120,4 +121,42 @@ func TestLocalDNSLocalLookupAndTCPUDP(t *testing.T) {
 		t.Fatal("expected server stopped after Reconfigure(false)")
 	}
 	_ = context.Background()
+}
+
+func TestLocalDNSPairedPortRetryAndCleanup(t *testing.T) {
+	occupied := errors.New("UDP port unavailable")
+	var attempted []string
+	bind := func(network, address string) (net.PacketConn, error) {
+		attempted = append(attempted, address)
+		if len(attempted) == 1 {
+			return nil, occupied
+		}
+		return net.ListenPacket(network, address)
+	}
+	tcp, udp, err := listenDNSPair("127.0.0.1:0", true, bind)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(attempted) < 2 || tcp.Addr().String() != udp.LocalAddr().String() {
+		t.Errorf("expected one shared port after retry, attempts=%v tcp=%s udp=%s", attempted, tcp.Addr(), udp.LocalAddr())
+	}
+	_ = tcp.Close()
+	_ = udp.Close()
+
+	// Reusing the first TCP port would fail if the unsuccessful pair leaked it.
+	first := attempted[0]
+	attempted = nil
+	tcp, udp, err = listenDNSPair(first, false, bind)
+	if !errors.Is(err, occupied) || tcp != nil || udp != nil || len(attempted) != 1 || attempted[0] != first {
+		t.Fatalf("fixed port changed or retried: attempts=%v err=%v", attempted, err)
+	}
+
+	count := 0
+	_, _, err = listenDNSPair("127.0.0.1:0", true, func(string, string) (net.PacketConn, error) {
+		count++
+		return nil, occupied
+	})
+	if !errors.Is(err, occupied) || count < 1 || count > 17 {
+		t.Fatalf("retries not bounded: count=%d err=%v", count, err)
+	}
 }

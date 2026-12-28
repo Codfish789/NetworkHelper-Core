@@ -183,8 +183,17 @@ func CompileRuleDomainPattern(raw string) (*CompiledPattern, error) {
 	}
 
 	patternCacheMu.Lock()
+	if cached := patternCache[cp.Canonical]; cached != nil {
+		patternCacheMu.Unlock()
+		return cached, nil
+	}
 	if len(patternCache) >= maxCompiledPatternCache {
-		clear(patternCache)
+		// Evict one arbitrary key. Flushing the entire cache at capacity
+		// makes a sequential pass over N+1 patterns recompile all N+1.
+		for key := range patternCache {
+			delete(patternCache, key)
+			break
+		}
 	}
 	patternCache[cp.Canonical] = cp
 	patternCacheMu.Unlock()

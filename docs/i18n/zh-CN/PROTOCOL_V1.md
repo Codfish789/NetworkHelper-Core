@@ -83,11 +83,13 @@ Content-Type：`application/json; charset=utf-8`（事件流：`text/event-strea
 | `POST` | `/api/v1/hosts/restore/{backupId}` | 按 ID 恢复指定的带时间戳 hosts 备份 |
 | `GET` | `/api/v1/rules` | 列出合并后的生效规则与分组 |
 | `POST` | `/api/v1/rules` | 新增或更新完整的自定义/覆盖规则 |
-| `PATCH` | `/api/v1/rules/{id}` | 局部修补单条规则（支持显式置空/null） |
+| `PATCH` | `/api/v1/rules/{id}` | 传入 `expectedVersion` 可拒绝过期编辑。省略 `tlsCheck` 保留原值，发送 `tlsCheck: null` 或 `clearTlsCheck: true` 恢复继承。 |
 | `DELETE` | `/api/v1/rules/{id}` | 删除自定义规则或对内置规则写入墓碑标记 |
 | `POST` | `/api/v1/rules/{id}/reset` | 清除单条内置规则的稀疏覆盖或墓碑，恢复其默认定义 |
 | `POST` | `/api/v1/rules/reset-builtins` | 清除所有内置规则的覆盖层与墓碑（保留用户自定义与订阅规则） |
 | `POST` | `/api/v1/rules/group-toggle` | 批量启用/禁用指定分组中的全部规则（传入 `group="*"` 可原子切换所有规则；对未修改的内置规则仅写入稀疏 `{id, enabled}` 覆盖层，无变更时直接短路返回） |
+| `POST` | `/api/v1/rules/selection` | 使用 `expectedVersion` 一次性保存非空 `enabledRuleIds`。未知 ID 会被拒绝，分组名区分大小写。 |
+| `POST` | `/api/v1/rules/restore` | 使用 `expectedVersion` 整批恢复本地自定义 `rules`，禁止覆盖内置或订阅规则，拒绝重复 ID 和空批次。版本过期返回 `409 VERSION_CONFLICT`。整批计一次写入，请求上限 5 MiB，单条 512 KiB，覆盖层共 16,384 条。 |
 | `POST` | `/api/v1/rules/import` | 导入 YAML/JSON 规则包（支持原始负载或 URL；严格执行节点数与 8 MiB 展开标量 DoS 预算、可选 `expectedSha256`/`ed25519PublicKey`/`signature` 校验、剥离伪造的 `subscriptionId`，除非 `allowOverwrite=true` 否则保护内置规则） |
 | `GET` | `/api/v1/rules/export` | 将当前生效规则导出为 YAML |
 | `GET` | `/api/v1/config` | 获取生效配置与当前 `configVersion` |
@@ -128,7 +130,7 @@ Content-Type：`application/json; charset=utf-8`（事件流：`text/event-strea
 | `GET` | `/api/v1/speed-test/status` | 查看定时测速状态、周期、`applyOnSuccess`、`lastAvgKBps`/`lastMaxKBps` 及近期事件 |
 | `POST` | `/api/v1/speed-test/start` | 启动周期性定时测速后台循环 |
 | `POST` | `/api/v1/speed-test/stop` | 停止周期性定时测速后台循环 |
-| `POST` | `/api/v1/speed-test/run` | 立即启动异步测速作业（返回 `202 JobSnapshot`，若有其他作业运行中则返回 `409 JOB_BUSY`） |
+| `POST` | `/api/v1/speed-test/run` | 启动测速并返回 `202`。`ruleIds` 限制 `applyOnSuccess` 的写回范围。相同参数重试仍在记录中的 `requestId` 返回原任务，参数变化返回 `409 PLAN_CONFLICT`，任务忙时可返回 `409 JOB_BUSY`。 |
 | `GET` | `/api/v1/locales` | 返回已配置/当前生效的 BCP-47 语言及受支持的语言列表（`en-US`、`zh-CN`、`zh-TW`、`ja-JP`） |
 | `GET` | `/api/v1/doctor` | 执行只读系统诊断（遵循 `?lang=` 参数与 `Accept-Language` 请求头） |
 | `GET` | `/api/v1/logs` | 查询结构化日志环形缓冲区（支持 `?level=&minLevel=&component=&q=&limit=&sinceSeq=`，`limit` 上限为 2000） |
